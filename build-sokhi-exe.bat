@@ -1,7 +1,7 @@
 @echo off
-title Sokhi App Build
+title Sokhi App Build v2.5.0
 echo ================================================
-echo   Sokhi App (Sokhi.exe) is being built...
+echo   Sokhi App v2.5.0 (Sokhi.exe) is being built - fresh look + live call mic fix...
 echo   First time may take a few minutes. Please wait.
 echo ================================================
 cd /d %~dp0
@@ -55,12 +55,12 @@ goto END
 echo.
 echo [PROBLEM] Could not install the tools.
 echo Check your internet connection, then run this file again.
-echo Details are saved in build-log.txt - send a photo of it to Saba.
+echo Details are saved in build-log.txt - send a photo of it to Sokhi.
 goto END
 :BUILD_FAIL
 echo.
 echo [PROBLEM] Could not build Sokhi.exe.
-echo Details are saved in build-log.txt - send a photo of it to Saba.
+echo Details are saved in build-log.txt - send a photo of it to Sokhi.
 goto END
 :COPY_FAIL
 echo.
