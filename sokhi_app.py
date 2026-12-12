@@ -2,7 +2,16 @@
 """
 Sokhi App Launcher — Desktop Sokhi-র আসল app-রূপ (Windows .exe)
 ================================================================
-এই launcher-টাই PyInstaller দিয়ে Sokhi.exe হয়। v2.11 থেকে UI আর
+এই launcher-টাই PyInstaller দিয়ে Sokhi.exe হয়। v2.12 emergency
+safe path: চালুর প্রতিটি ধাপ (mutex → server child → health →
+WebView2 → page load) বাংলা splash checklist + BOOT log-এ সময়সহ;
+WebView2 জানালা ২০ সেকেন্ডে সাড়া না দিলে/ব্যর্থ হলে watchdog
+thread নিজে থেকে default browser-এ http://127.0.0.1:8765 খোলে
+(pywebview start main thread-এই থাকে, জোর করে মারা হয় না);
+launcher diagnostic data/launcher-diag.json-এ (key/PIN ছাড়া) আর
+server child-এর env-এ; data/safe-mode.flag বা --safe-mode থাকলে
+server child পায় SOKHI_SAFE_MODE=1, splash-এ "Safe mode" দেখায়।
+v2.11 থেকে UI আর
 সার্ভার আলাদা process — সার্ভার আটকে গেলেও জানালা/tray বেঁচে থাকে:
 
   ১. UI process পাশে থাকা বর্তমান sokhi.py-কে আলাদা server child
@@ -97,6 +106,33 @@ CLIPBOARD_FILE = DATA_DIR / "clipboard_last.txt"
 PIN_FILE = DATA_DIR / "pin.txt"
 CONFIG_FILE = DATA_DIR / "config.json"
 VERSION_FILE = DATA_DIR / "version.json"
+SAFE_MODE_FLAG = DATA_DIR / "safe-mode.flag"      # v2.12 safe mode
+LAUNCHER_DIAG_FILE = DATA_DIR / "launcher-diag.json"  # v2.12 diagnostic
+LAUNCHER_VERSION = "2.12"
+
+
+def _detect_safe_mode() -> tuple:
+    """(safe_mode, source)। --safe-mode arg / data/safe-mode.flag /
+    আগে থেকে বসানো env — যেকোনো একটা থাকলেই safe mode।"""
+    try:
+        if "--safe-mode" in sys.argv[1:]:
+            return (True, "--safe-mode arg")
+    except Exception:
+        pass
+    try:
+        if SAFE_MODE_FLAG.exists():
+            return (True, "data/safe-mode.flag")
+    except Exception:
+        pass
+    try:
+        if os.environ.get("SOKHI_SAFE_MODE") == "1":
+            return (True, "SOKHI_SAFE_MODE env")
+    except Exception:
+        pass
+    return (False, "")
+
+
+_SAFE_MODE, _SAFE_MODE_SOURCE = _detect_safe_mode()
 
 _IS_WINDOWS = os.name == "nt" or sys.platform.startswith("win")
 
@@ -137,6 +173,179 @@ def _log(msg: str) -> None:
 def _boot_log(step: str) -> None:
     """Boot timing per step (ms since launcher start) in sokhi-app.log."""
     _log(f"BOOT +{int((time.time() - _BOOT_T0) * 1000)}ms {step}")
+
+
+# ------------------------------------------- v2.12 boot steps / diag
+# চালুর ধাপগুলো এক জায়গায়: প্রতিটি ধাপ BOOT log-এ (ms + বাংলা নাম)
+# আর splash checklist-এ (জানালা তৈরি হওয়ার আগের ধাপও পরে replay
+# হয়)। কোনো ধাপের log/splash ব্যর্থ হলে app থামে না।
+_boot_steps_lock = threading.Lock()
+_boot_steps = [
+    {"key": "mutex", "label": "একটাই Sokhi চলছে কিনা যাচাই (mutex)",
+     "state": "pending", "text": ""},
+    {"key": "server", "label": "সার্ভার চালু করা (server child)",
+     "state": "pending", "text": ""},
+    {"key": "health", "label": "সার্ভারের সাড়া পাওয়া (health check)",
+     "state": "pending", "text": ""},
+    {"key": "webview", "label": "WebView2 জানালা খোলা",
+     "state": "pending", "text": ""},
+    {"key": "page", "label": "Sokhi-র পেজ লোড করা",
+     "state": "pending", "text": ""},
+]
+_boot_current_text = ["Sokhi চালু হচ্ছে…"]
+_splash_push_lock = threading.Lock()
+
+# WebView2 watchdog-এর milestone (v2.12 safe path)
+_gui_loop_running = threading.Event()
+_page_loaded = threading.Event()
+_webview_watchdog_cancel = threading.Event()
+_browser_fallback_opened = threading.Event()
+_webview_failed = [False]     # start ব্যর্থ/timeout হয়েছে কি না
+_health_ok_at = [0.0]         # প্রথম health সফল হওয়ার সময়
+_WEBVIEW_TIMEOUT_S = 20.0     # জানালা সাড়া না দিলে browser fallback
+_WEBVIEW_WATCH_S = 300.0      # watchdog শুধু চালুর প্রথম ৫ মিনিট
+
+_diag_extra = {}
+_diag_lock = threading.Lock()
+
+
+def _boot_step(key: str, text: str, done: bool = False) -> None:
+    """একটা চালুর ধাপ log + splash-এ দেখাও। একই ধাপ/লেখা বারবার
+    এলে log-এ spam নয় (supervisor প্রতি loop-এ ডাকতে পারে)।"""
+    try:
+        changed = False
+        with _boot_steps_lock:
+            for step in _boot_steps:
+                if step["key"] == key:
+                    state = "done" if done else "current"
+                    if step["state"] == "done" and not done:
+                        state = "done"  # হয়ে যাওয়া ধাপ পেছনে ফেরে না,
+                        # তবে নতুন বার্তা (fallback) splash-এ যাক
+                    if step["state"] != state or step["text"] != text:
+                        step["state"] = state
+                        step["text"] = text
+                        changed = True
+                    break
+            else:
+                _boot_steps.append(
+                    {"key": key, "label": text,
+                     "state": "done" if done else "current",
+                     "text": text})
+                changed = True
+            if _boot_current_text[0] != text:
+                _boot_current_text[0] = text
+                changed = True
+        if not changed:
+            return
+        _boot_log(f"[ধাপ:{key}] {'✓ ' if done else ''}{text}")
+        _push_splash_steps_async()
+    except Exception:
+        pass
+
+
+def _splash_steps_html_locked() -> str:
+    """Checklist-এর <li> গুলো (_boot_steps_lock ধরে ডাকতে হয়)।"""
+    marks = {"done": "✓", "current": "◐", "pending": "○"}
+    items = []
+    for step in _boot_steps:
+        label = step["label"]
+        items.append(
+            '<li style="opacity:%s">%s %s</li>' % (
+                "1" if step["state"] != "pending" else ".45",
+                marks.get(step["state"], "○"),
+                label.replace("&", "&amp;").replace("<", "&lt;")))
+    return "".join(items)
+
+
+def _push_splash_steps_async() -> None:
+    """Splash checklist আপডেট আলাদা thread-এ — UI আটকে থাকলে
+    evaluate_js ব্লক করলেও boot/supervisor আটকায় না। আগের push
+    চললে নতুনটা বাদ (পরের ধাপে পুরো তালিকাই আবার যায়)।"""
+    if not _splash_push_lock.acquire(blocking=False):
+        return
+
+    def _run() -> None:
+        try:
+            win = _main_window
+            if win is None:
+                return
+            with _boot_steps_lock:
+                steps_html = _splash_steps_html_locked()
+                current = _boot_current_text[0]
+            js = (
+                "(function(){var s=document.getElementById('step');"
+                "if(s)s.textContent=%s;"
+                "var u=document.getElementById('steps');"
+                "if(u)u.innerHTML=%s;"
+                "var b=document.getElementById('safe-mode');"
+                "if(b)b.style.display=%s;})()"
+                % (json.dumps(current, ensure_ascii=False),
+                   json.dumps(steps_html, ensure_ascii=False),
+                   json.dumps("block" if _SAFE_MODE else "none")))
+            win.evaluate_js(js)
+        except Exception:
+            pass  # জানালা এখনো তৈরি নয়/আটকে আছে — চুপ
+        finally:
+            _splash_push_lock.release()
+
+    try:
+        threading.Thread(target=_run, name="sokhi-splash-steps",
+                         daemon=True).start()
+    except Exception:
+        _splash_push_lock.release()
+
+
+def _write_launcher_diag(extra: dict | None = None) -> None:
+    """Launcher diagnostic data/launcher-diag.json-এ — server এটা
+    পড়ে নিজের status-এ দেখাতে পারে। key/PIN/secret কিচ্ছু নয়:
+    শুধু exe পথ, _internal আছে কিনা, version, safe mode জাতীয় তথ্য।
+    Atomic লেখা (tmp + replace), ব্যর্থ হলে শুধু log।"""
+    try:
+        with _diag_lock:
+            if extra:
+                _diag_extra.update(extra)
+            app_version = ""
+            try:
+                if VERSION_FILE.exists():
+                    vraw = json.loads(
+                        VERSION_FILE.read_text(encoding="utf-8"))
+                    if isinstance(vraw, dict):
+                        app_version = str(vraw.get("version") or "")
+            except Exception:
+                pass
+            meipass = getattr(sys, "_MEIPASS", "") or ""
+            diag = {
+                "launcher_version": LAUNCHER_VERSION,
+                "app_version": app_version,
+                "exe_path": str(sys.executable),
+                "app_dir": str(APP_DIR),
+                "frozen": bool(getattr(sys, "frozen", False)),
+                "internal_dir_exists": bool(
+                    (APP_DIR / "_internal").is_dir()),
+                "meipass": str(meipass),
+                "meipass_exists": bool(meipass and Path(meipass).is_dir()),
+                "sokhi_py_exists": bool(SOKHI_PY.exists()),
+                "safe_mode": bool(_SAFE_MODE),
+                "safe_mode_source": _SAFE_MODE_SOURCE,
+                "pid": os.getpid(),
+                "platform": sys.platform,
+                "python_version": sys.version.split()[0],
+                "port": PORT,
+                "url": URL,
+                "started_at": time.strftime(
+                    "%Y-%m-%d %H:%M:%S", time.localtime(_BOOT_T0)),
+            }
+            diag.update(_diag_extra)
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = LAUNCHER_DIAG_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(diag, ensure_ascii=False,
+                                      indent=2), encoding="utf-8")
+            os.replace(tmp, LAUNCHER_DIAG_FILE)
+    except Exception as e:
+        try:
+            _log(f"launcher-diag.json লেখা গেল না — app চলবে: {e!r}")
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------- shared state
@@ -1476,6 +1685,17 @@ def _set_server_status(text: str, kind: str) -> None:
             text=text, kind=kind, since=time.time(),
             show_check=(kind == "ok" and prev_kind != "ok"))
     _log(f"সার্ভার অবস্থা: {text}")
+    # v2.12: supervisor-এর অবস্থাই boot ধাপে (splash checklist) যাক
+    try:
+        if kind == "ok":
+            if not _health_ok_at[0]:
+                _health_ok_at[0] = time.time()
+            _boot_step("server", "সার্ভার চালু আছে", done=True)
+            _boot_step("health", "সার্ভার সাড়া দিচ্ছে ✓", done=True)
+        elif kind in ("starting", "restarting"):
+            _boot_step("health", text)
+    except Exception:
+        pass
     _apply_server_banner_async()
 
 
@@ -1572,6 +1792,13 @@ def _spawn_server_child():
                        str(Path(__file__).resolve()), "--sokhi-server"]
             env = dict(os.environ)
             env["SOKHI_SERVER_CHILD"] = "1"
+            # v2.12: safe mode + launcher diagnostic server-কে জানাও
+            # (শুধু পথ/version — key/PIN কখনো env-এ নয়)।
+            if _SAFE_MODE:
+                env["SOKHI_SAFE_MODE"] = "1"
+            env["SOKHI_LAUNCHER_VERSION"] = LAUNCHER_VERSION
+            env["SOKHI_LAUNCHER_DIAG"] = str(LAUNCHER_DIAG_FILE)
+            env["SOKHI_EXE_PATH"] = str(sys.executable)
             env["PYTHONIOENCODING"] = "utf-8"
             env.setdefault("PYTHONUTF8", "1")
             kwargs = {"cwd": str(APP_DIR), "env": env,
@@ -1595,6 +1822,10 @@ def _spawn_server_child():
             _log(f"server child চালু করা গেল না: {e!r}")
             return None
     _log(f"server child চালু: pid={proc.pid}")
+    _boot_step("server",
+               "সার্ভার চালু করা হয়েছে — সাড়ার অপেক্ষা করছি…",
+               done=True)
+    _boot_step("health", "সার্ভারের সাড়ার অপেক্ষা করছি (health check)…")
     return proc
 
 
@@ -1913,7 +2144,17 @@ def _run_server_child() -> int:
     শুরুতেই webbrowser.open() ডাকলে সেটা সার্ভার ওঠা পর্যন্ত চুপ
     রাখি; পরে chat-এর 'YouTube খোলো' জাতীয় কমান্ডে আসলটা ফেরত।"""
     os.environ["SOKHI_SERVER_CHILD"] = "1"
+    # v2.12: পুরনো launcher/হাতে চালু হলেও flag/arg থেকে safe mode
+    # ধরো; diagnostic পথটাও server-এর জানা থাকুক।
+    if _SAFE_MODE:
+        os.environ["SOKHI_SAFE_MODE"] = "1"
+    os.environ.setdefault("SOKHI_LAUNCHER_VERSION", LAUNCHER_VERSION)
+    os.environ.setdefault("SOKHI_LAUNCHER_DIAG", str(LAUNCHER_DIAG_FILE))
+    os.environ.setdefault("SOKHI_EXE_PATH", str(sys.executable))
     _stdio_for_server_child()
+    if _SAFE_MODE:
+        print(f"Safe mode চালু ({_SAFE_MODE_SOURCE}) — "
+              "SOKHI_SAFE_MODE=1", flush=True)
     try:
         faulthandler.enable(file=sys.stderr)
     except Exception:
@@ -1983,6 +2224,14 @@ def _splash_logo_html() -> str:
 
 def _build_splash_html() -> str:
     logo = _splash_logo_html()
+    # v2.12: জানালা খোলার আগের ধাপগুলোও checklist-এ দেখাও
+    try:
+        with _boot_steps_lock:
+            steps_html = _splash_steps_html_locked()
+            current = _boot_current_text[0]
+    except Exception:
+        steps_html, current = "", "Sokhi চালু হচ্ছে…"
+    safe_display = "block" if _SAFE_MODE else "none"
     return f"""<!doctype html>
 <html lang="bn"><head><meta charset="utf-8">
 <title>Sokhi</title>
@@ -1997,10 +2246,16 @@ def _build_splash_html() -> str:
   h1{{font-size:22px;margin:0;font-weight:600}}
   p{{margin:0;opacity:.75;font-size:15px;text-align:center;padding:0 24px}}
   p.small{{font-size:13px;opacity:.55}}
+  p.safe{{display:{safe_display};background:#7c2d12;color:#fed7aa;
+       padding:5px 16px;border-radius:999px;font-size:14px;opacity:1}}
+  ul#steps{{margin:4px 0 0;padding:0;list-style:none;font-size:14px;
+       line-height:1.9;text-align:left}}
 </style></head>
 <body>{logo}<h1>Sokhi</h1>
 <p>তোমার নিজের AI সঙ্গী — সম্পূর্ণ ফ্রি, তোমার PC-তেই</p>
-<p class="small" id="step">Sokhi চালু হচ্ছে…</p></body></html>"""
+<p class="safe" id="safe-mode">Safe mode চালু আছে বাবু</p>
+<p class="small" id="step">{current}</p>
+<ul id="steps">{steps_html}</ul></body></html>"""
 
 
 # v2.11: splash HTML import-এর সময় বানানো নয় (logo base64 পড়া
@@ -2031,9 +2286,16 @@ _SPLASH_FALLBACK_HTML = """<!doctype html>
   @keyframes p{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}
   h1{font-size:22px;margin:0;font-weight:600}
   p{margin:0;opacity:.75;font-size:15px}
+  p.safe{display:none;background:#7c2d12;color:#fed7aa;
+       padding:5px 16px;border-radius:999px;font-size:14px;opacity:1}
+  ul#steps{margin:4px 0 0;padding:0;list-style:none;font-size:14px;
+       line-height:1.9;text-align:left}
 </style></head>
 <body><div class="orb"></div><h1>Sokhi</h1>
-<p>তোমার নিজের AI সঙ্গী — সম্পূর্ণ ফ্রি, তোমার PC-তেই</p></body></html>"""
+<p>তোমার নিজের AI সঙ্গী — সম্পূর্ণ ফ্রি, তোমার PC-তেই</p>
+<p class="safe" id="safe-mode">Safe mode চালু আছে বাবু</p>
+<p id="step">Sokhi চালু হচ্ছে…</p>
+<ul id="steps"></ul></body></html>"""
 
 
 _splash_last = [""]
@@ -2065,11 +2327,21 @@ def _load_when_ready(window) -> None:
         _quit_event.wait(1.0)
     if _quit_event.is_set():
         return
+    if not _health_ok_at[0]:
+        _health_ok_at[0] = time.time()
+    _boot_step("health", "সার্ভার সাড়া দিচ্ছে ✓", done=True)
+    _boot_step("page", "Sokhi-র পেজ খুলছি…")
     _splash_step(window, "পেজ খুলছি…")
     try:
         window.load_url(URL)
+        _page_loaded.set()
+        _boot_step("page", "পেজ খোলার নির্দেশ দেওয়া হয়েছে ✓",
+                   done=True)
     except Exception as e:
         _log(f"উইন্ডোতে পেজ লোড ব্যর্থ: {e!r}")
+        _boot_step("page",
+                   "পেজ খুলতে সমস্যা হলো — browser-এ খুলে দিচ্ছি বাবু…")
+        _open_browser_fallback("পেজ লোড ব্যর্থ")
     _log(f"জানালায় পেজ লোড: {time.time() - _t0:.1f}s")
     # Navigation শেষ হলে বর্তমান অবস্থা আবার বসাও (banner থাকলে
     # থাকুক, সুস্থ হলে ✓ দেখিয়ে সরে যাক)।
@@ -2183,11 +2455,102 @@ def _mic_permission_watcher(window) -> None:
          "settings ও Settings-এর মাইক টেস্ট দেখো")
 
 
+def _open_browser_fallback(reason: str) -> bool:
+    """v2.12 safe path: WebView2 আটকে গেলে/ব্যর্থ হলে default
+    browser-এ Sokhi খোলো (একবারই)। জানালা জোর করে মারা হয় না —
+    সেটা পরে সেরে উঠলে দুটোই চলবে, supervisor/tray আগের মতোই।
+    সার্ভার তখনো না উঠলে সুস্থ হওয়া পর্যন্ত অল্প অপেক্ষা (সর্বোচ্চ
+    ৩০ সেকেন্ড) করে খোলো, যাতে browser-এ error পেজ না আসে।"""
+    if _browser_fallback_opened.is_set() or _quit_event.is_set():
+        return False
+    _browser_fallback_opened.set()
+    _webview_failed[0] = True
+    msg = (f"জানালা সাড়া দিচ্ছে না বাবু ({reason}) — ঝুলে না থেকে "
+           f"default browser-এ Sokhi খুলে দিচ্ছি: {URL}")
+    _log(msg)
+    _boot_step("webview", msg)
+    _write_launcher_diag({"webview_fallback": reason,
+                          "webview_fallback_at":
+                          time.strftime("%Y-%m-%d %H:%M:%S")})
+    try:
+        show_toast("Sokhi", msg)
+    except Exception:
+        pass
+    try:
+        deadline = time.time() + 30.0
+        while (time.time() < deadline and not _quit_event.is_set()
+               and not _health_check(1.0)[0]):
+            _quit_event.wait(1.0)
+        if _quit_event.is_set():
+            return False
+        ok = bool(_orig_browser_open(URL))
+        _log("default browser-এ Sokhi খোলা হলো ✓" if ok else
+             f"default browser খোলা গেল না — নিজে {URL} খোলো বাবু।")
+        return ok
+    except Exception as e:
+        _log(f"default browser fallback ব্যর্থ: {e!r} — "
+             f"নিজে {URL} খোলো বাবু।")
+        return False
+
+
+def _webview_watchdog() -> None:
+    """WebView2 পাহারা (শুধু চালুর প্রথম ৫ মিনিট, আলাদা thread):
+    GUI loop ২০ সেকেন্ডে না উঠলে, health-এর ২০ সেকেন্ড পরেও পেজ
+    না খুললে, বা UI heartbeat ২০ সেকেন্ড আটকে থাকলে default
+    browser fallback। pywebview start main thread-এই থাকে — এই
+    thread শুধু পাশ থেকে browser খোলে, কিছু kill করে না।"""
+    try:
+        t0 = time.time()
+        gui_deadline = t0 + _WEBVIEW_TIMEOUT_S
+        while not _quit_event.is_set() \
+                and not _webview_watchdog_cancel.is_set():
+            now = time.time()
+            if now - t0 > _WEBVIEW_WATCH_S:
+                return
+            if not _gui_loop_running.is_set():
+                if now >= gui_deadline:
+                    _open_browser_fallback(
+                        f"WebView2 জানালা {_WEBVIEW_TIMEOUT_S:.0f} "
+                        "সেকেন্ডে সাড়া দেয়নি")
+                    return
+            elif not _page_loaded.is_set():
+                # সার্ভার সুস্থ অথচ পেজ খুলছে না = জানালার সমস্যা।
+                # সার্ভারই না উঠলে browser-এও কিছু আসবে না —
+                # তখন supervisor-এর banner/restart-ই পথ।
+                if (_health_ok_at[0]
+                        and now - _health_ok_at[0] > _WEBVIEW_TIMEOUT_S):
+                    _open_browser_fallback(
+                        "সার্ভার ঠিক আছে কিন্তু জানালায় পেজ খুলছে না")
+                    return
+            elif _heartbeat["armed"]:
+                stall = now - _heartbeat["ts"]
+                if stall > _WEBVIEW_TIMEOUT_S:
+                    _open_browser_fallback(
+                        f"জানালা {stall:.0f} সেকেন্ড আটকে আছে")
+                    return
+            _quit_event.wait(1.0)
+    except Exception as e:
+        try:
+            _log(f"WebView2 watchdog-এ ভুল — app চলবে: {e!r}")
+        except Exception:
+            pass
+
+
 def _open_pywebview() -> bool:
     global _main_window, _webview_mod
+    _boot_step("webview", "WebView2 জানালা খুলছি…")
+    # Watchdog import/create_window-এর আগেই — ওগুলো আটকালেও
+    # ২০ সেকেন্ডে browser fallback আসবে, ঝুলে থাকা নয়।
+    try:
+        threading.Thread(target=_webview_watchdog,
+                         name="sokhi-webview-watchdog",
+                         daemon=True).start()
+    except Exception as e:
+        _log(f"WebView2 watchdog চালু করা গেল না: {e!r}")
     try:
         import webview
     except Exception:
+        _webview_watchdog_cancel.set()
         return False
     _webview_mod = webview
     _set_autoplay_arg()  # v2.10: env BEFORE any window is created
@@ -2213,6 +2576,9 @@ def _open_pywebview() -> bool:
         def _after_start():
             # mini window only after the GUI loop is running (creating
             # it before start() was a cross-thread UI call)
+            _gui_loop_running.set()
+            _boot_step("webview", "WebView2 জানালা খুলেছে ✓", done=True)
+            _push_splash_steps_async()  # আগের ধাপগুলো replay
             _heartbeat_pump()
             threading.Thread(target=_ui_ping_loop, args=(window,),
                              name="sokhi-ui-ping", daemon=True).start()
@@ -2236,13 +2602,25 @@ def _open_pywebview() -> bool:
                 _log("renderer: pywebview default (edgechromium arg "
                      "সমর্থিত নয় এই সংস্করণে)")
             except TypeError:
+                # _after_start ছাড়া start — GUI চলছে ধরে watchdog-কে
+                # ভুল fallback থেকে আটকাও (heartbeat armed নয়)।
+                _gui_loop_running.set()
+                _boot_step("webview", "WebView2 জানালা খুলেছে ✓",
+                           done=True)
                 webview.start()
         except Exception as e:
             # WebView2 profile lock / Defender প্রথম scan জাতীয় বাধা:
-            # পরের চালুতে বিকল্প profile, এবার browser app মোডে জানালা
+            # পরের চালুতে বিকল্প profile, এবার default browser-এ
             # খুলুক — "not responding" হয়ে ঝুলে থাকা নয়।
+            _webview_failed[0] = True
+            _webview_watchdog_cancel.set()
             _log(f"WebView2 জানালা আটকে গেছে ({e!r}) — পরের চালুতে "
-                 "বিকল্প profile ব্যবহার হবে, এবার browser মোডে খুলছি।")
+                 "বিকল্প profile ব্যবহার হবে, এবার default browser-এ "
+                 "খুলছি বাবু।")
+            _boot_step("webview",
+                       "WebView2 জানালা খুলল না — default browser-এ "
+                       "খুলছি বাবু…")
+            _write_launcher_diag({"webview_fallback": f"start ব্যর্থ: {e!r}"})
             try:
                 (DATA_DIR / "webview2-use-alt.flag").write_text(
                     time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
@@ -2250,9 +2628,16 @@ def _open_pywebview() -> bool:
                 pass
             return False
         # উইন্ডো (লুকানো হলেও) চলা পর্যন্ত এখানেই থাকে
+        _webview_watchdog_cancel.set()
         return True
     except Exception as e:
-        _log(f"pywebview উইন্ডো ব্যর্থ, fallback-এ যাচ্ছি: {e!r}")
+        _webview_failed[0] = True
+        _webview_watchdog_cancel.set()
+        _log(f"pywebview উইন্ডো ব্যর্থ, default browser fallback-এ "
+             f"যাচ্ছি: {e!r}")
+        _boot_step("webview",
+                   "জানালা বানানো গেল না — default browser-এ খুলছি বাবু…")
+        _write_launcher_diag({"webview_fallback": f"window ব্যর্থ: {e!r}"})
         return False
 
 
@@ -2299,6 +2684,12 @@ def open_window(supervisor_thread: threading.Thread | None) -> bool:
     # ১) নিজের আসল উইন্ডো (pywebview)
     if _open_pywebview():
         return True
+    # v2.12 safe path: WebView2 ব্যর্থ হলে সরাসরি default browser
+    # (watchdog আগেই খুলে থাকলে once-guard দ্বিতীয়বার খুলবে না)।
+    if _webview_failed[0]:
+        _open_browser_fallback("WebView2 জানালা ব্যর্থ")
+        _keep_alive(supervisor_thread)
+        return True
     # Fallback মোডেও tray/supervisor চলতে থাকে — keep-alive
     # _quit_event দেখে, tray থেকে "সম্পূর্ণ বন্ধ করো" দিলেই থামে।
     # ২) Edge/Chrome --app মোড (ট্যাব/অ্যাড্রেস বার ছাড়া)
@@ -2326,7 +2717,11 @@ def open_window(supervisor_thread: threading.Thread | None) -> bool:
 # ------------------------------------------------------------------- main
 def main() -> int:
     _stdio_to_log()
-    _boot_log("launcher start")
+    _boot_log(f"launcher start (v{LAUNCHER_VERSION})")
+    if _SAFE_MODE:
+        _log(f"Safe mode চালু আছে বাবু ({_SAFE_MODE_SOURCE}) — "
+             "server child SOKHI_SAFE_MODE=1 পাবে।")
+    _boot_step("mutex", "একটাই Sokhi চলছে কিনা যাচাই করছি (mutex)…")
     if not _acquire_single_instance():
         _log("Sokhi আগেই চলছে — দ্বিতীয় জানালা নয়, চলমানটাই সামনে "
              "আনছি।")
@@ -2345,7 +2740,16 @@ def main() -> int:
                 except Exception:
                     pass
         return 0
+    _boot_step("mutex", "যাচাই শেষ — এই Sokhi-টাই চলবে ✓", done=True)
     _boot_log("single-instance acquired")
+    # v2.12: diagnostic ফাইল আগেই লিখে রাখো — server ওঠার আগেই
+    # আটকালেও exe/_internal/version-এর তথ্য log-এর পাশে থাকবে।
+    _write_launcher_diag()
+    _log(f"launcher diagnostic: {LAUNCHER_DIAG_FILE} "
+         f"(exe={sys.executable}, "
+         f"_internal={'আছে' if (APP_DIR / '_internal').is_dir() else 'নেই'}, "
+         f"version={LAUNCHER_VERSION}, "
+         f"safe_mode={'হ্যাঁ' if _SAFE_MODE else 'না'})")
     # --explain <path>: mux-এর বাইরে, main-এর একদম শুরুতে ধরা হয়;
     # আসল কাজটা সার্ভার ওঠার পর (_do_explain)।
     explain_path = _parse_explain_arg()
@@ -2368,6 +2772,7 @@ def main() -> int:
         target=_supervisor_loop, name="sokhi-supervisor", daemon=True)
     supervisor_thread.start()
     _boot_log("supervisor started")
+    _boot_step("server", "সার্ভার চালু করছি (supervisor পাহারায়)…")
 
     def _bg_services():
         time.sleep(0.5)  # জানালা আগে; ভেতরের plan নিজেই stagger করে
@@ -2393,6 +2798,7 @@ def main() -> int:
                          name="sokhi-explain").start()
 
     _boot_log("opening window")
+    _boot_step("webview", "জানালা খুলছি…")
     try:
         ok = open_window(supervisor_thread)
     except KeyboardInterrupt:
