@@ -50,13 +50,10 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-try:
-    # Frozen bundle-এ edge_tts (ও তার সঙ্গীরা) যেন অবশ্যই ঢোকে —
-    # শুধু এই import-টার জন্যই রাখা; ব্যর্থ হলে সমস্যা নেই, sokhi.py
-    # নিজেই PATH-এর edge-tts.exe খুঁজে নেয়।
-    import edge_tts  # noqa: F401
-except Exception:
-    edge_tts = None
+# v2.6 startup: edge_tts এখানে import নয় (frozen exe-তে ভারী) —
+# build-sokhi-exe.bat-এ --hidden-import edge_tts আছে, bundle-এ
+# ঠিকই ঢুকবে; দরকার হলে sokhi.py নিজে খুঁজে নেয়।
+edge_tts = None
 
 PORT = 8765
 URL = f"http://127.0.0.1:{PORT}"  # v2.5: secure context + mic origin
@@ -1215,7 +1212,7 @@ def _build_splash_html() -> str:
 </style></head>
 <body>{logo}<h1>Sokhi</h1>
 <p>তোমার নিজের AI সঙ্গী — সম্পূর্ণ ফ্রি, তোমার PC-তেই</p>
-<p class="small">Sokhi চালু হচ্ছে…</p></body></html>"""
+<p class="small" id="step">Sokhi চালু হচ্ছে…</p></body></html>"""
 
 
 try:
@@ -1239,15 +1236,35 @@ except Exception:
 <p>তোমার নিজের AI সঙ্গী — সম্পূর্ণ ফ্রি, তোমার PC-তেই</p></body></html>"""
 
 
+def _splash_step(window, text: str) -> None:
+    try:
+        window.evaluate_js(
+            "var e=document.getElementById('step');"
+            "if(e)e.textContent=%r;" % text)
+    except Exception:
+        pass
+
+
 def _load_when_ready(window) -> None:
-    for _ in range(160):  # সর্বোচ্চ ~40 সেকেন্ড
+    _t0 = time.time()
+    _splash_step(window, "সার্ভার জাগছে…")
+    for _ in range(360):  # সর্বোচ্চ ~90 সেকেন্ড
+        if _server_error:
+            _splash_step(window, "সমস্যা হয়েছে — data/sokhi-app.log দেখো")
+            return
         if server_up(0.5):
             break
+        _el = int(time.time() - _t0)
+        if _el >= 3:
+            _splash_step(window,
+                         f"সার্ভার জাগছে… ({_el} সেকেন্ড) একটু অপেক্ষা করো বাবু")
         time.sleep(0.25)
+    _splash_step(window, "পেজ খুলছি…")
     try:
         window.load_url(URL)
     except Exception as e:
         _log(f"উইন্ডোতে পেজ লোড ব্যর্থ: {e!r}")
+    _log(f"জানালায় পেজ লোড: {time.time() - _t0:.1f}s")
 
 
 
@@ -1471,43 +1488,58 @@ def main() -> int:
     # --explain <path>: mux-এর বাইরে, main-এর একদম শুরুতে ধরা হয়;
     # আসল কাজটা সার্ভার ওঠার পর (_do_explain)।
     explain_path = _parse_explain_arg()
+    _boot_t0 = time.time()
     try:
         _load_settings()
     except Exception as e:
         _log(f"settings লোড ব্যর্থ — default দিয়ে চলছি: {e!r}")
-    try:
-        _start_background_services()
-    except Exception as e:
-        _log(f"background সেবা চালুতে ভুল — মূল app চলবে: {e!r}")
 
     if not SOKHI_PY.exists():
         _log(f"sokhi.py পাওয়া যাচ্ছে না: {SOKHI_PY} — "
              "Sokhi.exe অবশ্যই sokhi.py-র পাশের ফোল্ডারেই থাকতে হবে।")
         return 2
 
+    # v2.6 startup: সার্ভার thread আগে ছাড়ো, জানালা (splash) সঙ্গে
+    # সঙ্গে খোলো — সার্ভারের জন্য অপেক্ষা করে বসে থাকা নয়। tray/
+    # hotkey/health জাতীয় background সেবা আলাদা thread-এ, boot
+    # আটকায় না।
     server_thread = None
     we_started = False
-    if server_up(0.8):
+    if server_up(0.25):
         _log("সার্ভার আগেই চলছে — দ্বিতীয় কপি নয়, শুধু উইন্ডো খুলছি।")
     else:
         server_thread = threading.Thread(target=_run_server_thread,
                                          name="sokhi-server", daemon=True)
         server_thread.start()
         we_started = True
-        if not wait_for_server():
-            _log(f"সার্ভার উঠল না। ত্রুটি: {_server_error or 'অজানা'} — "
-                 f"বিস্তারিত: {LOG_FILE}")
-            return 3
-        # সার্ভার উঠে গেছে মানে sokhi.py-র শুরুর webbrowser.open ইতিমধ্যে
-        # পেরিয়ে গেছে — আসল webbrowser.open ফিরিয়ে দিই (chat কমান্ডের জন্য)।
-        webbrowser.open = _orig_browser_open
-        _log(f"সার্ভার চালু: {URL}")
 
-    # সার্ভার তৈরি — এখন --explain-এর ফাইলটা Sokhi-কে বোঝাতে পাঠাই,
-    # তারপর স্বাভাবিক উইন্ডো-প্রবাহ।
+        def _restore_browser_open():
+            if wait_for_server():
+                webbrowser.open = _orig_browser_open
+                _log(f"সার্ভার চালু: {URL} "
+                     f"({time.time() - _boot_t0:.1f}s)")
+            else:
+                _log(f"সার্ভার উঠল না। ত্রুটি: "
+                     f"{_server_error or 'অজানা'} — বিস্তারিত: {LOG_FILE}")
+
+        threading.Thread(target=_restore_browser_open, daemon=True,
+                         name="sokhi-boot-watch").start()
+
+    def _bg_services():
+        time.sleep(1.5)  # জানালা আগে দেখা যাক
+        try:
+            _start_background_services()
+        except Exception as e:
+            _log(f"background সেবা চালুতে ভুল — মূল app চলবে: {e!r}")
+
+    threading.Thread(target=_bg_services, daemon=True,
+                     name="sokhi-bg-services").start()
+
     if explain_path:
         try:
-            _do_explain(explain_path)
+            if wait_for_server():
+                webbrowser.open = _orig_browser_open
+                _do_explain(explain_path)
         except Exception as e:
             _log(f"--explain সামলাতে ভুল: {e!r}")
 
