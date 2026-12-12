@@ -88,6 +88,431 @@ def _server_child():
     return os.environ.get("SOKHI_SERVER_CHILD") == "1"
 
 
+# ------------------------------------------------- v2.12 emergency safe mode
+# Windows-এ v2.11-তেও "not responding" হলে জরুরি হালকা পথ: env
+# SOKHI_SAFE_MODE=1 অথবা data/safe-mode.flag থাকলে "/"-এ ভারী মূল
+# পেজের বদলে শুধু chat + কল বোতাম + সাধারণ composer-এর হালকা পেজ
+# যায় (panel/avatar/animation/polling/ভারী init fetch কিছুই নেই),
+# আর deferred boot-এর ভারী কাজও safe mode-এ চলে না। কোনো data,
+# feature বা approval মুছে/বদলে যায় না — flag তুলে restart করলেই
+# normal mode ফিরে আসে। Diagnostic report-এ key/PIN/token কখনো নয়।
+
+SAFE_MODE_FLAG = DATA / "safe-mode.flag"
+DIAGNOSTIC_FILE = DATA / "diagnostic-report.txt"
+LAUNCHER_DIAG_FILE = DATA / "launcher-diag.json"
+
+
+def _safe_mode_source():
+    """'' (normal) / 'env' / 'flag' / 'env+flag'।"""
+    env = os.environ.get("SOKHI_SAFE_MODE") == "1"
+    try:
+        flag = SAFE_MODE_FLAG.exists()
+    except Exception:
+        flag = False
+    if env and flag:
+        return "env+flag"
+    if env:
+        return "env"
+    if flag:
+        return "flag"
+    return ""
+
+
+def _safe_mode():
+    return bool(_safe_mode_source())
+
+
+def _safe_mode_set(enabled):
+    """Flag বসানো/তোলা। কার্যকর হয় পরের restart-এ — নির্দেশ বাংলায়।"""
+    try:
+        if enabled:
+            DATA.mkdir(parents=True, exist_ok=True)
+            SAFE_MODE_FLAG.write_text(
+                "safe mode চালু করা হয়েছে: %s\n"
+                % datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                encoding="utf-8")
+            return {"ok": True, "safe_mode": _safe_mode(),
+                    "flag": True,
+                    "message": "Safe mode চালু করে রাখলাম বাবু ✓ এবার "
+                               "Sokhi পুরোপুরি বন্ধ করে আবার চালাও — "
+                               "তখন হালকা পেজ খুলবে (শুধু chat আর কল)।"}
+        try:
+            SAFE_MODE_FLAG.unlink()
+        except FileNotFoundError:
+            pass
+        if os.environ.get("SOKHI_SAFE_MODE") == "1":
+            return {"ok": True, "safe_mode": True, "flag": False,
+                    "message": "Flag তুলে দিলাম বাবু, কিন্তু "
+                               "SOKHI_SAFE_MODE=1 পরিবেশ-সেটিংটা এখনো "
+                               "চালু আছে — ওটা বন্ধ করে Sokhi বন্ধ করে "
+                               "আবার চালালে normal mode ফিরবে।"}
+        return {"ok": True, "safe_mode": False, "flag": False,
+                "message": "Normal mode-এ ফেরার ব্যবস্থা হলো বাবু ✓ "
+                           "এবার Sokhi পুরোপুরি বন্ধ করে আবার চালাও — "
+                           "তখন আগের পুরো পেজটাই খুলবে।"}
+    except Exception:
+        return {"ok": False,
+                "error": "Safe mode-এর flag বদলাতে পারলাম না বাবু — "
+                         "data ফোল্ডারে লেখা যাচ্ছে কিনা দেখো।"}
+
+
+def _diag_secret_values():
+    """Report থেকে ঢাকতে হবে এমন আসল মান (config-এর key/token + PIN)।
+    মানগুলো নিজে কখনো report-এ যায় না, শুধু মুছতে ব্যবহৃত হয়।"""
+    vals = []
+    try:
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            for k, v in cfg.items():
+                if isinstance(v, str) and len(v) >= 6 and re.search(
+                        r"key|token|password|passwd|pin|secret|auth",
+                        str(k), re.I):
+                    vals.append(v)
+    except Exception:
+        pass
+    return vals
+
+
+def _diag_sanitize(text):
+    s = str(text if text is not None else "")
+    for v in _diag_secret_values():
+        s = s.replace(v, "[ঢাকা]")
+    try:
+        pin = PIN_FILE.read_text(encoding="utf-8").strip()
+        if pin:
+            s = re.sub(r"\b" + re.escape(pin) + r"\b", "[ঢাকা]", s)
+    except Exception:
+        pass
+    s = re.sub(r"(?i)\b(api[_-]?key|access[_-]?token|token|password|"
+               r"passwd|pin|secret|authorization)\b\s*[:=]\s*"
+               r"[^\s,;\"']+", r"\1=[ঢাকা]", s)
+    s = re.sub(r"(?i)\b(api[_-]?key|access[_-]?token|token|password|"
+               r"passwd|secret|authorization)\b\s+"
+               r"[A-Za-z0-9._\-+/=]{6,}", r"\1=[ঢাকা]", s)
+    s = re.sub(r"(?i)\bbearer\s+[^\s,;\"']+", "Bearer [ঢাকা]", s)
+    s = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[ঢাকা]", s)
+    s = re.sub(r"\bsk-[0-9A-Za-z_\-]{10,}", "[ঢাকা]", s)
+    s = re.sub(r"([?&](?:key|token|pin|password)=)[^&\s]+",
+               r"\1[ঢাকা]", s, flags=re.I)
+    s = re.sub(r"\b[0-9a-fA-F]{40,}\b", "[ঢাকা]", s)
+    return s
+
+
+def _diag_redact_obj(obj, depth=0):
+    """launcher-diag.json-এর মতো অজানা JSON: গোপন নামের ক্ষেত্র ঢাকো।"""
+    if depth > 4:
+        return "…"
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in list(obj.items())[:60]:
+            if re.search(r"key|token|password|passwd|pin|secret|auth",
+                         str(k), re.I):
+                out[str(k)] = "[ঢাকা]"
+            else:
+                out[str(k)] = _diag_redact_obj(v, depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [_diag_redact_obj(v, depth + 1) for v in obj[:30]]
+    if isinstance(obj, str):
+        return _diag_sanitize(obj)[:500]
+    return obj
+
+
+def _diag_log_tail():
+    """সবচেয়ে নতুন log ফাইলগুলোর শেষ লাইন (sanitize করা)।"""
+    names = ("sokhi-app.log", "v28-watchdog.log", "gemini-error.log",
+             "stt-error.log", "voice-error.log", "latency.log")
+    found = []
+    for name in names:
+        p = DATA / name
+        try:
+            if p.is_file():
+                found.append((p.stat().st_mtime, p))
+        except Exception:
+            pass
+    found.sort(reverse=True)
+    lines = []
+    for _mt, p in found[:3]:
+        try:
+            with p.open("rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536))
+                tail = fh.read().decode("utf-8", "replace")
+            rows = [r for r in tail.splitlines() if r.strip()][-30:]
+            lines.append("--- %s (শেষ %d লাইন) ---" % (p.name, len(rows)))
+            lines.extend(_diag_sanitize(r)[:300] for r in rows)
+        except Exception:
+            lines.append("--- %s পড়া গেল না ---" % p.name)
+    if not lines:
+        lines.append("(কোনো log ফাইল পাইনি)")
+    return lines
+
+
+def _diagnostic_report_text():
+    """এক ক্লিকের সমস্যা-report: version, exe/launcher পথ, _internal,
+    server health/uptime, safe mode অবস্থা, শেষ log লাইন।
+    key/PIN/token কখনো নয় (sanitize + ক্ষেত্র-ঢাকা)।"""
+    ver = str(globals().get("APP_VERSION") or "?")
+    daily = ""
+    try:
+        vj = json.loads(VERSION_FILE.read_text(encoding="utf-8"))
+        if isinstance(vj, dict):
+            daily = str(vj.get("daily_version") or "")
+    except Exception:
+        pass
+    exe = str(sys.executable or "")
+    exe_dir = Path(exe).parent if exe else BASE
+    internal = []
+    for cand in (BASE / "_internal", exe_dir / "_internal",
+                 BASE.parent / "_internal"):
+        entry = "%s : %s" % (cand, "আছে" if cand.is_dir() else "নেই")
+        if entry not in internal:
+            internal.append(entry)
+    uptime = int(max(0.0, time.time() - _SERVER_BOOT_TS))
+    src = _safe_mode_source()
+    out = [
+        "Sokhi Desktop — সমস্যার report",
+        "বানানো: %s" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "(এই report-এ key/PIN/token নেই — পাঠানো নিরাপদ)",
+        "",
+        "Version: v%s%s" % (ver, (" (daily %s)" % daily) if daily else ""),
+        "Python: %s (%s)" % (sys.version.split()[0], sys.platform),
+        "Frozen exe: %s" % ("হ্যাঁ" if getattr(sys, "frozen", False)
+                            else "না"),
+        "Exe/launcher পথ (sys.executable): %s" % exe,
+        "sokhi.py পথ: %s" % Path(__file__).resolve(),
+        "App ফোল্ডার (BASE): %s" % BASE,
+        "Data ফোল্ডার: %s (%s)" % (DATA, "আছে" if DATA.is_dir()
+                                   else "নেই"),
+        "config.json: %s · pin.txt: %s (মান দেখানো হয়নি)"
+        % ("আছে" if CONFIG_FILE.exists() else "নেই",
+           "আছে" if PIN_FILE.exists() else "নেই"),
+        "",
+        "_internal ফোল্ডার:",
+    ]
+    out.extend("  " + e for e in internal)
+    out += [
+        "",
+        "Server health: চলছে (এই report server-ই বানিয়েছে)",
+        "Server PID: %d · port: %d · uptime: %d সেকেন্ড"
+        % (os.getpid(), PORT, uptime),
+        "Server child মোড (UI supervisor-এর অধীনে): %s"
+        % ("হ্যাঁ" if _server_child() else "না"),
+        "চলমান thread: %d" % threading.active_count(),
+        "",
+        "Safe mode: %s%s" % ("চালু" if src else "বন্ধ",
+                             (" (কারণ: %s)" % src) if src else ""),
+        "Safe-mode flag (%s): %s"
+        % (SAFE_MODE_FLAG, "আছে" if SAFE_MODE_FLAG.exists() else "নেই"),
+        "SOKHI_SAFE_MODE env: %s"
+        % ("1" if os.environ.get("SOKHI_SAFE_MODE") == "1" else "বসানো নেই"),
+        "",
+        "Launcher diagnostic (%s):" % LAUNCHER_DIAG_FILE,
+    ]
+    if LAUNCHER_DIAG_FILE.exists():
+        try:
+            diag = json.loads(
+                LAUNCHER_DIAG_FILE.read_text(encoding="utf-8"))
+            out.append(_diag_sanitize(json.dumps(
+                _diag_redact_obj(diag), ensure_ascii=False,
+                indent=1))[:4000])
+        except Exception:
+            out.append("(ফাইলটা আছে, কিন্তু পড়া/বোঝা গেল না)")
+    else:
+        out.append("(ফাইলটা নেই)")
+    out += ["", "শেষ log লাইন:"]
+    out.extend(_diag_log_tail())
+    return _diag_sanitize("\n".join(out)) + "\n"
+
+
+def _diagnostic_report_make():
+    try:
+        text = _diagnostic_report_text()
+        DATA.mkdir(parents=True, exist_ok=True)
+        DIAGNOSTIC_FILE.write_text(text, encoding="utf-8")
+        return {"ok": True, "path": str(DIAGNOSTIC_FILE),
+                "report": text,
+                "message": "সমস্যার report বানিয়ে ফেললাম বাবু ✓ "
+                           "ফাইলটা আছে: %s — এতে key/PIN/token নেই, "
+                           "নিশ্চিন্তে পাঠাতে পারো।"
+                           % DIAGNOSTIC_FILE}
+    except Exception:
+        return {"ok": False,
+                "error": "Report বানাতে পারলাম না বাবু — data "
+                         "ফোল্ডারে লেখা যাচ্ছে কিনা দেখো।"}
+
+
+# v2.12: হালকা safe-mode পেজ। কোনো panel/avatar/animation/polling
+# নেই, init-এ কোনো fetch-ই নেই — শুধু chat, কল বোতাম, composer,
+# normal mode-এ ফেরা আর report বোতাম। __SAFE_SOURCE__/__APP_VERSION__
+# serve-এর সময় বসে।
+SAFE_HTML = r"""<!DOCTYPE html>
+<html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sokhi — Safe mode</title>
+<style>
+body{margin:0;font-family:'Nirmala UI','Segoe UI',sans-serif;background:#f6f4f1;color:#2b2320;font-size:15px}
+#wrap{max-width:720px;margin:0 auto;padding:16px;display:flex;flex-direction:column;height:100vh;box-sizing:border-box}
+h1{font-size:18px;margin:4px 0}
+.banner{background:#fff7e6;border:1px solid #f0d9a8;border-radius:12px;padding:10px 14px;margin:8px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+button{font-family:inherit;font-size:14px;cursor:pointer;border:1px solid #e7e0da;background:#fff;border-radius:10px;padding:8px 14px}
+button.primary{background:#c2527a;border-color:#c2527a;color:#fff;font-weight:600}
+#callBtn{background:#2e7d5b;border-color:#2e7d5b;color:#fff;font-weight:600}
+#msgs{flex:1;overflow-y:auto;padding:12px 2px}
+.msg{max-width:82%;padding:10px 14px;border-radius:16px;margin:0 0 12px;white-space:pre-wrap;word-break:break-word;line-height:1.6}
+.me{background:#c2527a;color:#fff;margin-left:auto;border-bottom-right-radius:6px}
+.her{background:#fff;border:1px solid #e7e0da;border-bottom-left-radius:6px}
+#composer{display:flex;gap:8px;padding:10px 0}
+#input{flex:1;font-family:inherit;font-size:15px;border:1px solid #e7e0da;border-radius:12px;padding:10px 12px;resize:none}
+#note{color:#8a7d76;font-size:13px;min-height:20px}
+#pinGate{display:none;position:fixed;inset:0;background:#f6f4f1;align-items:center;justify-content:center}
+#pinGate .box{background:#fff;border:1px solid #e7e0da;border-radius:16px;padding:26px;text-align:center;width:min(360px,92vw)}
+#pinInput{font-size:18px;text-align:center;width:160px;padding:9px;border:1px solid #e7e0da;border-radius:10px}
+</style></head><body>
+<div id="pinGate"><div class="box">
+<h2>আসসালামু আলাইকুম বাবু</h2>
+<p>ল্যাপটপে Sokhi চালু হলে স্ক্রিনে যে PIN দেখায়, সেটা দাও।</p>
+<input id="pinInput" inputmode="numeric" placeholder="PIN">
+<div style="margin-top:14px"><button class="primary" onclick="savePin()">ঢোকো</button></div>
+<p id="pinErr" style="color:#b3261e"></p></div></div>
+<div id="wrap">
+<h1>🌸 Sokhi <small id="ver"></small></h1>
+<div class="banner" id="banner"></div>
+<div class="row">
+<button id="callBtn" onclick="toggleCall()">📞 কল</button>
+<button onclick="goNormal()">সাধারণ (normal) মোডে ফেরো</button>
+<button onclick="makeReport()">সমস্যার report বানাও</button>
+</div>
+<div id="note"></div>
+<div id="msgs"></div>
+<div id="composer">
+<textarea id="input" rows="2" placeholder="সখীকে লেখো… (Enter পাঠাবে)"></textarea>
+<button class="primary" onclick="sendChat()">পাঠাও ➤</button>
+</div></div>
+<script>
+'use strict';
+var SAFE_SOURCE='__SAFE_SOURCE__';
+var APP_VERSION='__APP_VERSION__';
+function $(id){return document.getElementById(id)}
+function pin(){try{return localStorage.getItem('sokhi_pin')||''}catch(e){return ''}}
+function note(t){$('note').textContent=t||''}
+$('ver').textContent='v'+APP_VERSION+' · Safe mode';
+$('banner').textContent=(SAFE_SOURCE==='preview'
+ ?'এটা safe mode-এর হালকা পেজ (preview) — ভারী প্যানেল/avatar/animation বন্ধ, শুধু chat আর কল।'
+ :'Safe mode চলছে বাবু — অ্যাপ আটকে যাওয়ার সমস্যায় হালকা পেজ খুলেছি। ভারী প্যানেল/avatar/animation/polling বন্ধ, শুধু chat আর কল চলবে। তোমার সব data আগের মতোই আছে।');
+if(!pin())$('pinGate').style.display='flex';
+function savePin(){var v=$('pinInput').value.trim();if(!v)return;
+ try{localStorage.setItem('sokhi_pin',v)}catch(e){}
+ $('pinGate').style.display='none';$('input').focus()}
+$('pinInput').addEventListener('keydown',function(e){if(e.key==='Enter')savePin()});
+async function api(path,body){
+ var r=await fetch(path,{method:'POST',
+  headers:{'Content-Type':'application/json','X-PIN':pin()},
+  body:JSON.stringify(body||{})});
+ if(r.status===403){$('pinGate').style.display='flex';
+  $('pinErr').textContent='PIN মেলেনি গো — আবার দেখে দাও।';
+  throw new Error('pin')}
+ return r.json().catch(function(){return{}});
+}
+function addMsg(who,text){
+ var d=document.createElement('div');
+ d.className='msg '+(who==='me'?'me':'her');
+ d.textContent=text;$('msgs').appendChild(d);
+ $('msgs').scrollTop=$('msgs').scrollHeight;return d;
+}
+var sending=false;
+async function sendChat(textOverride){
+ var text=(textOverride!=null?textOverride:$('input').value).trim();
+ if(!text||sending)return null;
+ if(textOverride==null)$('input').value='';
+ sending=true;addMsg('me',text);
+ var think=addMsg('her','ভাবছি…');
+ try{
+  var r=await api('/api/chat',{message:text});
+  var reply=r.reply||r.error||'উত্তর পেলাম না গো, আরেকবার বলো।';
+  think.textContent=reply;
+  $('msgs').scrollTop=$('msgs').scrollHeight;
+  return reply;
+ }catch(e){think.textContent='সার্ভারের সাথে যোগাযোগ হলো না বাবু — অ্যাপটা চলছে কিনা দেখো।';return null}
+ finally{sending=false}
+}
+$('input').addEventListener('keydown',function(e){
+ if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendChat()}});
+/* হালকা কল: ব্রাউজারের গলা-চেনা + গলায় উত্তর, avatar/animation নেই।
+   Web Speech না থাকলে সৎভাবে বলে টাইপ করতে বলি। */
+var callOn=false,rec=null;
+function speakLight(text,done){
+ try{
+  var u=new SpeechSynthesisUtterance(text);u.lang='bn-BD';
+  var vs=speechSynthesis.getVoices()||[];
+  for(var i=0;i<vs.length;i++){
+   if((vs[i].lang||'').toLowerCase().indexOf('bn')===0){u.voice=vs[i];break}}
+  u.onend=function(){if(done)done()};
+  u.onerror=function(){if(done)done()};
+  speechSynthesis.cancel();speechSynthesis.speak(u);
+ }catch(e){if(done)done()}
+}
+function listenOnce(){
+ if(!callOn)return;
+ var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+ if(!SR){callOn=false;$('callBtn').textContent='📞 কল';
+  note('এই উইন্ডোতে মাইকে কথা চেনার ব্যবস্থা নেই বাবু — নিচে টাইপ করে কথা বলো, আমি আছি।');return}
+ rec=new SR();rec.lang='bn-BD';rec.interimResults=false;
+ note('শুনছি বাবু… বলো 🎙️');
+ rec.onresult=async function(ev){
+  var said='';
+  try{said=ev.results[0][0].transcript}catch(e){}
+  if(!said){listenOnce();return}
+  note('ভাবছি…');
+  var reply=await sendChat(said);
+  if(!callOn)return;
+  if(reply)speakLight(reply,function(){listenOnce()});
+  else listenOnce();
+ };
+ rec.onerror=function(){if(callOn)setTimeout(listenOnce,600)};
+ rec.onend=function(){};
+ try{rec.start()}catch(e){if(callOn)setTimeout(listenOnce,600)}
+}
+function toggleCall(){
+ callOn=!callOn;
+ $('callBtn').textContent=callOn?'📞 কল শেষ করো':'📞 কল';
+ if(callOn){note('কল শুরু বাবু…');
+  speakLight('আসসালামু আলাইকুম বাবু, আমি সখী। বলো, শুনছি।',
+   function(){listenOnce()});}
+ else{note('কল শেষ বাবু।');
+  try{if(rec)rec.stop()}catch(e){}
+  try{speechSynthesis.cancel()}catch(e){}}
+}
+async function goNormal(){
+ if(SAFE_SOURCE==='preview'){location.href='/';return}
+ if(!confirm('Normal mode-এ ফিরবে বাবু? Safe mode বন্ধ করে Sokhi আবার চালু করতে হবে।'))return;
+ try{
+  var r=await api('/api/safe_mode',{enabled:false});
+  note(r.message||r.error||'হলো না বাবু।');
+  if(r.message)addMsg('her',r.message);
+ }catch(e){note('সার্ভারের সাথে যোগাযোগ হলো না বাবু।')}
+}
+async function makeReport(){
+ note('Report বানাচ্ছি বাবু…');
+ try{
+  var r=await api('/api/diagnostic_report',{});
+  if(!r.ok){note(r.error||'Report হলো না বাবু।');return}
+  note(r.message||'Report তৈরি বাবু ✓');
+  addMsg('her',r.message||'Report তৈরি বাবু ✓');
+  var blob=new Blob([r.report||''],{type:'text/plain;charset=utf-8'});
+  var a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='diagnostic-report.txt';a.click();
+  setTimeout(function(){URL.revokeObjectURL(a.href)},4000);
+ }catch(e){note('সার্ভারের সাথে যোগাযোগ হলো না বাবু।')}
+}
+addMsg('her','আসসালামু আলাইকুম বাবু 🌸 Safe mode-এ আছি — হালকা পেজে chat আর কল চলবে। সমস্যা হলে "সমস্যার report বানাও" চাপ দিলে একটা report তৈরি হবে, সেটা পাঠিয়ে দিলেই আমি বুঝতে পারব।');
+</script></body></html>
+"""
+
+
 def queue_toast(title, message):
     """v1.9.3: best-effort toast queue — the desktop launcher reads
     DATA/toast_queue/*.json and shows a Windows toast. Keeps at most
@@ -27371,7 +27796,7 @@ def _v29_log(text):
 
 
 def _v29_version():
-    return str(_v29_g("APP_VERSION") or "2.11.0")
+    return str(_v29_g("APP_VERSION") or "2.12.0")
 
 
 def _v29_bool_value(value):
@@ -31474,7 +31899,7 @@ async function saveSetting(key,value){
 }
 async function refreshStatus(){
  try{S.status=await api('/api/status');
-  $('logoVer').textContent='v'+(S.status.version||'2.11.0');
+  $('logoVer').textContent='v'+(S.status.version||'2.12.0');
   $('brainState').textContent=S.status.key_set?'🧠 স্মার্ট মাথা চালু':'🧠 অফলাইন (key নেই)';
   $('tgDot').className='dot'+(S.status.telegram_enabled?' on':'');
   renderIdentity();
@@ -31552,7 +31977,7 @@ async function loadSettings(){
  '<div class="row" style="margin-top:12px"><button onclick="upgradeCheck()">⬆️ আপগ্রেড চেক করো</button>'+
  '<button onclick="doctorCheck()">🩺 নিজের ডাক্তার (health check)</button>'+
  '<button onclick="backupExport()">💾 ব্যাকআপ নামাও</button>'+
- '<span class="muted">ভার্সন v'+esc(st.version||'2.11.0')+'</span></div>'+
+ '<span class="muted">ভার্সন v'+esc(st.version||'2.12.0')+'</span></div>'+
  '<div id="safeOut" style="margin-top:10px"></div></div>';
 }
 function schedText(s){
@@ -33872,6 +34297,24 @@ function v29AdvancedHtml(){
     +'<button type="button" onclick="v29Logs()">লগ দেখো</button></div>'
     +'<div class="v29-logbox" id="v29LogOut">'
     +'লগ বেছে "লগ দেখো" চাপো বাবু। key/token থাকলে ঢাকা থাকবে।</div>')
+  +v29Subhead('🛟 Safe mode (জরুরি হালকা মোড)','safe mode জরুরি হালকা আটকে not responding')
+  +v29Wrap('safe mode চালু বন্ধ normal সমস্যার report diagnostic',
+    '<p class="muted">অ্যাপ আটকে গেলে (not responding) safe mode-এ '
+    +'শুধু chat আর কলসহ হালকা পেজ খুলবে — ভারী প্যানেল/avatar/'
+    +'animation বন্ধ থাকবে, data সব আগের মতোই থাকবে। চালু করে '
+    +'Sokhi বন্ধ করে আবার চালাতে হবে।</p>'
+    +'<div class="row"><button type="button" '
+    +'onclick="v212SafeMode(true)">🛟 Safe mode চালু করো</button>'
+    +'<button type="button" onclick="v212SafeMode(false)">'
+    +'সাধারণ (normal) মোডে ফেরো</button>'
+    +'<button type="button" onclick="v212Diagnostic()">'
+    +'সমস্যার report বানাও</button></div>'
+    +'<div class="v29-logbox" id="v212SafeOut">'
+    +((typeof S!=='undefined'&&S.status&&S.status.safe_mode)
+      ?'এখন safe mode চালু আছে বাবু।'
+      :'এখন normal mode চলছে বাবু। সমস্যার report-এ key/PIN/token '
+       +'থাকে না — নিশ্চিন্তে পাঠাতে পারো।')
+    +'</div>')
   +v29Subhead('🩺 Diagnostic','diagnostic রিপোর্ট')
   +v29Wrap('diagnostic রিপোর্ট report ডাউনলোড',
     '<div class="row"><button type="button" '
@@ -33894,7 +34337,7 @@ function v29AdvancedHtml(){
 
 function v29AboutHtml(){
  var st=(typeof S!=='undefined'&&S.status)||{};
- var ver=V29.version||st.version||'2.11.0';
+ var ver=V29.version||st.version||'2.12.0';
  var lines=V29.changelog||[];
  var inner='<div class="card setgroup" id="set-about">'
   +v29Wrap('সংস্করণ version about সম্পর্কে',
@@ -34503,6 +34946,37 @@ function v29DiagDownload(){
  v29Download('sokhi-diagnostic.json',V29._diag);
  toast('রিপোর্ট নেমে গেছে বাবু ✓');
 }
+/* ---------- v2.12 safe mode + এক ক্লিকের সমস্যার report ---------- */
+async function v212SafeMode(on){
+ var out=$('v212SafeOut');
+ if(on&&!confirm('Safe mode চালু করবে বাবু? তারপর Sokhi বন্ধ করে '
+   +'আবার চালালে হালকা পেজ খুলবে (শুধু chat আর কল)।'))return;
+ if(out)out.textContent='একটু অপেক্ষা করো বাবু…';
+ var r=null;
+ try{r=await api('/api/safe_mode',{enabled:!!on})}catch(e){}
+ var msg=(r&&(r.message||r.error))||'হলো না বাবু — আবার চেষ্টা করো।';
+ if(out)out.textContent=msg;
+ toast(msg);
+}
+async function v212Diagnostic(){
+ var out=$('v212SafeOut');
+ if(out)out.textContent='Report বানাচ্ছি বাবু…';
+ var r=null;
+ try{r=await api('/api/diagnostic_report',{})}catch(e){}
+ if(!r||!r.ok){
+  var em=(r&&r.error)||'Report বানানো গেল না বাবু।';
+  if(out)out.textContent=em;toast(em);return;
+ }
+ if(out)out.textContent=r.message||'Report তৈরি বাবু ✓';
+ toast('সমস্যার report তৈরি বাবু ✓');
+ var blob=new Blob([r.report||''],{type:'text/plain;charset=utf-8'});
+ var a=document.createElement('a');
+ a.href=URL.createObjectURL(blob);
+ a.download='diagnostic-report.txt';a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href)},4000);
+}
+window.v212SafeMode=v212SafeMode;
+window.v212Diagnostic=v212Diagnostic;
 async function v29CacheClear(){
  var out=$('v29AdvOut');
  if(out)out.textContent='ক্যাশ মুছছি…';
@@ -37125,6 +37599,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] == "/api/healthz":
             return self._json({"ok": True, "version": APP_VERSION,
                                "pid": os.getpid(),
+                               "safe_mode": _safe_mode(),
                                "uptime": int(max(0.0, time.time()
                                                  - _SERVER_BOOT_TS))})
         # --- v1.8.0 #47: inline chart SVG (query string থাকে, তাই parse করে)
@@ -37177,7 +37652,25 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path in ("/", "/index.html"):
+        if _parsed.path in ("/", "/index.html"):
+            # v2.12: safe mode (env/flag) বা ?safe=1 preview হলে হালকা
+            # পেজ — ভারী panel/avatar/animation/polling/init fetch নেই।
+            _safe_src = _safe_mode_source()
+            if not _safe_src and "safe=1" in _parsed.query:
+                _safe_src = "preview"
+            if _safe_src:
+                _body = (SAFE_HTML
+                         .replace("__SAFE_SOURCE__", _safe_src)
+                         .replace("__APP_VERSION__", APP_VERSION)
+                         .encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type",
+                                 "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(_body)))
+                self.end_headers()
+                self.wfile.write(_body)
+                return
             # v2.10: ETag/304 — repeat opens skip the 314KB page body.
             _etag = _html_etag()
             if (self.headers.get("If-None-Match") or "").strip() == _etag:
@@ -37209,6 +37702,7 @@ class Handler(BaseHTTPRequestHandler):
             _cfg = get_config()
             _teacher = _teacher_public_state()
             return self._json({"ok": True, "version": APP_VERSION,
+                               "safe_mode": _safe_mode(),
                                "daily_version": ver.get("daily_version", ""),
                                "status_warming": _heavy.get("warming", False),
                                "skills": _heavy.get("skills", 0),
@@ -37320,7 +37814,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 _payload = {}
             return self._json(v27_wa_receive(_payload))
-        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26", "/api/v27", "/api/v28", "/api/v29", "/api/v29b", "/api/whatsapp/webhook"):
+        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26", "/api/v27", "/api/v28", "/api/v29", "/api/v29b", "/api/safe_mode", "/api/diagnostic_report", "/api/whatsapp/webhook"):
             return self._json({"error": "not found"}, 404)
         if not self._pin_ok():
             return self._json({"error": "pin"}, 403)
@@ -37343,6 +37837,12 @@ class Handler(BaseHTTPRequestHandler):
                 data = {}
         except Exception:
             data = {}
+        # v2.12: safe mode চালু/বন্ধ + এক ক্লিকের diagnostic report।
+        # দুটোই উপরের PIN gate পেরিয়ে আসে — PIN ছাড়া নয়।
+        if self.path == "/api/safe_mode":
+            return self._json(_safe_mode_set(bool(data.get("enabled"))))
+        if self.path == "/api/diagnostic_report":
+            return self._json(_diagnostic_report_make())
         if self.path == "/api/tts_test":
             ensure_edge_tts()
             _tpref = (get_config().get("tts_engine") or "edge").strip().lower()
@@ -37787,7 +38287,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.11.0"
+APP_VERSION = "2.12.0"
 
 
 def main():
@@ -37864,6 +38364,8 @@ def main():
         log_change("আপগ্রেড: v2.10.0 — not responding কমানো (launcher single-instance + onedir, boot stagger, cache, gzip/ETag, lazy page) + আপগ্রেড আটকে যাওয়া ঠিক (daily version আর core আপগ্রেড আটকাবে না)")
         register_capability("v2110-separate-process", "v2.11: UI/server আলাদা process — UI supervisor server child (SOKHI_SERVER_CHILD=1) পাহারা দিয়ে প্রয়োজনে restart করে ও Bangla অবস্থা banner দেখায়; server-এ PIN-ছাড়া হালকা GET /api/healthz (শুধু ok/version/pid/uptime); child মোডে browser খোলে না, v28 watchdog চলে না, print/log-এ PIN ছাপা হয় না")
         log_change("আপগ্রেড: v2.11.0 — UI/server আলাদা process + supervisor restart + Bangla অবস্থা banner + PIN-ছাড়া হালকা /api/healthz; সরাসরি python sokhi.py চালালে আগের আচরণ অক্ষত")
+        register_capability("v2120-safe-mode", "v2.12: জরুরি safe mode (SOKHI_SAFE_MODE=1 বা data/safe-mode.flag হলে হালকা পেজ: শুধু chat+কল+composer, panel/avatar/animation/polling/ভারী init ও deferred boot বন্ধ; Settings/বোতাম থেকে normal mode-এ ফেরা, normal Settings থেকেও চালু) + এক ক্লিকে সমস্যার report (data/diagnostic-report.txt + download: version, exe/launcher পথ, _internal, health/uptime, safe mode অবস্থা, শেষ log — key/PIN/token কখনো নয়, PIN gate অক্ষত)")
+        log_change("আপগ্রেড: v2.12.0 — জরুরি safe mode হালকা পেজ + এক ক্লিকে সমস্যার report (sanitize করা, PIN gate অক্ষত); feature/data/approval অক্ষত")
         register_capability("v290-advanced-settings", "v2.9: অ্যাডভান্স সেটিংস (Muse-ধাঁচে ৯ বিভাগ: সাধারণ/মডেল/ভয়েস/নোটিফিকেশন/গোপনীয়তা/চ্যানেল/শর্টকাট/অ্যাডভান্স/সম্পর্কে, সেটিংস খোঁজা, সাথে সাথে সেভ+ভুলে আগের মানে ফেরত, থিম হালকা/গাঢ়/সিস্টেম, temperature/উত্তরের দৈর্ঘ্য/স্মৃতি toggle সত্যি কার্যকর, PIN বদল, ডেটা রপ্তানি/আমদানি/মোছা snapshot-সহ, লগ/diagnostic key ছাড়া, cache/index, autostart)")
         log_change("আপগ্রেড: v2.8.0 — ভয়েস ফিক্স + কথা-বলা avatar + Scout খোঁজা/স্কোর + ব্রাউজার পড়া + অটো-রিস্টার্ট")
         register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
@@ -37887,6 +38389,10 @@ def main():
     # আগে daily_release (weather network পর্যন্ত) socket আটকে রাখতো,
     # তাই জানালা খুলতে দেরি হতো।
     def _deferred_boot():
+        # v2.12: safe mode-এ ভারী deferred কাজ একদম নয় — জরুরি
+        # হালকা পথে server যেন কোনোভাবেই আটকে না যায়।
+        if _safe_mode():
+            return
         # v2.10 boot stagger: nothing heavy piles up at t+2s any more.
         _plan = [(3, v25_migrate), (4, v21_brain_get),
                  (5, v26_migrate), (8, v27_status_heavy),
@@ -37914,6 +38420,9 @@ def main():
     print("  SOKHI DESKTOP — Super Sokhi v" + get_version()["version"])
     print("  সম্পূর্ণ ফ্রি • তোমার তথ্য এই PC-তেই থাকে")
     print("-" * 58)
+    if _safe_mode():
+        print("  🛟 SAFE MODE চলছে — হালকা পেজ (শুধু chat আর কল)।")
+        print("     Normal mode: পেজের বোতামে flag তুলে আবার চালাও।")
     print(f"  ল্যাপটপে খোলো : http://localhost:{PORT}")
     print(f"  ফোন থেকে খোলো : http://{local_ip()}:{PORT}   (একই Wi-Fi)")
     if not _server_child():
