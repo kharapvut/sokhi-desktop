@@ -27831,7 +27831,7 @@ def _v29_log(text):
 
 
 def _v29_version():
-    return str(_v29_g("APP_VERSION") or "2.13.0")
+    return str(_v29_g("APP_VERSION") or "2.14.0")
 
 
 def _v29_bool_value(value):
@@ -31934,7 +31934,7 @@ async function saveSetting(key,value){
 }
 async function refreshStatus(){
  try{S.status=await api('/api/status');
-  $('logoVer').textContent='v'+(S.status.version||'2.13.0');
+  $('logoVer').textContent='v'+(S.status.version||'2.14.0');
   $('brainState').textContent=S.status.key_set?'🧠 স্মার্ট মাথা চালু':'🧠 অফলাইন (key নেই)';
   $('tgDot').className='dot'+(S.status.telegram_enabled?' on':'');
   renderIdentity();
@@ -32012,7 +32012,7 @@ async function loadSettings(){
  '<div class="row" style="margin-top:12px"><button onclick="upgradeCheck()">⬆️ আপগ্রেড চেক করো</button>'+
  '<button onclick="doctorCheck()">🩺 নিজের ডাক্তার (health check)</button>'+
  '<button onclick="backupExport()">💾 ব্যাকআপ নামাও</button>'+
- '<span class="muted">ভার্সন v'+esc(st.version||'2.13.0')+'</span></div>'+
+ '<span class="muted">ভার্সন v'+esc(st.version||'2.14.0')+'</span></div>'+
  '<div id="safeOut" style="margin-top:10px"></div></div>';
 }
 function schedText(s){
@@ -34372,7 +34372,7 @@ function v29AdvancedHtml(){
 
 function v29AboutHtml(){
  var st=(typeof S!=='undefined'&&S.status)||{};
- var ver=V29.version||st.version||'2.13.0';
+ var ver=V29.version||st.version||'2.14.0';
  var lines=V29.changelog||[];
  var inner='<div class="card setgroup" id="set-about">'
   +v29Wrap('সংস্করণ version about সম্পর্কে',
@@ -38322,7 +38322,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.13.0"
+APP_VERSION = "2.14.0"
 
 
 def main():
@@ -38400,6 +38400,7 @@ def main():
         register_capability("v2110-separate-process", "v2.11: UI/server আলাদা process — UI supervisor server child (SOKHI_SERVER_CHILD=1) পাহারা দিয়ে প্রয়োজনে restart করে ও Bangla অবস্থা banner দেখায়; server-এ PIN-ছাড়া হালকা GET /api/healthz (শুধু ok/version/pid/uptime); child মোডে browser খোলে না, v28 watchdog চলে না, print/log-এ PIN ছাপা হয় না")
         log_change("আপগ্রেড: v2.11.0 — UI/server আলাদা process + supervisor restart + Bangla অবস্থা banner + PIN-ছাড়া হালকা /api/healthz; সরাসরি python sokhi.py চালালে আগের আচরণ অক্ষত")
         register_capability("v2120-safe-mode", "v2.12: জরুরি safe mode (SOKHI_SAFE_MODE=1 বা data/safe-mode.flag হলে হালকা পেজ: শুধু chat+কল+composer, panel/avatar/animation/polling/ভারী init ও deferred boot বন্ধ; Settings/বোতাম থেকে normal mode-এ ফেরা, normal Settings থেকেও চালু) + এক ক্লিকে সমস্যার report (data/diagnostic-report.txt + download: version, exe/launcher পথ, _internal, health/uptime, safe mode অবস্থা, শেষ log — key/PIN/token কখনো নয়, PIN gate অক্ষত)")
+        register_capability("v2140-window-fix", "v2.14: জানালা সাদা/not responding fix — পেজ সত্যিই লোড (loaded event) না হলে ১২ সেকেন্ডে browser fallback, tray/hotkey/toast/mini পেজ লোডের পরে, safe mode-এ mini/tray/hotkey বন্ধ ও আলাদা WebView2 profile, হালকা splash-এ browser বোতাম, GPU বন্ধ")
         log_change("আপগ্রেড: v2.12.0 — জরুরি safe mode হালকা পেজ + এক ক্লিকে সমস্যার report (sanitize করা, PIN gate অক্ষত); feature/data/approval অক্ষত")
         register_capability("v2130-frozen-imports", "v2.13: frozen exe import ফিক্স — sokhi.py-র সব stdlib module (html.parser সহ) exe-তে bundle, html.parser না থাকলে fallback parser-এ server চলবে, server child import error হলে জানালায় স্পষ্ট Bangla কারণ+করণীয়")
         log_change("আপগ্রেড: v2.13.0 — ModuleNotFoundError html.parser ফিক্স: সব stdlib hidden-import bundle + fallback parser + Bangla error বার্তা; feature/data/approval অক্ষত")
