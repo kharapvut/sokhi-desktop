@@ -186,7 +186,7 @@ def get_config():
     cfg.setdefault("git_auto_push", False)
     cfg.setdefault("city", "Dhaka")
     cfg.setdefault("auto_self_upgrade", True)
-    cfg.setdefault("update_url", "")
+    cfg.setdefault("update_url", "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/manifest.json")
     cfg.setdefault("tts_voice", "bn-BD-NabanitaNeural")
     cfg.setdefault("browser_voice", "")
     cfg.setdefault("tts_engine", "edge")
@@ -219,6 +219,17 @@ def get_config():
     cfg.setdefault("sched_day_summary", False)
     cfg.setdefault("sched_prayer_routine", False)
     cfg.setdefault("sched_diary_review", False)
+    cfg.setdefault("n8n_webhook_url", "")
+    cfg.setdefault("n8n_bridge_token", "")
+    cfg.setdefault("n8n_enabled", False)
+    cfg.setdefault("alert_categories", [])
+    cfg.setdefault("alert_enabled", True)
+    cfg.setdefault("context_keep", ["brain", "notes", "diary", "tasks"])
+    cfg.setdefault("image_model", "")
+    cfg.setdefault("mini_presence_style", "orb")
+    cfg.setdefault("mini_presence_always", False)
+    if not (cfg.get("update_url") or "").strip():  # v2.2: ঠিকানা ফাঁকা থাকলে নিজে থেকে বসাও
+        cfg["update_url"] = "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/manifest.json"
     if not CONFIG_FILE.exists():
         save_json(CONFIG_FILE, cfg)
     return cfg
@@ -598,39 +609,59 @@ def self_upgrade():
     return report
 
 
+def _v22_ver_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().lstrip("v").split(".") if x.isdigit())
+    except Exception:
+        return (0,)
+
+
 def check_core_update():
-    """Self-update of the core file, ONLY from a manifest URL Bhaiya sets
-    (his future GitHub repo). Downloads, syntax-tests, backs up the old
-    file, then replaces. No URL set = honest report, nothing happens."""
-    url = (get_config().get("update_url") or "").strip()
-    if not url:
-        return "কোর আপডেটের ঠিকানা (GitHub) এখনো বসানো হয়নি ভাইয়া — GitHub ধাপটা হলে এটা নিজে থেকে চালু হবে।"
+    """v2.2: GitHub manifest থেকে স্ব-আপডেট। ঠিকানা ফাঁকা থাকলে default
+    ঠিকানা নিজে থেকে বসে (get_config)। ব্যর্থ হলে সহজ বাংলায় কারণ।"""
+    url = (get_config().get("update_url") or "").strip() or \
+        "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/manifest.json"
+    current = APP_VERSION
+    try:
+        _dv = str(get_version().get("version", ""))
+        if _v22_ver_tuple(_dv) > _v22_ver_tuple(current):
+            current = _dv
+    except Exception:
+        pass
     try:
         manifest = json.loads(http_get(url, 15))
+    except Exception:
+        return ("GitHub-এ পৌঁছাতে পারলাম না গো — ইন্টারনেটটা চালু আছে কিনা দেখো, "
+                f"তারপর আবার \"আপগ্রেড চেক করো\" বলো। এখন চলছে v{current}।")
+    try:
         remote_v = str(manifest.get("version", ""))
         file_url = str(manifest.get("url", ""))
-        if not remote_v or not file_url or remote_v <= get_version()["version"]:
-            return f"নতুন কোর ভার্সন নেই ভাইয়া — বর্তমান v{get_version()['version']}।"
+        if not remote_v or not file_url:
+            return "GitHub-এর আপডেট তথ্যটা অসম্পূর্ণ পেলাম গো — পরে আবার চেষ্টা করো।"
+        if _v22_ver_tuple(remote_v) <= _v22_ver_tuple(current):
+            return f"নতুন ভার্সন নেই গো — এখনই সবচেয়ে নতুন v{current} চলছে।"
         code = http_get(file_url, 30)
-        if "Sokhi Desktop" not in code and "SOKHI DESKTOP" not in code:
-            return "আপডেট ফাইলটা Sokhi-র বলে মনে হয়নি — বাতিল করলাম ভাইয়া।"
+        if "Sokhi Desktop" not in code and "SOKHI DESKTOP" not in code and "APP_VERSION" not in code:
+            return "আপডেট ফাইলটা Sokhi-র বলে মনে হয়নি — নিরাপত্তার জন্য বাতিল করলাম গো।"
         new_file = DRAFTS / "sokhi_new.py"
         new_file.write_text(code, encoding="utf-8")
         test = subprocess.run([sys.executable, "-m", "py_compile", str(new_file)],
                               capture_output=True, text=True, timeout=15)
         if test.returncode != 0:
-            return "নতুন কোর ফাইল টেস্টে পাস করেনি — বাতিল করলাম ভাইয়া, পুরোনোটাই চলছে।"
+            return "নতুন ফাইলটা টেস্টে পাস করেনি — বাতিল করলাম গো, পুরোনোটাই চলছে।"
         code_bak = BACKUPS / "code"
         code_bak.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(BASE / "sokhi.py", code_bak / f"sokhi-{get_version()['version']}.py")
+        shutil.copy2(BASE / "sokhi.py", code_bak / f"sokhi-{current}.py")
         shutil.copy2(new_file, BASE / "sokhi.py")
         (DATA / "restart-needed.txt").write_text(
             f"v{remote_v} বসানো হয়েছে — Sokhi বন্ধ করে আবার চালালেই নতুন ভার্সন চলবে।",
             encoding="utf-8")
         log_change(f"কোর স্ব-আপডেট: v{remote_v} ডাউনলোড, টেস্ট পাস, বসানো হলো (পুরোনোটা backup-এ)")
-        return f"ভাইয়া, নিজেকে আপডেট করে নিলাম: নতুন কোর v{remote_v} বসানো হয়েছে। আমাকে একবার বন্ধ করে আবার চালালেই নতুন ভার্সন চলবে।"
+        return (f"নিজেকে আপডেট করে নিলাম গো: নতুন v{remote_v} বসানো হয়েছে। "
+                "আমাকে পুরোপুরি বন্ধ করে (tray আইকনসহ) আবার চালালেই নতুন ভার্সন চলবে।")
     except Exception as e:
-        return f"কোর আপডেট চেকে সমস্যা হলো ভাইয়া: {e}"
+        return f"আপডেট বসাতে সমস্যা হলো গো ({type(e).__name__}) — পুরোনো v{current}-ই চলছে, পরে আবার চেষ্টা করো।"
+
 
 
 # ------------------------------------------------------------ web helpers
@@ -8465,8 +8496,9 @@ def _tts_edge(text, out_file, rate=None, pitch=None):
     candidates = []
     exe = shutil.which("edge-tts") or shutil.which("edge-tts.exe")
     if exe:
-        candidates.append([exe])
-    candidates.append([sys.executable, "-m", "edge_tts"])
+        candidates.append([exe])  # v2.2: exe থাকলে module পথে আবার অপেক্ষা নয়
+    else:
+        candidates.append([sys.executable, "-m", "edge_tts"])
     last = "edge-tts পাওয়া যায়নি"
     for cmd in candidates:
         try:
@@ -8474,7 +8506,7 @@ def _tts_edge(text, out_file, rate=None, pitch=None):
                                       "--rate=" + rate,
                                       "--pitch=" + pitch,
                                       "--text", text, "--write-media", str(out_file)],
-                               capture_output=True, text=True, timeout=30)
+                               capture_output=True, text=True, timeout=12)  # v2.2: দ্রুত fallback
             if r.returncode == 0 and out_file.exists() and out_file.stat().st_size > 1000:
                 return True
             last = (r.stderr or "returncode " + str(r.returncode))[-200:]
@@ -13097,6 +13129,17 @@ def handle_message(text):
             cfg = get_config(); cfg["call_name"] = ""; save_config(cfg)
             return "ঠিক আছে, আজ থেকে আর কোনো নামে ডাকব না — শুধু তুমি বলেই কথা বলব।"
 
+        # --- v2.2 notes build (n8n/alert, repos, media/guardian)
+        try:
+            _v22 = v22_handle_a(text, low) or v22_handle_b(text, low) or v22_handle_c(text, low)
+        except Exception:
+            _v22 = None
+        if _v22:
+            try:
+                v2_diary_add("v2.2 কমান্ড: " + text[:80])
+            except Exception:
+                pass
+            return _v22
         # --- v2.1 agent learnings (RAG/brain, team/workflow, telegram/scheduled)
         try:
             _v21 = v21_handle_a(text, low) or v21_handle_b(text, low) or v21_handle_c(text, low)
@@ -13136,7 +13179,7 @@ def handle_message(text):
         if "আপগ্রেড" in text and ("চেক" in text or "করো" in text or "নিজেকে" in text):
             notes = self_upgrade()
             core = check_core_update()
-            parts = ["ভাইয়া, নিজের আপগ্রেড চেক শেষ:"]
+            parts = ["নিজের আপগ্রেড চেক শেষ গো:"]
             parts += ["• " + n for n in notes] if notes else ["• নতুন শেখার/মেরামতের কিছু পাইনি — সব ঠিক আছে"]
             parts.append("• " + core)
             return "\n".join(parts)
@@ -20036,6 +20079,4005 @@ def v21_api_c(action, data):
                     "কাজটা করতে পারলাম না গো (%s)।" % exc, token)}
 
 
+
+# ================= v2.2 frag_n8n.py =================
+# =====================================================================
+# Desktop Sokhi v2.2 — frag_n8n (worker-A: n8n bridge + Luke Jarvis alert)
+# ---------------------------------------------------------------------
+# Plain Python fragment: coordinator sokhi.py-র HTML-এর আগে paste করবে।
+# Fragment-এ শুধু def/constant — import-এ কোনো side-effect নেই, কোনো
+# import-ই নেই (সব global বিদ্যমান app থেকে আসে)।
+# ব্যবহৃত বিদ্যমান global: DATA, BASE, load_json, save_json, get_config,
+# save_config, _gemini_or_none, web_search, http_get, queue_toast(title,msg),
+# log_change, datetime, date, time, re, json, os, sys, Path, threading,
+# urllib (parse+request), secrets, _bn_digits
+# Guarded global (globals().get দিয়ে, না থাকলেও চলবে):
+# v2_diary_add(what,result), _v21_tg_send(token,chat_id,text),
+# v21_scheduled_list, _v2_address(), get_pin()
+# Config key: n8n_webhook_url, n8n_bridge_token, n8n_enabled,
+# alert_categories, alert_enabled, quiet_start, quiet_end
+# (আগের telegram_bot_token/telegram_chat_id শুধু পড়া হয়, দেখানো নয়।)
+# নিজের data: DATA/"v22_n8n_pending.json", DATA/"v22_alert_pending.json",
+#             DATA/"n8n-templates"/*.json
+# Entry point: v22_handle_a(text, low) -> str|None
+#              v22_api_a(action, data) -> dict|None
+# নিয়ম: FREE only, token/key status বা উত্তরে কখনো ফাঁস নয়, n8n-এ পাঠানো
+# শুধু অনুমতির পর, শুধু নিজের PC-র (127.0.0.1/localhost) URL, বাইরে থেকে
+# আসা ডাকে ধ্বংসাত্মক কিছু চালানো নয়, persona মিষ্টি, "ভাইয়া" নয়,
+# সব try/except-নিরাপদ, thread হলে daemon।
+# সৎ কথা: এই বিল্ডে n8n বসানো নেই (নিজে বসাতে হবে — V22_N8N_GUIDE),
+# আর "জরুরি ডাক" আসল ফোন কল নয় — toast + Telegram বার্তা মাত্র।
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# Constant
+# ---------------------------------------------------------------------
+
+V22_N8N_PENDING_FILE = "v22_n8n_pending.json"
+V22_ALERT_PENDING_FILE = "v22_alert_pending.json"
+V22_N8N_TEMPLATE_DIR = "n8n-templates"
+V22_N8N_TIMEOUT = 8
+V22_N8N_PENDING_MAX = 50
+V22_ALERT_PENDING_MAX = 100
+V22_N8N_PAYLOAD_MAX = 65536
+V22_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+V22_ALERT_DEFAULT_CATEGORIES = [
+    "study", "job", "health", "prayer", "reminder", "news",
+    "summary", "system", "urgent",
+]
+# বাংলা/ইংরেজি দুই নামই চলবে — ভেতরে এক নামে মিলিয়ে নেওয়া হয়
+V22_ALERT_CATEGORY_ALIASES = {
+    "পড়া": "study", "পড়া": "study", "study": "study",
+    "চাকরি": "job", "job": "job", "circular": "job",
+    "স্বাস্থ্য": "health", "health": "health",
+    "নামাজ": "prayer", "prayer": "prayer", "namaz": "prayer",
+    "রিমাইন্ডার": "reminder", "reminder": "reminder",
+    "খবর": "news", "news": "news",
+    "হিসাব": "summary", "summary": "summary",
+    "সিস্টেম": "system", "system": "system",
+    "জরুরি": "urgent", "urgent": "urgent", "alert": "urgent",
+}
+V22_N8N_INCOMING_EVENTS = (
+    "toast", "reminder", "notify", "diary", "note",
+    "alert", "urgent", "urgent_alert", "ping", "test",
+)
+
+V22_N8N_GUIDE = (
+    "n8n গাইড, বাবু — ধাপে ধাপে বলছি গো 🌸\n"
+    "আগে সৎ কথা: এই বিল্ডে n8n বসানো নেই, আর আমি নিজে বসিয়েও দেব না — "
+    "n8n তোমাকে নিজের PC-তে বসাতে হবে। n8n নিজে ফ্রি (self-host), "
+    "কিন্তু PC চালু থাকলেই শুধু চলবে, আর \"৫ মিনিটে তৈরি\" কথাটা "
+    "বাড়িয়ে বলা — নিচের ধাপগুলো লাগবেই।\n"
+    "১) Node.js বসাও (nodejs.org থেকে LTS), তারপর Command Prompt-এ "
+    "লেখো: npx n8n — প্রথমবার ডাউনলোড হতে সময় লাগবে। "
+    "(Docker থাকলে সেটা দিয়েও চলে।)\n"
+    "২) ব্রাউজারে খোলো http://localhost:5678 — নিজের অ্যাকাউন্ট বানাও "
+    "(এটা শুধু তোমার PC-তেই থাকে)।\n"
+    "৩) n8n-এ নতুন workflow বানিয়ে একটা Webhook node বসাও, "
+    "Method = POST রাখো, তারপর workflow-টা Active করো। "
+    "Webhook-এর Production URL-টা কপি করো — দেখতে হবে "
+    "http://localhost:5678/webhook/... ধরনের।\n"
+    "৪) সখীর সেটিংসে n8n অংশে সেই URL-টা বসাও। খেয়াল রেখো: আমি শুধু "
+    "নিজের PC-র ঠিকানা (127.0.0.1 বা localhost) নেব — বাইরের কোনো "
+    "URL দিলে নিরাপত্তার জন্য বাতিল করে দেব।\n"
+    "৫) একটা লম্বা গোপন token নিজে বানিয়ে সেটিংসে বসাও, আর n8n-এর "
+    "Webhook node-এ Header Auth / header-এ X-Sokhi-Token নামে একই "
+    "token দাও। token চ্যাটে পাঠাবে না, আমি কখনো দেখাবোও না।\n"
+    "৬) সেটিংসে n8n চালু (enabled) করে দাও। এরপর আমি কিছু পাঠাতে "
+    "চাইলে আগে তোমার অনুমতি চাইবো — চ্যাটে \"n8n অনুমতি দাও\" বললেই "
+    "তবেই পাঠাবো, তার আগে নয়।\n"
+    "৭) তৈরি টেমপ্লেট চাইলে চ্যাটে বলো \"n8n টেমপ্লেট বানাও\" — "
+    "৩টা workflow ফাইল বানিয়ে দেব (reminder, সকালের খবর, "
+    "দিন-শেষের হিসাব)। n8n-এ Import from File দিয়ে ঢুকিয়ে, "
+    "ফাইলের ভেতরের PLACEHOLDER লেখাগুলো নিজের মতো বদলে নেবে।\n"
+    "৮) উল্টো দিকে n8n থেকে সখীকে ডাকতে চাইলে n8n-এর HTTP Request "
+    "node দিয়ে POST করো http://127.0.0.1:8765/api/v2 ঠিকানায়, "
+    "body-তে action \"n8n_incoming\" আর data-র ভেতরে event/title/"
+    "message, header-এ X-Sokhi-Token (বা data-তে PIN)। token/PIN "
+    "না মিললে আমি ডাকটা নেব না, আর ডাক পেলেও শুধু toast/ডায়েরি/"
+    "জরুরি ডাকই করবো — ফাইল মোছা বা PC বন্ধের মতো কিছু কখনো নয়।\n"
+    "৯) WhatsApp জোড়ার ব্যবস্থা এতে নেই গো — সেটা আলাদা ঝামেলা, "
+    "নম্বর ব্যানের ঝুঁকিও থাকে, তাই সৎভাবে বললাম।\n"
+    "১০) \"জরুরি ডাক\" আসল ফোন কল নয় — PC-তে toast আর Telegram "
+    "বসানো থাকলে Telegram বার্তা যাবে মাত্র। টেস্ট করতে বলো "
+    "\"জরুরি ডাক টেস্ট\"।\n"
+    "আর হ্যাঁ, n8n-এর পোর্ট (5678) ইন্টারনেটে খুলে দেবে না — "
+    "শুধু নিজের PC-তেই রাখবে, কেমন? 💛"
+)
+
+# store load-modify-save একসাথে দুই thread-এ যেন না ধাক্কা খায়
+try:
+    _V22_STORE_LOCK = threading.RLock()
+except Exception:  # threading না থাকলে lock ছাড়াই চলবে
+    _V22_STORE_LOCK = None
+
+
+# ---------------------------------------------------------------------
+# ছোট helper (সব নিরাপদ)
+# ---------------------------------------------------------------------
+
+def _v22_g(name):
+    """guarded global: থাকলে ফেরত, না থাকলে None।"""
+    try:
+        return globals().get(name)
+    except Exception:
+        return None
+
+
+def _v22_cfg():
+    try:
+        cfg = get_config()
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v22_save_cfg(cfg):
+    try:
+        save_config(cfg)
+        return True
+    except Exception:
+        return False
+
+
+def _v22_address():
+    """ডাক: _v2_address() থাকলে সেটা, না হলে call_name, না হলে 'বাবু'।"""
+    try:
+        fn = _v22_g("_v2_address")
+        if callable(fn):
+            name = str(fn() or "").strip()
+            if name and "ভাইয়া" not in name:
+                return name
+    except Exception:
+        pass
+    try:
+        name = str(_v22_cfg().get("call_name") or "").strip()
+        if name and "ভাইয়া" not in name:
+            return name
+    except Exception:
+        pass
+    return "বাবু"
+
+
+def _v22_bool(value, default=False):
+    try:
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return default
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = str(value).strip().lower()
+        if text in ("true", "1", "yes", "on", "চালু", "হ্যাঁ"):
+            return True
+        if text in ("false", "0", "no", "off", "বন্ধ", "না", ""):
+            return False
+        return default
+    except Exception:
+        return default
+
+
+def _v22_now_str():
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def _v22_truncate(text, limit):
+    try:
+        s = str(text or "").strip()
+        if len(s) <= limit:
+            return s
+        return s[:limit].rstrip() + "…"
+    except Exception:
+        return str(text or "")
+
+
+def _v22_secret_values():
+    """ফাঁস-রোধে মুছতে হবে এমন মান: n8n token, telegram token, URL।"""
+    values = []
+    try:
+        cfg = _v22_cfg()
+        for key in ("n8n_bridge_token", "telegram_bot_token",
+                    "n8n_webhook_url"):
+            value = str(cfg.get(key) or "").strip()
+            if len(value) >= 4:
+                values.append(value)
+    except Exception:
+        pass
+    return values
+
+
+def _v22_redact(text, extra=()):
+    """লেখা থেকে token/URL-এর মান মুছে দেয় (error বার্তার জন্য)।"""
+    try:
+        s = str(text or "")
+        for value in list(extra or ()) + _v22_secret_values():
+            value = str(value or "").strip()
+            if len(value) >= 4:
+                s = s.replace(value, "***")
+        s = re.sub(r"(?i)(x-sokhi-token|authorization|token|pin)"
+                   r"(\s*[:=]\s*)\S+", r"\1\2***", s)
+        return s
+    except Exception:
+        return "বিস্তারিত দেখানো যাচ্ছে না গো।"
+
+
+def _v22_diary(what, result=""):
+    """v2_diary_add guard — না থাকলে চুপচাপ বাদ। সফল হলে True।"""
+    try:
+        fn = _v22_g("v2_diary_add")
+        if callable(fn):
+            fn(_v22_redact(what), _v22_redact(result))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _v22_toast(title, message):
+    """queue_toast guard। সফল হলে True।"""
+    try:
+        fn = _v22_g("queue_toast")
+        if callable(fn):
+            fn(_v22_truncate(title, 120), _v22_truncate(message, 1000))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _v22_log(text):
+    try:
+        fn = _v22_g("log_change")
+        if callable(fn):
+            fn(_v22_redact(text))
+    except Exception:
+        pass
+
+
+def _v22_data_path(name):
+    try:
+        return DATA / name
+    except Exception:
+        return Path(str(name))
+
+
+def _v22_load_store(name, key):
+    """DATA/<name> থেকে {key: [...]} তালিকা পড়ে; নষ্ট হলে খালি।"""
+    try:
+        raw = load_json(_v22_data_path(name), {})
+        if isinstance(raw, dict) and isinstance(raw.get(key), list):
+            return [item for item in raw[key] if isinstance(item, dict)]
+        if isinstance(raw, list):  # পুরনো/হাতে-বানানো তালিকা হলেও চলবে
+            return [item for item in raw if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def _v22_save_store(name, key, items):
+    try:
+        path = _v22_data_path(name)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        save_json(path, {key: items})
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------
+# ১) n8n bridge — সখী → n8n (অনুমতি ছাড়া কখনো নয়)
+# config: n8n_webhook_url, n8n_bridge_token, n8n_enabled
+# ---------------------------------------------------------------------
+
+def _v22_n8n_config():
+    """(url, token, enabled) — token/url শুধু ভেতরের কাজে, বাইরে নয়।"""
+    cfg = _v22_cfg()
+    url = str(cfg.get("n8n_webhook_url") or "").strip()
+    token = str(cfg.get("n8n_bridge_token") or "").strip()
+    enabled = _v22_bool(cfg.get("n8n_enabled"), False)
+    return url, token, enabled
+
+
+def _v22_validate_n8n_url(url):
+    """শুধু http://127.0.0.1 / localhost / [::1] গ্রহণ। (ok, কারণ)"""
+    try:
+        text = str(url or "").strip()
+        if not text:
+            return False, "URL বসানো নেই"
+        parts = urllib.parse.urlparse(text)
+        if parts.scheme.lower() != "http":
+            return False, "শুধু http:// দিয়ে শুরু হওয়া নিজের PC-র URL চলবে"
+        host = str(parts.hostname or "").lower()
+        if host not in V22_LOCAL_HOSTS:
+            return False, ("বাইরের URL আমি নেব না গো — শুধু নিজের PC-র "
+                           "127.0.0.1 বা localhost ঠিকানা চলবে, "
+                           "নিরাপত্তার জন্য")
+        if parts.username or parts.password:
+            return False, "URL-এর ভেতরে নাম/পাসওয়ার্ড রাখা যাবে না গো"
+        try:
+            port = parts.port
+        except Exception:
+            return False, "URL-এর পোর্টটা ঠিক মনে হচ্ছে না গো"
+        if port is not None and not (1 <= int(port) <= 65535):
+            return False, "URL-এর পোর্টটা ঠিক মনে হচ্ছে না গো"
+        return True, ""
+    except Exception:
+        return False, "URL-টা বুঝতে পারলাম না গো"
+
+
+def _v22_n8n_pending():
+    return _v22_load_store(V22_N8N_PENDING_FILE, "pending")
+
+
+def v22_n8n_status():
+    """{ok, configured, url_set, token_set, enabled, pending_count,
+    message} — URL/token-এর মান কখনো ফেরত যায় না।"""
+    try:
+        url, token, enabled = _v22_n8n_config()
+        url_ok, _reason = _v22_validate_n8n_url(url)
+        pending_count = len(_v22_n8n_pending())
+        configured = bool(url and url_ok)
+        if not url:
+            message = ("n8n এখনো বসানো হয়নি গো, %s — এই বিল্ডে n8n "
+                       "নেই, নিজে বসিয়ে সেটিংসে URL দিতে হবে। "
+                       "\"n8n গাইড\" বললে ধাপে ধাপে বলবো।"
+                       % _v22_address())
+        elif not url_ok:
+            message = ("n8n URL-টা নিরাপদ ঠিকানা নয় গো — শুধু নিজের "
+                       "PC-র 127.0.0.1/localhost URL চলবে। সেটিংসে "
+                       "ঠিক করে দাও, আমি কিছু পাঠাবো না।")
+        elif not enabled:
+            message = ("n8n URL বসানো আছে গো, কিন্তু বন্ধ রাখা আছে — "
+                       "সেটিংসে চালু করলে তবেই, তোমার অনুমতি নিয়ে "
+                       "পাঠাবো।")
+        else:
+            message = ("n8n চালু আছে গো, %s — তবে কিছু পাঠানোর আগে "
+                       "প্রতিবার তোমার অনুমতি নেব, token আমি কখনো "
+                       "দেখাই না।" % _v22_address())
+        if pending_count:
+            message += (" এখন %dটা কাজ অনুমতির অপেক্ষায় আছে — "
+                        "\"n8n অনুমতি দাও\" বললে একটা করে পাঠাবো।"
+                        % pending_count)
+        return {
+            "ok": configured and enabled,
+            "configured": configured,
+            "url_set": bool(url),
+            "url_valid": bool(url_ok),
+            "token_set": bool(token),
+            "enabled": enabled,
+            "pending_count": pending_count,
+            "message": message,
+        }
+    except Exception:
+        return {
+            "ok": False, "configured": False, "url_set": False,
+            "url_valid": False, "token_set": False, "enabled": False,
+            "pending_count": 0,
+            "message": "n8n-এর অবস্থা এখন দেখতে পারলাম না গো।",
+        }
+
+
+def v22_n8n_save(url=None, token=None, enabled=None):
+    """Settings থেকে URL/token/enabled সেভ করে। None মানে বদলাবে না;
+    "" মানে মুছে ফেলবে। যাচাই ব্যর্থ হলে কিছুই সেভ হয় না।
+    ফেরতে URL/token-এর মান কখনো নয়।"""
+    try:
+        cfg = _v22_cfg()
+        if url is not None:
+            url_text = str(url).strip()
+            if url_text:
+                ok, reason = _v22_validate_n8n_url(url_text)
+                if not ok:
+                    status = v22_n8n_status()
+                    status["ok"] = False
+                    status["message"] = (reason + "। কিছু সেভ করিনি গো।")
+                    return status
+            cfg["n8n_webhook_url"] = url_text
+        if token is not None:
+            token_text = str(token).strip()
+            if token_text and (len(token_text) < 6
+                               or re.search(r"\s", token_text)):
+                status = v22_n8n_status()
+                status["ok"] = False
+                status["message"] = (
+                    "token-টা অন্তত ৬ অক্ষরের, ফাঁক ছাড়া দাও গো — "
+                    "লম্বা গোপন token-ই ভালো। কিছু সেভ করিনি।")
+                return status
+            cfg["n8n_bridge_token"] = token_text
+        if enabled is not None:
+            cfg["n8n_enabled"] = _v22_bool(enabled, False)
+        if not _v22_save_cfg(cfg):
+            status = v22_n8n_status()
+            status["ok"] = False
+            status["message"] = "n8n সেটিং সেভ করতে পারলাম না গো।"
+            return status
+        _v22_log("n8n সেটিং বদলানো হয়েছে (URL/token দেখানো হয়নি)")
+        status = v22_n8n_status()
+        status["ok"] = True
+        status["message"] = ("সেভ হয়েছে গো, %s। %s"
+                             % (_v22_address(), status["message"]))
+        return status
+    except Exception:
+        status = v22_n8n_status()
+        status["ok"] = False
+        status["message"] = "n8n সেটিং সেভ করতে পারলাম না গো।"
+        return status
+
+
+def _v22_n8n_post(event, payload):
+    """আসল POST। (ok, status_code|None, সহজ-বাংলা বার্তা)।
+    ডাকার আগে URL/enabled/অনুমতি যাচাই হয়ে থাকতে হবে।"""
+    url, token, _enabled = _v22_n8n_config()
+    try:
+        body_obj = {
+            "event": str(event),
+            "payload": payload if isinstance(payload, dict)
+                       else {"value": payload},
+            "source": "desktop-sokhi",
+            "sent_at": _v22_now_str(),
+        }
+        body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if token:
+            headers["X-Sokhi-Token"] = token
+        request = urllib.request.Request(
+            url, data=body, headers=headers, method="POST")
+        response = urllib.request.urlopen(
+            request, timeout=V22_N8N_TIMEOUT)
+        try:
+            code = getattr(response, "status", None)
+            if code is None:
+                try:
+                    code = response.getcode()
+                except Exception:
+                    code = None
+            try:
+                response.read(4096)  # body দেখাই না, শুধু শেষ করি
+            except Exception:
+                pass
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+        if code is None or 200 <= int(code) < 300:
+            return True, (int(code) if code is not None else None), (
+                "n8n-এ পাঠিয়ে দিলাম গো, %s ✅ (\"%s\")"
+                % (_v22_address(), _v22_truncate(event, 60)))
+        return False, int(code), (
+            "n8n সাড়া দিলেও কাজটা নিল না গো (HTTP %d) — n8n-এ "
+            "workflow-টা Active আছে কিনা দেখো।" % int(code))
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if code is not None:
+            try:
+                return False, int(code), (
+                    "n8n কাজটা নিল না গো (HTTP %d) — workflow Active "
+                    "আছে কিনা, token মিলেছে কিনা দেখো।" % int(code))
+            except Exception:
+                pass
+        text = _v22_redact(str(exc), extra=(token, url))
+        low = text.lower()
+        if "timed out" in low or "timeout" in low:
+            message = ("n8n সাড়া দিতে দেরি করলো গো — n8n চালু আছে "
+                       "কিনা দেখো, আমি আবার নিজে থেকে পাঠাবো না।")
+        elif ("refused" in low or "errno 111" in low
+              or "10061" in low or "urlopen error" in low):
+            message = ("n8n-এর কাছে পৌঁছাতে পারলাম না গো — n8n চালু "
+                       "আছে কিনা আর URL-টা ঠিক আছে কিনা দেখো।")
+        else:
+            message = ("n8n-এ পাঠানো গেল না গো (%s)।"
+                       % _v22_truncate(text, 160))
+        return False, None, message
+
+
+def v22_n8n_trigger(event, payload=None, approved=False):
+    """n8n-এ event পাঠানোর একমাত্র পথ।
+    URL না থাকলে/ভুল হলে/বন্ধ থাকলে সৎ বার্তা, কিছু পাঠায় না।
+    অনুমতি (approved) না থাকলে pending রেকর্ড রেখে অনুমতি চায় —
+    চ্যাটে "n8n অনুমতি দাও" বললে তবেই পাঠায়।
+    ফেরত: {ok, sent, pending, pending_count, event, message}"""
+    try:
+        event_text = str(event or "").strip()
+        if not event_text:
+            return {"ok": False, "sent": False, "pending": False,
+                    "pending_count": len(_v22_n8n_pending()),
+                    "event": "",
+                    "message": "কী পাঠাবো বুঝলাম না গো — event-এর নাম "
+                               "লাগবে।"}
+        event_text = _v22_truncate(event_text, 80)
+        if payload is None:
+            payload = {}
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False)
+        except Exception:
+            return {"ok": False, "sent": False, "pending": False,
+                    "pending_count": len(_v22_n8n_pending()),
+                    "event": event_text,
+                    "message": "এই তথ্যটা n8n-এ পাঠানোর মতো করে "
+                               "সাজাতে পারলাম না গো।"}
+        if len(encoded.encode("utf-8")) > V22_N8N_PAYLOAD_MAX:
+            return {"ok": False, "sent": False, "pending": False,
+                    "pending_count": len(_v22_n8n_pending()),
+                    "event": event_text,
+                    "message": "তথ্যটা অনেক বড় গো — এত বড় জিনিস "
+                               "n8n-এ পাঠাবো না।"}
+        url, _token, enabled = _v22_n8n_config()
+        if not url:
+            return {"ok": False, "sent": False, "pending": False,
+                    "pending_count": len(_v22_n8n_pending()),
+                    "event": event_text,
+                    "message": ("n8n বসানোই হয়নি গো, %s — সেটিংসে "
+                                "নিজের PC-র n8n URL না দিলে আমি কিছু "
+                                "পাঠাতে পারবো না। \"n8n গাইড\" বললে "
+                                "ধাপগুলো বলবো।" % _v22_address())}
+        url_ok, reason = _v22_validate_n8n_url(url)
+        if not url_ok:
+            return {"ok": False, "sent": False, "pending": False,
+                    "pending_count": len(_v22_n8n_pending()),
+                    "event": event_text,
+                    "message": reason + "। কিছু পাঠাইনি গো।"}
+        if not enabled:
+            return {"ok": False, "sent": False, "pending": False,
+                    "pending_count": len(_v22_n8n_pending()),
+                    "event": event_text,
+                    "message": ("n8n বন্ধ রাখা আছে গো — সেটিংসে চালু না "
+                                "করলে আমি কিছু পাঠাবো না।")}
+        if not _v22_bool(approved, False):
+            lock = _V22_STORE_LOCK
+            if lock is not None:
+                lock.acquire()
+            try:
+                pending = _v22_n8n_pending()
+                if len(pending) >= V22_N8N_PENDING_MAX:
+                    return {"ok": False, "sent": False, "pending": False,
+                            "pending_count": len(pending),
+                            "event": event_text,
+                            "message": ("অনুমতির অপেক্ষায় অনেক কাজ জমে "
+                                        "গেছে গো — আগে সেগুলোর ফয়সালা "
+                                        "করো, নতুনটা রাখলাম না।")}
+                try:
+                    record_id = secrets.token_hex(6)
+                except Exception:
+                    record_id = str(int(time.time() * 1000))
+                pending.append({
+                    "id": record_id,
+                    "event": event_text,
+                    "payload": payload,
+                    "created_at": _v22_now_str(),
+                    "status": "pending",
+                    "attempts": 0,
+                })
+                saved = _v22_save_store(
+                    V22_N8N_PENDING_FILE, "pending", pending)
+                count = len(pending)
+            finally:
+                if lock is not None:
+                    lock.release()
+            if not saved:
+                return {"ok": False, "sent": False, "pending": False,
+                        "pending_count": count, "event": event_text,
+                        "message": "অপেক্ষার তালিকায় রাখতে পারলাম না গো।"}
+            _v22_diary("n8n-এ পাঠানোর অনুমতি চাওয়া হয়েছে",
+                       "event: " + event_text)
+            return {"ok": True, "sent": False, "pending": True,
+                    "pending_count": count, "event": event_text,
+                    "message": ("\"%s\" কাজটা n8n-এ পাঠাতে তোমার অনুমতি "
+                                "লাগবে গো, %s — এখনো পাঠাইনি। রাজি "
+                                "হলে চ্যাটে বলো \"n8n অনুমতি দাও\"।"
+                                % (event_text, _v22_address()))}
+        ok, code, message = _v22_n8n_post(event_text, payload)
+        _v22_diary("n8n-এ পাঠানো" if ok else "n8n-এ পাঠানো যায়নি",
+                   "event: " + event_text)
+        return {"ok": ok, "sent": ok, "pending": False,
+                "pending_count": len(_v22_n8n_pending()),
+                "event": event_text, "status_code": code,
+                "message": message}
+    except Exception as exc:
+        return {"ok": False, "sent": False, "pending": False,
+                "pending_count": 0, "event": str(event or ""),
+                "message": _v22_redact(
+                    "n8n-এর কাজটা করতে পারলাম না গো (%s)।" % exc)}
+
+
+def v22_n8n_approve_pending():
+    """অপেক্ষমাণ সবচেয়ে পুরনো একটা কাজ অনুমতি পেয়ে পাঠায়।
+    ব্যর্থ হলে রেকর্ডটা তালিকাতেই থাকে।"""
+    try:
+        lock = _V22_STORE_LOCK
+        if lock is not None:
+            lock.acquire()
+        try:
+            pending = _v22_n8n_pending()
+            if not pending:
+                return {"ok": True, "sent": False, "pending": False,
+                        "pending_count": 0, "event": "",
+                        "message": ("অনুমতির অপেক্ষায় কোনো n8n কাজ "
+                                    "নেই গো, %s 🌸" % _v22_address())}
+            record = pending[0]
+            event_text = str(record.get("event") or "").strip()
+            payload = record.get("payload")
+            url, _token, enabled = _v22_n8n_config()
+            if not url or not enabled:
+                return {"ok": False, "sent": False, "pending": True,
+                        "pending_count": len(pending),
+                        "event": event_text,
+                        "message": ("অনুমতি পেলাম গো, কিন্তু n8n এখন "
+                                    + ("বসানো নেই" if not url
+                                       else "বন্ধ রাখা আছে")
+                                    + " — কাজটা অপেক্ষাতেই রাখলাম, "
+                                      "সেটিংস ঠিক করে আবার বলো।")}
+            url_ok, reason = _v22_validate_n8n_url(url)
+            if not url_ok:
+                return {"ok": False, "sent": False, "pending": True,
+                        "pending_count": len(pending),
+                        "event": event_text,
+                        "message": reason + "। কাজটা অপেক্ষাতেই রাখলাম গো।"}
+            ok, code, message = _v22_n8n_post(event_text, payload)
+            if ok:
+                pending = pending[1:]
+                _v22_save_store(V22_N8N_PENDING_FILE, "pending", pending)
+                _v22_diary("n8n অনুমতি পেয়ে পাঠানো হয়েছে",
+                           "event: " + event_text)
+                if pending:
+                    message += (" আরো %dটা অপেক্ষায় আছে — আবার "
+                                "\"n8n অনুমতি দাও\" বললে পরেরটা পাঠাবো।"
+                                % len(pending))
+                return {"ok": True, "sent": True,
+                        "pending": bool(pending),
+                        "pending_count": len(pending),
+                        "event": event_text, "status_code": code,
+                        "message": message}
+            try:
+                record["attempts"] = int(record.get("attempts") or 0) + 1
+            except Exception:
+                record["attempts"] = 1
+            record["last_error"] = _v22_truncate(message, 200)
+            record["last_try_at"] = _v22_now_str()
+            pending[0] = record
+            _v22_save_store(V22_N8N_PENDING_FILE, "pending", pending)
+            _v22_diary("n8n অনুমতি পেয়েও পাঠানো যায়নি",
+                       "event: " + event_text)
+            return {"ok": False, "sent": False, "pending": True,
+                    "pending_count": len(pending), "event": event_text,
+                    "status_code": code,
+                    "message": message + " কাজটা অপেক্ষাতেই রাখলাম গো।"}
+        finally:
+            if lock is not None:
+                lock.release()
+    except Exception as exc:
+        return {"ok": False, "sent": False, "pending": True,
+                "pending_count": 0, "event": "",
+                "message": _v22_redact(
+                    "অনুমতির কাজটা পাঠাতে পারলাম না গো (%s)।" % exc)}
+
+
+# ---------------------------------------------------------------------
+# ৪) Luke Jarvis জরুরি ডাক — toast + Telegram + ডায়েরি
+# (আসল ফোন কল নয়; quiet hours মানা হয়, urgent হলে তবু toast)
+# config: alert_categories, alert_enabled, quiet_start, quiet_end
+# ---------------------------------------------------------------------
+
+def _v22_alert_category(name):
+    try:
+        text = str(name or "").strip().lower()
+        return V22_ALERT_CATEGORY_ALIASES.get(text, text)
+    except Exception:
+        return ""
+
+
+def _v22_alert_config():
+    cfg = _v22_cfg()
+    raw = cfg.get("alert_categories")
+    if isinstance(raw, (list, tuple)):
+        categories = [_v22_alert_category(item) for item in raw]
+        categories = [item for item in categories if item]
+    elif isinstance(raw, str) and raw.strip():
+        categories = [_v22_alert_category(item)
+                      for item in re.split(r"[,;]", raw)]
+        categories = [item for item in categories if item]
+    else:
+        categories = list(V22_ALERT_DEFAULT_CATEGORIES)
+    enabled = _v22_bool(cfg.get("alert_enabled"), True)
+    quiet_start = str(cfg.get("quiet_start") or "").strip()
+    quiet_end = str(cfg.get("quiet_end") or "").strip()
+    return categories, enabled, quiet_start, quiet_end
+
+
+def _v22_parse_hhmm(text):
+    """'HH:MM' (বাংলা অঙ্কও চলবে) -> মিনিট, না পারলে None।"""
+    try:
+        raw = str(text or "").strip()
+        fn = _v22_g("_bn_digits")
+        if callable(fn):
+            raw = str(fn(raw))
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+        if not match:
+            return None
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        return hour * 60 + minute
+    except Exception:
+        return None
+
+
+def _v22_now_minutes(now=None):
+    try:
+        if now is None:
+            current = datetime.now()
+            return current.hour * 60 + current.minute
+        if isinstance(now, str):
+            parsed = _v22_parse_hhmm(now)
+            if parsed is not None:
+                return parsed
+            current = datetime.now()
+            return current.hour * 60 + current.minute
+        return int(now.hour) * 60 + int(now.minute)
+    except Exception:
+        try:
+            current = datetime.now()
+            return current.hour * 60 + current.minute
+        except Exception:
+            return 12 * 60
+
+
+def _v22_in_quiet(now=None):
+    """quiet hours-এ আছি কিনা। রাত পেরোনো range (23:00–07:00) চলবে;
+    শুরু ধরা হয়, শেষ বাদ। start==end বা ফাঁকা মানে quiet নেই।"""
+    try:
+        _categories, _enabled, quiet_start, quiet_end = _v22_alert_config()
+        start = _v22_parse_hhmm(quiet_start)
+        end = _v22_parse_hhmm(quiet_end)
+        if start is None or end is None or start == end:
+            return False
+        current = _v22_now_minutes(now)
+        if start < end:
+            return start <= current < end
+        return current >= start or current < end
+    except Exception:
+        return False
+
+
+def _v22_alert_pending():
+    return _v22_load_store(V22_ALERT_PENDING_FILE, "pending")
+
+
+def _v22_alert_pending_add(category, title, message, urgent):
+    try:
+        lock = _V22_STORE_LOCK
+        if lock is not None:
+            lock.acquire()
+        try:
+            pending = _v22_alert_pending()
+            pending.append({
+                "category": category, "title": title,
+                "message": message, "urgent": bool(urgent),
+                "created_at": _v22_now_str(), "reason": "quiet_hours",
+            })
+            pending = pending[-V22_ALERT_PENDING_MAX:]
+            return _v22_save_store(
+                V22_ALERT_PENDING_FILE, "pending", pending)
+        finally:
+            if lock is not None:
+                lock.release()
+    except Exception:
+        return False
+
+
+def _v22_telegram_configured():
+    try:
+        cfg = _v22_cfg()
+        return bool(str(cfg.get("telegram_bot_token") or "").strip()
+                    and str(cfg.get("telegram_chat_id") or "").strip())
+    except Exception:
+        return False
+
+
+def _v22_alert_telegram(title, message):
+    """token+chat থাকলে _v21_tg_send দিয়ে পাঠায়। (চেষ্টা, সফল)"""
+    try:
+        cfg = _v22_cfg()
+        token = str(cfg.get("telegram_bot_token") or "").strip()
+        chat_id = str(cfg.get("telegram_chat_id") or "").strip()
+        fn = _v22_g("_v21_tg_send")
+        if not token or not chat_id or not callable(fn):
+            return False, False
+        result = fn(token, chat_id,
+                    "%s\n%s" % (title, message))
+        return True, result is True
+    except Exception:
+        return True, False
+
+
+def v22_alert(category, title, message, urgent=False, now=None):
+    """জরুরি ডাক/সতর্কবার্তা: category চালু থাকলে (বা urgent হলে)
+    toast + Telegram (বসানো থাকলে) + ডায়েরি। quiet hours-এ
+    non-urgent হলে শুধু ডায়েরি + pending; urgent হলে তবু toast যায়।
+    alert_enabled বন্ধ থাকলে urgent হলেও ডাক যাবে না (তোমার সিদ্ধান্ত
+    মানি গো) — শুধু ডায়েরিতে লিখে রাখি।
+    এটা আসল ফোন কল নয়। ফেরত dict-এ কী কী হলো সব থাকে।"""
+    try:
+        cat = _v22_alert_category(category) or "system"
+        title_text = _v22_truncate(title or "সখীর ডাক", 120)
+        message_text = _v22_truncate(message or "", 1000)
+        is_urgent = _v22_bool(urgent, False) or cat == "urgent"
+        categories, enabled, _qs, _qe = _v22_alert_config()
+        quiet = _v22_in_quiet(now)
+        base = {
+            "ok": True, "delivered": False, "toast": False,
+            "telegram": False, "telegram_tried": False,
+            "diary": False, "quiet": quiet, "pending": False,
+            "category": cat, "urgent": is_urgent,
+        }
+        honest = ("(এটা আসল ফোন কল নয় গো — toast/Telegram বার্তা "
+                  "মাত্র।)")
+        if not enabled:
+            base["diary"] = _v22_diary(
+                "জরুরি ডাক বন্ধ থাকায় পাঠানো হয়নি",
+                "%s: %s" % (cat, title_text))
+            base["message"] = (
+                "জরুরি ডাক বন্ধ রাখা আছে গো, %s — তাই ডাক পাঠালাম "
+                "না, শুধু ডায়েরিতে লিখে রাখলাম। সেটিংসে চালু করলে "
+                "আবার ডাকবো। %s" % (_v22_address(), honest))
+            return base
+        if not is_urgent and cat not in categories:
+            base["diary"] = _v22_diary(
+                "বন্ধ category-র ডাক পাঠানো হয়নি",
+                "%s: %s" % (cat, title_text))
+            base["message"] = (
+                "\"%s\" ধরনের ডাক বন্ধ রাখা আছে গো — পাঠালাম না, "
+                "ডায়েরিতে লিখে রাখলাম।" % cat)
+            return base
+        if quiet and not is_urgent:
+            base["diary"] = _v22_diary(
+                "quiet hours-এ ডাক আটকে রাখা হয়েছে",
+                "%s: %s" % (cat, title_text))
+            base["pending"] = _v22_alert_pending_add(
+                cat, title_text, message_text, is_urgent)
+            base["message"] = (
+                "এখন quiet hours চলছে গো, %s — ঘুম ভাঙাবো না, "
+                "ডাকটা ডায়েরি আর অপেক্ষার তালিকায় রেখে দিলাম।"
+                % _v22_address())
+            return base
+        toast_title = ("🚨 জরুরি ডাক: " + title_text if is_urgent
+                       else title_text)
+        toast_message = message_text
+        if is_urgent:
+            toast_message = (message_text + " " + honest).strip()
+        base["toast"] = _v22_toast(toast_title, toast_message)
+        tried, sent = _v22_alert_telegram(toast_title, toast_message)
+        base["telegram_tried"] = tried
+        base["telegram"] = sent
+        base["diary"] = _v22_diary(
+            "জরুরি ডাক পাঠানো হয়েছে" if is_urgent else "ডাক পাঠানো হয়েছে",
+            "%s: %s" % (cat, title_text))
+        base["delivered"] = bool(base["toast"] or base["telegram"])
+        parts = []
+        if base["toast"]:
+            parts.append("PC-তে toast দিলাম")
+        if base["telegram"]:
+            parts.append("Telegram-এও পাঠালাম")
+        elif tried:
+            parts.append("Telegram-এ পাঠানো গেল না")
+        if not parts:
+            parts.append("ডাক পৌঁছানোর পথ পেলাম না, ডায়েরিতে লিখলাম")
+        base["message"] = "%s গো, %s। %s" % (
+            " + ".join(parts), _v22_address(),
+            honest if is_urgent else "")
+        base["message"] = base["message"].strip()
+        return base
+    except Exception as exc:
+        return {"ok": False, "delivered": False, "toast": False,
+                "telegram": False, "telegram_tried": False,
+                "diary": False, "quiet": False, "pending": False,
+                "category": str(category or ""), "urgent": bool(urgent),
+                "message": _v22_redact(
+                    "জরুরি ডাকটা দিতে পারলাম না গো (%s)।" % exc)}
+
+
+def v22_alert_status(now=None):
+    """{ok, enabled, categories, quiet_start, quiet_end, quiet_now,
+    telegram_configured, pending_count, message} — token কখনো নয়।"""
+    try:
+        categories, enabled, quiet_start, quiet_end = _v22_alert_config()
+        quiet_now = _v22_in_quiet(now)
+        pending_count = len(_v22_alert_pending())
+        if not enabled:
+            message = ("জরুরি ডাক বন্ধ রাখা আছে গো, %s — চালু করলে "
+                       "toast আর Telegram (বসানো থাকলে) দিয়ে ডাকবো। "
+                       "এটা আসল ফোন কল নয় কিন্তু।" % _v22_address())
+        else:
+            message = ("জরুরি ডাক চালু আছে গো, %s — %s ধরনের ডাকে "
+                       "toast দেব%s। এটা আসল ফোন কল নয়, toast/"
+                       "Telegram বার্তা মাত্র।"
+                       % (_v22_address(),
+                          ", ".join(categories) or "কোনো",
+                          ("; এখন quiet hours, জরুরি ছাড়া ডাক "
+                           "আটকে রাখবো" if quiet_now else "")))
+        if pending_count:
+            message += (" quiet hours-এ আটকানো %dটা ডাক অপেক্ষায় "
+                        "আছে।" % pending_count)
+        return {
+            "ok": True, "enabled": enabled, "categories": categories,
+            "quiet_start": quiet_start, "quiet_end": quiet_end,
+            "quiet_now": quiet_now,
+            "telegram_configured": _v22_telegram_configured(),
+            "pending_count": pending_count, "message": message,
+        }
+    except Exception:
+        return {"ok": False, "enabled": False, "categories": [],
+                "quiet_start": "", "quiet_end": "", "quiet_now": False,
+                "telegram_configured": False, "pending_count": 0,
+                "message": "জরুরি ডাকের অবস্থা দেখতে পারলাম না গো।"}
+
+
+def v22_alert_save(categories=None, enabled=None,
+                   quiet_start=None, quiet_end=None):
+    """Settings থেকে alert সেটিং সেভ। None মানে বদলাবে না।
+    categories list বা কমা-দেওয়া লেখা; quiet 'HH:MM' বা "" (বন্ধ)।
+    যাচাই ব্যর্থ হলে কিছুই সেভ হয় না।"""
+    try:
+        cfg = _v22_cfg()
+        if categories is not None:
+            if isinstance(categories, (list, tuple)):
+                items = [_v22_alert_category(item) for item in categories]
+            else:
+                items = [_v22_alert_category(item)
+                         for item in re.split(r"[,;]", str(categories))]
+            items = [item for item in items if item]
+            cfg["alert_categories"] = items
+        if enabled is not None:
+            cfg["alert_enabled"] = _v22_bool(enabled, False)
+        for key, value in (("quiet_start", quiet_start),
+                           ("quiet_end", quiet_end)):
+            if value is not None:
+                text = str(value).strip()
+                if text and _v22_parse_hhmm(text) is None:
+                    status = v22_alert_status()
+                    status["ok"] = False
+                    status["message"] = (
+                        "quiet hours-এর সময়টা HH:MM আকারে দাও গো "
+                        "(যেমন 23:00) — কিছু সেভ করিনি।")
+                    return status
+                cfg[key] = text
+        if not _v22_save_cfg(cfg):
+            status = v22_alert_status()
+            status["ok"] = False
+            status["message"] = "জরুরি ডাকের সেটিং সেভ করতে পারলাম না গো।"
+            return status
+        _v22_log("জরুরি ডাকের সেটিং বদলানো হয়েছে")
+        status = v22_alert_status()
+        status["ok"] = True
+        status["message"] = ("সেভ হয়েছে গো, %s। %s"
+                             % (_v22_address(), status["message"]))
+        return status
+    except Exception:
+        status = v22_alert_status()
+        status["ok"] = False
+        status["message"] = "জরুরি ডাকের সেটিং সেভ করতে পারলাম না গো।"
+        return status
+
+
+def v22_alert_test(now=None):
+    """টেস্ট ডাক: urgent, তাই quiet hours হলেও toast যাবে
+    (alert_enabled বন্ধ থাকলে যাবে না — সেটাই সৎ ফল)।"""
+    try:
+        result = v22_alert(
+            "system", "জরুরি ডাক টেস্ট",
+            "শুনতে পাচ্ছো গো, %s? এটা শুধু টেস্ট ডাক।"
+            % _v22_address(),
+            urgent=True, now=now)
+        result["test"] = True
+        return result
+    except Exception as exc:
+        return {"ok": False, "test": True, "delivered": False,
+                "message": _v22_redact(
+                    "টেস্ট ডাকটা দিতে পারলাম না গো (%s)।" % exc)}
+
+
+# ---------------------------------------------------------------------
+# ২) n8n থেকে সখী trigger — token/PIN মিললেই, ধ্বংসাত্মক কিছু নয়
+# Coordinator /api/v2 action 'n8n_incoming' দিয়ে জুড়বে;
+# header আসবে data['_headers']-এ (বা headers প্যারামিটারে)।
+# ---------------------------------------------------------------------
+
+def _v22_expected_pin():
+    """আসল PIN: get_pin() থাকলে সেটা, না হলে DATA/pin.txt পড়ে
+    (নিজে বানায় না)। না পেলে ''। মান কখনো বাইরে যায় না।"""
+    try:
+        fn = _v22_g("get_pin")
+        if callable(fn):
+            return str(fn() or "").strip()
+    except Exception:
+        pass
+    try:
+        path = _v22_data_path("pin.txt")
+        if path.exists():
+            return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _v22_compare(given, expected):
+    try:
+        if not given or not expected:
+            return False
+        return secrets.compare_digest(
+            str(given).encode("utf-8"), str(expected).encode("utf-8"))
+    except Exception:
+        return False
+
+
+def _v22_incoming_auth(data, headers):
+    """token (header X-Sokhi-Token / Authorization Bearer / data.token)
+    বা PIN (header X-Sokhi-Pin / data.pin) মিললে True।"""
+    try:
+        lowered = {}
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                lowered[str(key).strip().lower()] = str(value or "").strip()
+        _url, token, _enabled = _v22_n8n_config()
+        given_token = (lowered.get("x-sokhi-token")
+                       or str(data.get("token") or "").strip())
+        auth = lowered.get("authorization") or ""
+        if not given_token and auth.lower().startswith("bearer "):
+            given_token = auth[7:].strip()
+        if _v22_compare(given_token, token):
+            return True
+        given_pin = (lowered.get("x-sokhi-pin")
+                     or str(data.get("pin") or "").strip())
+        if given_pin:
+            fn = _v22_g("_bn_digits")
+            if callable(fn):
+                given_pin = str(fn(given_pin)).strip()
+        return _v22_compare(given_pin, _v22_expected_pin())
+    except Exception:
+        return False
+
+
+def v22_n8n_incoming(data, headers=None):
+    """n8n থেকে আসা ডাক। token/PIN না মিললে ok:False, কিছুই হয় না।
+    event: toast/reminder/notify -> toast+ডায়েরি; diary/note -> ডায়েরি;
+    alert/urgent/urgent_alert -> জরুরি ডাক; ping/test -> শুধু সাড়া।
+    এর বাইরে (মোছা/বন্ধ করা জাতীয়) কিছুই চালাই না।"""
+    try:
+        payload = dict(data) if isinstance(data, dict) else {}
+        if headers is None:
+            headers = payload.get("_headers") or payload.get("headers")
+        payload.pop("_headers", None)
+        payload.pop("headers", None)
+        _url, _token, enabled = _v22_n8n_config()
+        if not enabled:
+            return {"ok": False, "event": "",
+                    "message": "n8n bridge বন্ধ রাখা আছে গো — ডাকটা "
+                               "নিলাম না।"}
+        if not _v22_incoming_auth(payload, headers):
+            _v22_diary("n8n থেকে অচেনা ডাক ফিরিয়ে দেওয়া হয়েছে",
+                       "token/PIN মেলেনি")
+            return {"ok": False, "event": "",
+                    "message": "token/PIN মিললো না গো — ডাকটা নিলাম না।"}
+        event = str(payload.get("event") or "").strip().lower()
+        inner = payload.get("payload")
+        if isinstance(inner, dict):
+            for key in ("title", "message", "text", "category",
+                        "urgent"):
+                if key not in payload and key in inner:
+                    payload[key] = inner[key]
+        title = _v22_truncate(payload.get("title") or "n8n থেকে ডাক", 120)
+        message_text = _v22_truncate(
+            payload.get("message") or payload.get("text") or "", 1000)
+        if event in ("ping", "test"):
+            return {"ok": True, "event": event, "action": "ping",
+                    "message": "শুনছি গো, %s 🌸 n8n bridge ঠিক আছে।"
+                               % _v22_address()}
+        if event in ("toast", "reminder", "notify"):
+            toasted = _v22_toast(title, message_text or title)
+            diary = _v22_diary("n8n থেকে reminder",
+                               "%s: %s" % (title, message_text))
+            return {"ok": True, "event": event, "action": "toast",
+                    "toast": toasted, "diary": diary,
+                    "message": "ডাকটা পৌঁছে দিলাম গো।"}
+        if event in ("diary", "note"):
+            diary = _v22_diary("n8n থেকে নোট",
+                               "%s: %s" % (title, message_text))
+            return {"ok": True, "event": event, "action": "diary",
+                    "diary": diary,
+                    "message": "ডায়েরিতে লিখে রাখলাম গো।"}
+        if event in ("alert", "urgent", "urgent_alert"):
+            result = v22_alert(
+                payload.get("category") or "urgent",
+                title, message_text or title,
+                urgent=_v22_bool(payload.get("urgent"), False)
+                       or event in ("urgent", "urgent_alert"))
+            return {"ok": True, "event": event, "action": "alert",
+                    "delivered": result.get("delivered", False),
+                    "toast": result.get("toast", False),
+                    "telegram": result.get("telegram", False),
+                    "quiet": result.get("quiet", False),
+                    "pending": result.get("pending", False),
+                    "message": result.get("message", "")}
+        _v22_diary("n8n থেকে অজানা event ফিরিয়ে দেওয়া হয়েছে", event)
+        return {"ok": False, "event": event,
+                "message": ("এই ধরনের ডাক আমি নিই না গো — শুধু "
+                            "toast, diary, alert, ping চলবে। ফাইল "
+                            "মোছা/PC বন্ধের মতো কিছু কখনো চালাই না।")}
+    except Exception as exc:
+        return {"ok": False, "event": "",
+                "message": _v22_redact(
+                    "ডাকটা নিতে পারলাম না গো (%s)।" % exc)}
+
+
+# ---------------------------------------------------------------------
+# ৩) Workflow template — ৩টা তৈরি n8n workflow (placeholder স্পষ্ট)
+# প্রতিটা: Webhook node -> (Set node) -> HTTP node সখীর কাছে ফেরত
+# ---------------------------------------------------------------------
+
+def _v22_template_workflow(name, path, note, set_fields, body_json):
+    nodes = [
+        {
+            "parameters": {"content": note, "height": 220, "width": 460},
+            "id": "sokhi-note", "name": "পড়ো আগে",
+            "type": "n8n-nodes-base.stickyNote", "typeVersion": 1,
+            "position": [-220, -160],
+        },
+        {
+            "parameters": {
+                "httpMethod": "POST", "path": path,
+                "responseMode": "lastNode", "options": {},
+            },
+            "id": "sokhi-webhook", "name": "Webhook (সখী থেকে আসবে)",
+            "type": "n8n-nodes-base.webhook", "typeVersion": 2,
+            "position": [0, 0],
+            "webhookId": "PLACEHOLDER-নিজের-webhook-id",
+        },
+    ]
+    connections = {}
+    previous = "Webhook (সখী থেকে আসবে)"
+    if set_fields:
+        nodes.append({
+            "parameters": {
+                "assignments": {"assignments": set_fields},
+                "options": {},
+            },
+            "id": "sokhi-set", "name": "PLACEHOLDER লেখা বদলাও",
+            "type": "n8n-nodes-base.set", "typeVersion": 3.4,
+            "position": [260, 0],
+        })
+        connections[previous] = {"main": [[{
+            "node": "PLACEHOLDER লেখা বদলাও",
+            "type": "main", "index": 0}]]}
+        previous = "PLACEHOLDER লেখা বদলাও"
+    nodes.append({
+        "parameters": {
+            "method": "POST",
+            "url": "http://127.0.0.1:8765/api/v2",
+            "sendHeaders": True,
+            "headerParameters": {"parameters": [{
+                "name": "X-Sokhi-Token",
+                "value": "PLACEHOLDER_এখানে_তোমার_TOKEN_বসাও",
+            }]},
+            "sendBody": True, "contentType": "json",
+            "specifyBody": "json", "jsonBody": body_json,
+            "options": {"timeout": 10000},
+        },
+        "id": "sokhi-http", "name": "সখীকে ফেরত পাঠাও",
+        "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+        "position": [520, 0],
+    })
+    connections[previous] = {"main": [[{
+        "node": "সখীকে ফেরত পাঠাও", "type": "main", "index": 0}]]}
+    return {
+        "name": name, "nodes": nodes, "connections": connections,
+        "settings": {"executionOrder": "v1"},
+        "pinData": {}, "meta": {"templateCredsSetupCompleted": False},
+    }
+
+
+def _v22_set_field(field_id, name, value):
+    return {"id": field_id, "name": name, "value": value,
+            "type": "string"}
+
+
+def v22_n8n_templates():
+    """৩টা তৈরি workflow template dict: {key: n8n workflow}।
+    প্রতিবার নতুন কপি — বদলালে আসলটা নষ্ট হয় না। token-এর জায়গায়
+    PLACEHOLDER, আসল token এখানে কখনো বসে না।"""
+    try:
+        templates = {
+            "sokhi-reminder": _v22_template_workflow(
+                "সখী — Reminder",
+                "sokhi-reminder",
+                "সখী থেকে reminder এলে PC-তে toast হবে।\n"
+                "১) Webhook node-এর Production URL সখীর সেটিংসে বসাও।\n"
+                "২) HTTP node-এ PLACEHOLDER-এর জায়গায় নিজের token বসাও।\n"
+                "৩) workflow Active করো।",
+                None,
+                '={"action": "n8n_incoming", "data": {"event": '
+                '"reminder", "title": "{{ $json.body.payload.title '
+                '|| \'রিমাইন্ডার\' }}", "message": '
+                '"{{ $json.body.payload.message || \'\' }}"}}',
+            ),
+            "sokhi-morning-news": _v22_template_workflow(
+                "সখী — সকালের খবর",
+                "sokhi-morning-news",
+                "সকালের খবর সখীর কাছে জরুরি ডাক হয়ে যাবে।\n"
+                "PLACEHOLDER লেখাগুলো নিজের খবর/সূত্র দিয়ে বদলাও "
+                "(চাইলে Set node-এর আগে RSS/HTTP node জুড়ে আসল "
+                "খবর আনতে পারো — সেটা তোমার বসাতে হবে)।\n"
+                "HTTP node-এ নিজের token বসিয়ে workflow Active করো।",
+                [
+                    _v22_set_field("f1", "title",
+                                   "PLACEHOLDER: সকালের খবর"),
+                    _v22_set_field(
+                        "f2", "message",
+                        "PLACEHOLDER: আজকের খবর এখানে লেখো গো"),
+                ],
+                '={"action": "n8n_incoming", "data": {"event": '
+                '"alert", "category": "news", "title": '
+                '"{{ $json.title }}", "message": '
+                '"{{ $json.message }}"}}',
+            ),
+            "sokhi-day-summary": _v22_template_workflow(
+                "সখী — দিন-শেষের হিসাব",
+                "sokhi-day-summary",
+                "দিন-শেষের হিসাব সখীর ডায়েরিতে জমা হবে।\n"
+                "PLACEHOLDER লেখা নিজের হিসাব দিয়ে বদলাও (চাইলে "
+                "আগে অন্য node জুড়ে হিসাব বানাতে পারো)।\n"
+                "HTTP node-এ নিজের token বসিয়ে workflow Active করো।",
+                [
+                    _v22_set_field("f1", "title",
+                                   "PLACEHOLDER: দিন-শেষের হিসাব"),
+                    _v22_set_field(
+                        "f2", "message",
+                        "PLACEHOLDER: আজকের পড়া/কাজের হিসাব এখানে"),
+                ],
+                '={"action": "n8n_incoming", "data": {"event": '
+                '"diary", "title": "{{ $json.title }}", '
+                '"message": "{{ $json.message }}"}}',
+            ),
+        }
+        return json.loads(json.dumps(templates, ensure_ascii=False))
+    except Exception:
+        return {}
+
+
+def v22_n8n_export_templates():
+    """Template-গুলো DATA/n8n-templates/*.json-এ লেখে।"""
+    try:
+        templates = v22_n8n_templates()
+        if not templates:
+            return {"ok": False, "files": [], "count": 0,
+                    "message": "টেমপ্লেট বানাতে পারলাম না গো।"}
+        folder = _v22_data_path(V22_N8N_TEMPLATE_DIR)
+        folder.mkdir(parents=True, exist_ok=True)
+        files = []
+        for key in sorted(templates):
+            path = folder / (key + ".json")
+            save_json(path, templates[key])
+            files.append(str(path))
+        _v22_diary("n8n টেমপ্লেট বানানো হয়েছে",
+                   "%dটা ফাইল" % len(files))
+        return {
+            "ok": True, "files": files, "count": len(files),
+            "message": ("৩টা n8n টেমপ্লেট বানিয়ে দিলাম গো, %s 🌸 "
+                        "reminder, সকালের খবর, দিন-শেষের হিসাব — "
+                        "ফাইলগুলো data/n8n-templates ফোল্ডারে আছে। "
+                        "n8n-এ Import from File দিয়ে ঢুকিয়ে "
+                        "PLACEHOLDER লেখা আর token-এর জায়গাটা নিজে "
+                        "বদলে নেবে, কেমন? \"n8n গাইড\" বললে ধাপগুলো "
+                        "আবার বলবো।" % _v22_address()),
+        }
+    except Exception as exc:
+        return {"ok": False, "files": [], "count": 0,
+                "message": _v22_redact(
+                    "টেমপ্লেট ফাইল বানাতে পারলাম না গো (%s)।" % exc)}
+
+
+# ---------------------------------------------------------------------
+# ৫) Entry point — chat ও API
+# ---------------------------------------------------------------------
+
+def _v22_n8n_status_text():
+    status = v22_n8n_status()
+    lines = [
+        "n8n অবস্থা, %s:" % _v22_address(),
+        "• URL বসানো: %s" % ("হ্যাঁ" if status["url_set"] else "না"),
+        "• URL নিরাপদ (নিজের PC): %s"
+        % ("হ্যাঁ" if status["url_valid"] else "না"),
+        "• token বসানো: %s (মান দেখাই না)"
+        % ("হ্যাঁ" if status["token_set"] else "না"),
+        "• চালু করা: %s" % ("হ্যাঁ" if status["enabled"] else "না"),
+        "• অনুমতির অপেক্ষায়: %dটা" % status["pending_count"],
+        status["message"],
+    ]
+    return "\n".join(lines)
+
+
+def v22_handle_a(text, low):
+    """Chat trigger: n8n অবস্থা/টেমপ্লেট বানাও/অনুমতি দাও/গাইড,
+    জরুরি ডাক টেস্ট। অন্য কিছুতে None।"""
+    try:
+        raw = str(text or "").strip()
+        lowered = str(low or raw).strip().lower()
+        if not raw:
+            return None
+        if "জরুরি ডাক টেস্ট" in raw or "alert test" in lowered:
+            return v22_alert_test().get("message")
+        if "জরুরি ডাক অবস্থা" in raw or "alert status" in lowered:
+            return v22_alert_status().get("message")
+        if "n8n" not in lowered:
+            return None
+        if "গাইড" in raw or "guide" in lowered or "কীভাবে" in raw:
+            return V22_N8N_GUIDE
+        if "অনুমতি দাও" in raw or "approve" in lowered:
+            return v22_n8n_approve_pending().get("message")
+        if ("টেমপ্লেট বানাও" in raw or "টেমপ্লেট তৈরি" in raw
+                or "template" in lowered):
+            return v22_n8n_export_templates().get("message")
+        if "অবস্থা" in raw or "status" in lowered:
+            return _v22_n8n_status_text()
+        return None
+    except Exception:
+        return None
+
+
+def v22_api_a(action, data):
+    """API action: n8n_* / alert_*। অজানা action-এ None।
+    n8n_incoming-এ header আসে data['_headers']-এ।"""
+    try:
+        name = str(action or "").strip()
+        payload = data if isinstance(data, dict) else {}
+        if name == "n8n_status":
+            return v22_n8n_status()
+        if name == "n8n_save":
+            url = None
+            for key in ("n8n_webhook_url", "webhook_url", "url"):
+                if key in payload:
+                    url = payload.get(key)
+                    break
+            token = None
+            for key in ("n8n_bridge_token", "bridge_token", "token"):
+                if key in payload:
+                    token = payload.get(key)
+                    break
+            enabled = None
+            for key in ("n8n_enabled", "enabled"):
+                if key in payload:
+                    enabled = payload.get(key)
+                    break
+            return v22_n8n_save(url=url, token=token, enabled=enabled)
+        if name == "n8n_trigger":
+            return v22_n8n_trigger(
+                payload.get("event"),
+                payload.get("payload") if "payload" in payload else {},
+                approved=_v22_bool(payload.get("approved"), False))
+        if name == "n8n_incoming":
+            headers = payload.get("_headers") or payload.get("headers")
+            return v22_n8n_incoming(payload, headers)
+        if name == "n8n_templates":
+            templates = v22_n8n_templates()
+            return {"ok": bool(templates), "templates": templates,
+                    "count": len(templates),
+                    "message": ("%dটা টেমপ্লেট আছে গো — PLACEHOLDER "
+                                "বদলে নিজের token বসাতে হবে।"
+                                % len(templates))}
+        if name == "n8n_export":
+            return v22_n8n_export_templates()
+        if name == "alert_status":
+            return v22_alert_status()
+        if name == "alert_save":
+            categories = None
+            for key in ("alert_categories", "categories"):
+                if key in payload:
+                    categories = payload.get(key)
+                    break
+            enabled = None
+            for key in ("alert_enabled", "enabled"):
+                if key in payload:
+                    enabled = payload.get(key)
+                    break
+            return v22_alert_save(
+                categories=categories, enabled=enabled,
+                quiet_start=(payload.get("quiet_start")
+                             if "quiet_start" in payload else None),
+                quiet_end=(payload.get("quiet_end")
+                           if "quiet_end" in payload else None))
+        if name == "alert_test":
+            return v22_alert_test()
+        return None
+    except Exception as exc:
+        return {"ok": False,
+                "message": _v22_redact(
+                    "কাজটা করতে পারলাম না গো (%s)।" % exc)}
+
+
+# ================= v2.2 frag_repos.py =================
+# =====================================================================
+# Desktop Sokhi v2.2 — frag_repos (worker-B: ৭ GitHub রিপোর ধারণা +
+# Developer Team + রিপো লাইব্রেরি)
+# ---------------------------------------------------------------------
+# Plain Python fragment: coordinator sokhi.py-র HTML-এর আগে paste করবে।
+# Fragment-এ শুধু def/constant — কোনো import নেই, import-এ side-effect
+# নেই (সব global বিদ্যমান app থেকে আসে)।
+# ব্যবহৃত বিদ্যমান global: DATA, BASE, load_json, save_json, get_config,
+# save_config, _gemini_or_none(prompt)->str|None, web_search(query,limit),
+# http_get, queue_toast, log_change, datetime, date, time, re, json, os,
+# sys, Path, threading, urllib, _bn_digits
+# Guarded global (globals().get দিয়ে, না থাকলেও চলবে):
+# v2_diary_add(what,result), _v2_address(), v21_team_board_text()
+# নিজের data: DATA/"v22_browser_drafts.json"; config: context_keep
+# Entry point: v22_handle_b(text, low) -> str|None
+#              v22_api_b(action, data) -> dict|None
+# নিয়ম: সব ধারণা-ভিত্তিক (অন্যের কোড কপি নয়, কৃতিত্বসহ), FREE only,
+# secret মান কখনো দেখানো নয় (শুধু হ্যাঁ/না), ফরম submit/কোড execute/
+# পাঠানো approval ছাড়া নয় (শুধু pending খসড়া), আসল ব্রাউজার চালানোর
+# মিথ্যা দাবি নয়, persona মিষ্টি non-explicit, "ভাইয়া" নয়, সব
+# try/except-নিরাপদ।
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# Constant — রিপো লাইব্রেরি (ধারণার কৃতিত্ব: Coding Simplified Space-এর
+# ৭ রিপোর তালিকা + Ankit Mishra-র Developer Team রিপো, ১২ ডিসেম্বর
+# ২০২৬-এ নোট করা; সঠিক repo URL নিশ্চিত নয় বলে সব লিংক GitHub search)
+# ---------------------------------------------------------------------
+
+V22_BROWSER_DRAFTS_FILE = "v22_browser_drafts.json"
+
+
+def _v22_search_link(query):
+    try:
+        q = urllib.parse.quote(str(query or ""))
+    except Exception:
+        q = str(query or "").replace(" ", "+")
+    return "https://github.com/search?q=" + q + "&type=repositories"
+
+
+V22_REPO_LIBRARY = [
+    {
+        "name": "Browser Use",
+        "desc": "AI এজেন্ট আসল ব্রাউজার চালায় — পেজ খোলে, ক্লিক করে, ফরম ভরে।",
+        "use": "ওয়েবসাইটে খোঁজা, তথ্য আনা আর ফরমের খসড়া বানানোর কাজে লাগবে।",
+        "done": ["✅ v2.2: “ব্রাউজারে খোঁজো” — খোঁজার পরিকল্পনা + ওয়েব ফলাফলের সারাংশ",
+                 "✅ v2.2: ফরমের খসড়া pending করে রাখা (submit তোমার অনুমতি ছাড়া নয়)"],
+        "pending": "আসল ব্রাউজারে নিজে ক্লিক/টাইপ করা — এখনো বানানো হয়নি, সৎভাবে বলছি।",
+        "link": _v22_search_link("browser-use agent"),
+    },
+    {
+        "name": "Agent Memory",
+        "desc": "এজেন্টের স্থায়ী স্মৃতি — প্রতিবার শূন্য থেকে শুরু না করে আগের কথা মনে রাখে।",
+        "use": "তোমার নিয়ম, পড়া আর কাজের হিসাব দিনের পর দিন মনে রাখতে লাগবে।",
+        "done": ["✅ v2.0: ডায়েরি (প্রতিদিনের কাজের হিসাব)",
+                 "✅ v2.1: brain.md স্থায়ী নিয়ম + নোট খোঁজা (RAG index)",
+                 "✅ v2.2: “স্মৃতি দেখাও” — স্বল্পমেয়াদি + দীর্ঘমেয়াদি স্তরের সারাংশ"],
+        "pending": "অর্থ বুঝে স্মৃতি খোঁজা (vector memory) — পরে ভাবা যাবে।",
+        "link": _v22_search_link("agent memory"),
+    },
+    {
+        "name": "Scientific Agent Skills",
+        "desc": "গবেষণার কাজের জন্য তৈরি ১৬০+ স্কিলের সংগ্রহ (ভিডিওর দাবি, সংখ্যা যাচাই হয়নি)।",
+        "use": "কোনো বিষয়ে সূত্রসহ গভীর গবেষণা আর সারাংশ বানাতে লাগবে।",
+        "done": ["✅ v2.1: ওয়ার্কফ্লো গবেষণা → সারাংশ → সেভ",
+                 "✅ v2.2: “গবেষণা করো” — সূত্রের নামসহ সারাংশ, সূত্র ছাড়া দাবি নয়"],
+        "pending": "বিষয়ভিত্তিক আলাদা আলাদা গবেষণা-স্কিল — ধীরে ধীরে যোগ করা যাবে।",
+        "link": _v22_search_link("scientific agent skills"),
+    },
+    {
+        "name": "Diagram Design",
+        "desc": "কাজের ধাপ আর ওয়ার্কফ্লো ছবির মতো ডায়াগ্রামে সাজিয়ে দেখায়।",
+        "use": "পড়ার পরিকল্পনা, প্রক্রিয়া বা সিস্টেম চোখে দেখে বুঝতে লাগবে।",
+        "done": ["✅ v2.2: “ডায়াগ্রাম বানাও” — Mermaid flowchart + চ্যাটে পড়ার ASCII ধাপ-ছবি"],
+        "pending": "ডায়াগ্রামকে সরাসরি ছবি (PNG) বানানো — এখন কোড কপি করে বসাতে হয়।",
+        "link": _v22_search_link("diagram design claude code"),
+    },
+    {
+        "name": "Anthropic Cybersecurity Skills",
+        "desc": "নিরাপত্তা যাচাই আর ঝুঁকি ধরার স্কিলের সংগ্রহ।",
+        "use": "নিজের PC আর সখীর সেটিংস নিরাপদ আছে কিনা যাচাই করতে লাগবে।",
+        "done": ["✅ v2.0: ফোন-নিয়ন্ত্রণে PIN সুরক্ষা",
+                 "✅ v2.2: “নিরাপত্তা যাচাই” — নিজের PC-র checklist (কোনো secret মান দেখানো হয় না)"],
+        "pending": "গভীর স্ক্যান/অন্যের সিস্টেম পরীক্ষা — এটা সখীর কাজ নয়, করবোও না।",
+        "link": _v22_search_link("anthropic cybersecurity skills"),
+    },
+    {
+        "name": "Awesome Harness Engineering",
+        "desc": "একাধিক এজেন্টকে সাজিয়ে কাজ ভাগ করে দেওয়ার (orchestration) প্যাটার্নের সংগ্রহ।",
+        "use": "বড় কাজ ধাপে ভেঙে কোন role কোন ধাপ করবে, তা সাজাতে লাগবে।",
+        "done": ["✅ v2.1: টিম বোর্ড (গবেষক→লেখক→কোডার→যাচাইকারী) + ওয়ার্কফ্লো chain",
+                 "✅ v2.2: ধাপ-পরিকল্পনা (plan_steps) — role অনুযায়ী কাজ ভাগ"],
+        "pending": "একসাথে সমান্তরালে অনেক এজেন্ট চালানো — এখন একে একে চলে।",
+        "link": _v22_search_link("awesome harness engineering"),
+    },
+    {
+        "name": "OpenViking",
+        "desc": "এজেন্টের কনটেক্সট ব্যবস্থাপনা — কোন তথ্য উত্তরে যাবে, তা বেছে রাখে।",
+        "use": "অপ্রয়োজনীয় তথ্য বাদ দিয়ে ঠিক দরকারি প্রসঙ্গটাই উত্তরে পাঠাতে লাগবে।",
+        "done": ["✅ v2.1: brain.md নিয়ম প্রতিটি উত্তরে যুক্ত হয়",
+                 "✅ v2.2: context manager — brain/নোট/ডায়েরি/কাজ কোনটা যাবে তুমি বাছাই করো"],
+        "pending": "প্রশ্ন বুঝে নিজে নিজে প্রসঙ্গ বাছাই — এখন তোমার বাছাই অনুযায়ী চলে।",
+        "link": _v22_search_link("OpenViking context"),
+    },
+    {
+        "name": "Developer Team (Claude AI ডেভেলপার টিম রিপো)",
+        "desc": "এক রিপোতে অনেক AI ডেভেলপার role, স্কিল আর কমান্ড — কোডিং, টেস্টিং, সিকিউরিটি "
+                "(৬৪ ডেভেলপার/২৬১ স্কিল সংখ্যাগুলো ভিডিওর দাবি, যাচাই হয়নি)।",
+        "use": "কাজ অনুযায়ী ঠিক role-কে দায়িত্ব দিয়ে টিমের মতো কাজ করাতে লাগবে।",
+        "done": ["✅ v2.1: টিম বোর্ডে ৪ role (গবেষক, লেখক, কোডার, যাচাইকারী)",
+                 "✅ v2.2: “টিম ক্যাটালগ” — বিস্তারিত role/skill তালিকা"],
+        "pending": "ডজন ডজন role — সখীতে দরকারি কয়েকটাই রাখা হয়েছে, বাকিগুলো পরে।",
+        "link": _v22_search_link("claude developer team agents skills"),
+    },
+]
+
+# Developer Team catalog (ধারণা-ভিত্তিক; কোডার শুধু পরিকল্পনা/খসড়া,
+# execute তোমার approval ছাড়া কখনো নয়)
+V22_DEV_TEAM_CATALOG = [
+    {"role": "গবেষক", "icon": "🔎",
+     "skills": ["ওয়েবে খোঁজা", "সূত্র জোগাড়", "তথ্য যাচাইয়ের উপকরণ আনা"],
+     "limit": "সূত্র ছাড়া দাবি করে না।"},
+    {"role": "লেখক", "icon": "✍️",
+     "skills": ["সারাংশ লেখা", "খসড়া বানানো", "সহজ বাংলায় সাজানো"],
+     "limit": "পাঠানোর আগে তোমার অনুমতি লাগে।"},
+    {"role": "কোডার", "icon": "💻",
+     "skills": ["বাস্তবায়ন পরিকল্পনা", "কোডের খসড়া", "চেকলিস্ট বানানো"],
+     "limit": "শুধু পরিকল্পনা/খসড়া — কোড execute তোমার approval ছাড়া নয়।"},
+    {"role": "যাচাইকারী", "icon": "🔍",
+     "skills": ["সূত্র মেলানো", "ফাঁক ধরা", "ভুল ধরিয়ে দেওয়া"],
+     "limit": "নিশ্চিত না হলে সৎভাবে ফাঁকটা বলে।"},
+    {"role": "নিরাপত্তা", "icon": "🛡️",
+     "skills": ["নিজের PC যাচাই", "secret ফাঁস রোধ", "approval gate দেখা"],
+     "limit": "কোনো secret মান দেখায় না, অন্যের সিস্টেমে হাত দেয় না।"},
+    {"role": "ডিজাইনার", "icon": "🎨",
+     "skills": ["ডায়াগ্রাম বানানো", "ধাপ-ছবি সাজানো", "লেআউট পরিকল্পনা"],
+     "limit": "ছবি বানানো এখন Mermaid কোড পর্যন্তই।"},
+    {"role": "পরিকল্পনাকারী", "icon": "🗂️",
+     "skills": ["কাজ ধাপে ভাঙা", "role অনুযায়ী ভাগ", "অগ্রাধিকার সাজানো"],
+     "limit": "পরিকল্পনা বানায়, নিজে থেকে বড় সিদ্ধান্ত নেয় না।"},
+    {"role": "স্মৃতিরক্ষক", "icon": "🧠",
+     "skills": ["ডায়েরি রাখা", "brain.md নিয়ম মনে রাখা", "নোট index"],
+     "limit": "তোমার বলা ছাড়া কিছু মোছে না।"},
+]
+
+# Context manager options (OpenViking ধাঁচে)
+V22_CONTEXT_OPTIONS = [
+    {"key": "brain", "label": "brain.md নিয়ম"},
+    {"key": "notes", "label": "নোট index"},
+    {"key": "diary", "label": "আজকের ডায়েরি"},
+    {"key": "tasks", "label": "টিম/কাজের বোর্ড"},
+]
+V22_CONTEXT_DEFAULT = ["brain", "notes", "diary", "tasks"]
+
+
+# ---------------------------------------------------------------------
+# ছোট helper (সব নিরাপদ)
+# ---------------------------------------------------------------------
+
+def _v22_g(name):
+    try:
+        return globals().get(name)
+    except Exception:
+        return None
+
+
+def _v22_address():
+    try:
+        fn = _v22_g("_v2_address")
+        if callable(fn):
+            name = str(fn() or "").strip()
+            if name and "ভাইয়া" not in name:
+                return name
+    except Exception:
+        pass
+    return "বাবু"
+
+
+def _v22_clean(text):
+    try:
+        s = str(text or "")
+        s = re.sub(r"ভাইয়া\s*[,،]?\s*", "", s)
+        return s.strip()
+    except Exception:
+        return str(text or "").strip()
+
+
+def _v22_now_str():
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def _v22_truncate(text, limit):
+    try:
+        s = str(text or "").strip()
+        if len(s) <= limit:
+            return s
+        return s[:limit].rstrip() + "…"
+    except Exception:
+        return str(text or "")
+
+
+def _v22_bn(num):
+    try:
+        fn = _v22_g("_bn_digits")
+        if callable(fn):
+            return str(fn(num))
+    except Exception:
+        pass
+    return str(num)
+
+
+def _v22_esc(text):
+    """HTML escape (import ছাড়া)।"""
+    try:
+        s = str(text or "")
+        return (s.replace("&", "&amp;").replace("<", "&lt;")
+                 .replace(">", "&gt;").replace('"', "&quot;")
+                 .replace("'", "&#39;"))
+    except Exception:
+        return ""
+
+
+def _v22_diary(what, result=""):
+    try:
+        fn = _v22_g("v2_diary_add")
+        if callable(fn):
+            fn(str(what or ""), str(result or ""))
+    except Exception:
+        pass
+
+
+def _v22_gemini(prompt):
+    try:
+        fn = _v22_g("_gemini_or_none")
+        if not callable(fn):
+            return None
+        out = fn(str(prompt or ""))
+        if out and str(out).strip():
+            return _v22_clean(out)
+        return None
+    except Exception:
+        return None
+
+
+def _v22_search(query):
+    """web_search guard। ফেরত: (লেখা, ok, honest_note)।"""
+    try:
+        fn = _v22_g("web_search")
+        if not callable(fn):
+            return "", False, "ওয়েব খোঁজার ব্যবস্থা এই মুহূর্তে পাওয়া যাচ্ছে না।"
+        text = _v22_clean(fn(str(query or ""), 5))
+        if not text:
+            return "", False, "ওয়েবে এই বিষয়ে পরিষ্কার কিছু পাওয়া যায়নি।"
+        fail_marks = ("কাজ করছে না", "পেলাম না", "পাওয়া যায়নি", "নেট সংযোগ")
+        if any(m in text for m in fail_marks) and len(text) < 200:
+            return "", False, "ওয়েব খোঁজা এখন হলো না — %s" % _v22_truncate(text, 120)
+        return text, True, "ওয়েব থেকে তথ্য পাওয়া গেছে।"
+    except Exception:
+        return "", False, "ওয়েব খুঁজতে গিয়ে সমস্যা হলো, তথ্য আনা যায়নি।"
+
+
+def _v22_sources(search_text):
+    """খোঁজার লেখা থেকে সূত্রের নাম (domain) বের করে।"""
+    names = []
+    try:
+        for host in re.findall(r"https?://([^/\s)\"']+)", str(search_text or "")):
+            host = host.strip().lower()
+            if host.startswith("www."):
+                host = host[4:]
+            if host and host not in names:
+                names.append(host)
+    except Exception:
+        pass
+    return names[:8]
+
+
+def _v22_extractive(title, search_text, sources):
+    lines = []
+    try:
+        for line in str(search_text or "").splitlines():
+            line = _v22_clean(line)
+            line = re.sub(r"^\d+\s*[.)]\s*", "", line).strip(" -•\t")
+            if line and "ওয়েবে যা পেলাম" not in line:
+                lines.append(line)
+    except Exception:
+        lines = []
+    if not lines:
+        return ("“%s” নিয়ে এখনো নির্ভরযোগ্য তথ্য হাতে আসেনি %s, তাই বানিয়ে "
+                "কিছু লিখলাম না। নেট ঠিক হলে আবার বলো, ইনশাআল্লাহ খুঁজে দেবো।"
+                % (title, _v22_address()))
+    body = "\n".join("• " + _v22_truncate(x, 220) for x in lines[:8])
+    src = ("\nসূত্র: " + ", ".join(sources)) if sources else \
+        "\n(সূত্রের সরাসরি নাম পাওয়া যায়নি — মূল পেজ নিজে দেখে নিও।)"
+    return "“%s” নিয়ে ওয়েবে যা পাওয়া গেল:\n%s%s" % (title, body, src)
+
+
+def _v22_summarize(title, search_text, sources):
+    if search_text:
+        prompt = (
+            "তুমি সখী, মিষ্টি করে সহজ বাংলায় লেখো। কখনো \"ভাইয়া\" বলবে না।\n"
+            "বিষয়: %s\n\nওয়েবে পাওয়া তথ্য:\n%s\n\n"
+            "উপরের তথ্যের ভিত্তিতে সহজ বাংলায় সারাংশ লেখো। তথ্যের বাইরে "
+            "বানিয়ে কিছু যোগ করবে না; কোন তথ্য কোন সূত্র থেকে, তা "
+            "সূত্রের নামসহ বলবে। ফাঁক থাকলে সৎভাবে বলবে।"
+            % (title, _v22_truncate(search_text, 4000)))
+        out = _v22_gemini(prompt)
+        if out:
+            if sources and not any(s in out for s in sources):
+                out += "\nসূত্র: " + ", ".join(sources)
+            return out
+    return _v22_extractive(title, search_text, sources)
+
+
+def _v22_load_list(filename, key):
+    try:
+        data = load_json(DATA / filename, {key: []})
+        if isinstance(data, dict):
+            items = data.get(key)
+            return list(items) if isinstance(items, list) else []
+        if isinstance(data, list):
+            return list(data)
+        return []
+    except Exception:
+        return []
+
+
+def _v22_save_list(filename, key, items):
+    try:
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        save_json(DATA / filename, {key: list(items)})
+        return True
+    except Exception:
+        return False
+
+
+def _v22_copy(obj):
+    try:
+        return json.loads(json.dumps(obj, ensure_ascii=False))
+    except Exception:
+        return obj
+
+
+# ---------------------------------------------------------------------
+# ১) রিপো লাইব্রেরি
+# ---------------------------------------------------------------------
+
+def v22_repo_library_text():
+    """চ্যাটের জন্য রিপো লাইব্রেরির বাংলা লেখা।"""
+    try:
+        parts = ["📚 রিপো লাইব্রেরি, %s — ৭টি GitHub রিপো + Developer Team-এর "
+                 "ধারণা থেকে সখীতে যা যা বানানো হয়েছে (অন্যের কোড কপি নয়, "
+                 "ধারণা নিয়ে নিজের মতো বানানো; কৃতিত্ব: Coding Simplified "
+                 "Space ও Ankit Mishra-র ভিডিও থেকে নোট করা)।"
+                 % _v22_address()]
+        for i, repo in enumerate(V22_REPO_LIBRARY, 1):
+            lines = ["━━━━━━━━━━━━━━━",
+                     "%s. %s" % (_v22_bn(i), repo["name"]),
+                     "কী এটা: " + repo["desc"],
+                     "কী কাজে লাগবে: " + repo["use"],
+                     "সখীতে বানানো:"]
+            lines += ["  " + d for d in repo["done"]]
+            lines.append("বাকি: " + repo["pending"])
+            lines.append("GitHub-এ খুঁজতে: " + repo["link"])
+            parts.append("\n".join(lines))
+        parts.append("কোনোটা নিয়ে আরও জানতে চাইলে নামটা বলো %s।"
+                     % _v22_address())
+        return "\n".join(parts)
+    except Exception:
+        return "রিপো লাইব্রেরিটা এখন দেখাতে পারলাম না %s।" % _v22_address()
+
+
+def v22_repo_library_html():
+    """settings পেজের জন্য escape-করা HTML (এক ক্লিকে খোলে)।"""
+    try:
+        cards = []
+        for repo in V22_REPO_LIBRARY:
+            done = "".join("<li>%s</li>" % _v22_esc(d) for d in repo["done"])
+            cards.append(
+                '<div class="v22-repo">'
+                "<h4>%s</h4>"
+                "<p><b>কী এটা:</b> %s</p>"
+                "<p><b>কী কাজে লাগবে:</b> %s</p>"
+                "<p><b>সখীতে বানানো:</b></p><ul>%s</ul>"
+                "<p><b>বাকি:</b> %s</p>"
+                '<p><a href="%s" target="_blank" rel="noopener">'
+                "GitHub-এ খুঁজে দেখো ↗</a></p>"
+                "</div>"
+                % (_v22_esc(repo["name"]), _v22_esc(repo["desc"]),
+                   _v22_esc(repo["use"]), done, _v22_esc(repo["pending"]),
+                   _v22_esc(repo["link"])))
+        return ('<div class="v22-repo-library">'
+                "<h3>📚 রিপো লাইব্রেরি</h3>"
+                "<p>৭টি GitHub রিপো + Developer Team-এর ধারণা থেকে সখীতে "
+                "যা বানানো হয়েছে। অন্যের কোড কপি নয় — ধারণা নিয়ে নিজের "
+                "মতো বানানো। লিংকগুলো GitHub search (সঠিক repo যাচাই করে "
+                "নিও)।</p>" + "".join(cards) + "</div>")
+    except Exception:
+        return '<div class="v22-repo-library"><p>রিপো লাইব্রেরি লোড হলো না।</p></div>'
+
+
+# ---------------------------------------------------------------------
+# ২) Browser কাজ নিরাপদে (আসল ব্রাউজার চালানোর দাবি নয়)
+# ---------------------------------------------------------------------
+
+_V22_FORM_WORDS = ("ফরম", "form", "আবেদন", "submit", "পাঠাও", "জমা",
+                   "রেজিস্ট্রেশন", "সাইন আপ", "signup")
+
+
+def v22_browser_task(text):
+    """খোঁজা/খোলার পরিকল্পনা + web_search সারাংশ। ফরমের কাজ হলে
+    pending খসড়া সেভ হয়; submit/পাঠানো approval ছাড়া কখনো নয়।
+    ফেরত dict: {ok, task, plan, summary, sources, draft_id, submitted,
+    message}"""
+    task = _v22_clean(text)
+    result = {"ok": False, "task": task, "plan": [], "summary": "",
+              "sources": [], "draft_id": "", "submitted": False,
+              "message": ""}
+    try:
+        if not task:
+            result["message"] = ("ব্রাউজারে কী খুঁজবো বলো %s — যেমন: "
+                                 "“ব্রাউজারে খোঁজো: NSI নিয়োগ বিজ্ঞপ্তি”।"
+                                 % _v22_address())
+            return result
+        is_form = any(w in task.lower() for w in _V22_FORM_WORDS)
+        plan = ["১. বিষয়টা বুঝে খোঁজার শব্দ ঠিক করা: “%s”" % task,
+                "২. ওয়েবে খুঁজে নির্ভরযোগ্য সূত্র বাছাই করা",
+                "৩. পাওয়া তথ্যের সারাংশ সূত্রসহ সাজানো"]
+        if is_form:
+            plan.append("৪. ফরমের খসড়া বানিয়ে pending রাখা — submit "
+                        "তোমার approval ছাড়া নয়")
+        result["plan"] = plan
+
+        search_text, ok, note = _v22_search(task)
+        sources = _v22_sources(search_text)
+        summary = _v22_summarize(task, search_text, sources) if ok else \
+            ("“%s” খুঁজতে গেলাম %s, কিন্তু %s বানিয়ে ফলাফল লিখলাম না।"
+             % (task, _v22_address(), note))
+        result["summary"] = summary
+        result["sources"] = sources
+        result["ok"] = bool(ok)
+
+        draft_note = ""
+        if is_form:
+            drafts = _v22_load_list(V22_BROWSER_DRAFTS_FILE, "drafts")
+            try:
+                stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            except Exception:
+                stamp = "draft"
+            draft_id = "browser-" + stamp
+            taken = {str(d.get("id")) for d in drafts if isinstance(d, dict)}
+            n = 2
+            while draft_id in taken:
+                draft_id = "browser-%s-%d" % (stamp, n)
+                n += 1
+            drafts.append({"id": draft_id, "task": task, "plan": plan,
+                           "summary": _v22_truncate(summary, 1500),
+                           "sources": sources, "status": "pending-approval",
+                           "submitted": False, "created": _v22_now_str()})
+            if _v22_save_list(V22_BROWSER_DRAFTS_FILE, "drafts", drafts):
+                result["draft_id"] = draft_id
+                draft_note = ("\n📝 ফরমের খসড়া pending করে রাখলাম (%s)। "
+                              "submit করিনি — তুমি দেখে approval দিলে "
+                              "তবেই পরের ধাপ, নিজে থেকে পাঠাবো না।"
+                              % draft_id)
+            else:
+                draft_note = "\n(খসড়াটা ফাইলে সেভ করতে পারলাম না, চ্যাটেই রাখলাম।)"
+
+        result["message"] = (
+            "🌐 ব্রাউজার কাজের পরিকল্পনা, %s:\n%s\n\n%s%s\n\n"
+            "সৎ সীমা: আমি এখনো আসল ব্রাউজার নিজে চালিয়ে ক্লিক/টাইপ করতে "
+            "পারি না — ওয়েবে খুঁজে তথ্য এনে সাজিয়ে দিই, আর ফরমের খসড়া "
+            "বানিয়ে রাখি। আসল পেজ খুলে submit-টা তোমাকেই করতে হবে, "
+            "approval ছাড়া আমি কিছু পাঠাই না।"
+            % (_v22_address(), "\n".join(plan), summary, draft_note))
+        _v22_diary("ব্রাউজার কাজ: %s" % _v22_truncate(task, 80),
+                   "খোঁজা %s, খসড়া %s, submit হয়নি"
+                   % ("হয়েছে" if ok else "হয়নি",
+                      result["draft_id"] or "নেই"))
+        return result
+    except Exception:
+        result["message"] = ("ব্রাউজার কাজটা করতে গিয়ে সমস্যা হলো %s, "
+                             "আরেকবার বলো তো।" % _v22_address())
+        return result
+
+
+# ---------------------------------------------------------------------
+# ৩) Agent Memory স্তর
+# ---------------------------------------------------------------------
+
+def _v22_count_file_lines(path):
+    try:
+        if path.exists() and path.is_file():
+            return len([ln for ln in path.read_text(
+                encoding="utf-8", errors="ignore").splitlines() if ln.strip()])
+    except Exception:
+        pass
+    return 0
+
+
+def v22_memory_layers():
+    """স্বল্পমেয়াদি + দীর্ঘমেয়াদি স্মৃতির গুছানো সারাংশ। কিছু মোছে না।
+    ফেরত dict: {ok, short_term, long_term, text}"""
+    try:
+        today = ""
+        try:
+            today = date.today().isoformat()
+        except Exception:
+            pass
+        diary = _v22_load_list("v2_diary.json", "entries")
+        if not diary:
+            diary = _v22_load_list("v2_diary.json", "diary")
+        today_items = [d for d in diary if isinstance(d, dict)
+                       and str(d.get("date") or d.get("created") or "")
+                       .startswith(today)] if today else []
+        last_diary = ""
+        if diary and isinstance(diary[-1], dict):
+            last = diary[-1]
+            last_diary = _v22_truncate(
+                last.get("what") or last.get("text") or last.get("title")
+                or "", 120)
+        growth = _v22_load_list("growth-diary.json", "entries")
+        short_term = {
+            "today_diary_count": len(today_items),
+            "diary_total": len(diary),
+            "last_diary": last_diary,
+            "growth_diary_days": len(growth),
+        }
+
+        brain_lines = _v22_count_file_lines(DATA / "brain.md")
+        rag = _v22_load_list("v21_rag_index.json", "entries")
+        if not rag:
+            rag = _v22_load_list("v21_rag_index.json", "chunks")
+        notes_count = 0
+        try:
+            notes_dir = DATA / "notes"
+            if notes_dir.exists():
+                notes_count = len([p for p in notes_dir.rglob("*")
+                                   if p.is_file()])
+        except Exception:
+            notes_count = 0
+        long_term = {
+            "brain_rules_lines": brain_lines,
+            "notes_index_entries": len(rag),
+            "notes_files": notes_count,
+        }
+
+        board_note = ""
+        try:
+            fn = _v22_g("v21_team_board_text")
+            if callable(fn):
+                board_note = " টিম বোর্ডের কাজও মনে আছে।"
+        except Exception:
+            pass
+
+        text = (
+            "🧠 আমার স্মৃতি, %s — দুই স্তরে গুছিয়ে রাখি:\n\n"
+            "🌱 স্বল্পমেয়াদি (আজকের কথা):\n"
+            "• আজকের ডায়েরিতে %sটি এন্ট্রি (মোট ডায়েরি %sটি)\n"
+            "• শেষ ডায়েরি: %s\n"
+            "• গ্রোথ ডায়েরি: %s দিনের হিসাব\n\n"
+            "🌳 দীর্ঘমেয়াদি (স্থায়ী):\n"
+            "• brain.md নিয়ম: %s লাইন\n"
+            "• নোট index: %sটি এন্ট্রি, নোট ফাইল %sটি%s\n\n"
+            "এখান থেকে আমি নিজে থেকে কিছু মুছি না %s — মোছার দরকার হলে "
+            "তুমি বললেই হবে।"
+            % (_v22_address(), _v22_bn(short_term["today_diary_count"]),
+               _v22_bn(short_term["diary_total"]),
+               last_diary or "এখনো কিছু লেখা হয়নি",
+               _v22_bn(short_term["growth_diary_days"]),
+               _v22_bn(brain_lines), _v22_bn(len(rag)),
+               _v22_bn(notes_count), board_note, _v22_address()))
+        return {"ok": True, "short_term": short_term,
+                "long_term": long_term, "text": text}
+    except Exception:
+        return {"ok": False, "short_term": {}, "long_term": {},
+                "text": "স্মৃতির হিসাবটা এখন দেখাতে পারলাম না %s।"
+                        % _v22_address()}
+
+
+# ---------------------------------------------------------------------
+# ৪) Diagram (Mermaid + ASCII)
+# ---------------------------------------------------------------------
+
+def _v22_diagram_steps(topic):
+    """বিষয় থেকে ধাপের তালিকা: →/,/তারপর দিয়ে ভাগ, না হলে template।"""
+    try:
+        raw = str(topic or "")
+        parts = re.split(r"→|->|,|;|তারপর|এরপর", raw)
+        parts = [_v22_clean(p) for p in parts]
+        parts = [p for p in parts if len(p) >= 2]
+        if len(parts) >= 2:
+            return parts[:8]
+    except Exception:
+        pass
+    return ["শুরু: %s" % _v22_truncate(topic, 40),
+            "তথ্য/উপকরণ জোগাড়",
+            "মূল কাজ ধাপে ধাপে",
+            "যাচাই করে দেখা",
+            "শেষ: গুছিয়ে রাখা"]
+
+
+def _v22_mermaid_from_steps(steps):
+    lines = ["flowchart TD"]
+    for i, step in enumerate(steps):
+        label = str(step).replace('"', "'").replace("[", "(").replace("]", ")")
+        lines.append('    S%d["%s"]' % (i, _v22_truncate(label, 60)))
+    for i in range(len(steps) - 1):
+        lines.append("    S%d --> S%d" % (i, i + 1))
+    return "\n".join(lines)
+
+
+def _v22_ascii_from_steps(steps):
+    blocks = []
+    for i, step in enumerate(steps):
+        label = "%s. %s" % (_v22_bn(i + 1), _v22_truncate(step, 48))
+        width = max(len(label) + 2, 12)
+        blocks.append("┌" + "─" * width + "┐")
+        blocks.append("│ " + label + " " * (width - len(label) - 1) + "│")
+        blocks.append("└" + "─" * width + "┘")
+        if i < len(steps) - 1:
+            blocks.append("      │")
+            blocks.append("      ▼")
+    return "\n".join(blocks)
+
+
+def v22_diagram(text):
+    """বিষয় থেকে Mermaid flowchart (Gemini থাকলে, না থাকলে template)
+    + ASCII ধাপ-ছবি। ফেরত dict: {ok, topic, steps, mermaid, ascii,
+    message}"""
+    topic = _v22_clean(text)
+    result = {"ok": False, "topic": topic, "steps": [], "mermaid": "",
+              "ascii": "", "message": ""}
+    try:
+        if not topic:
+            result["message"] = ("কীসের ডায়াগ্রাম বানাবো বলো %s — যেমন: "
+                                 "“ডায়াগ্রাম বানাও: সন্ধি পড়ার ধাপ”।"
+                                 % _v22_address())
+            return result
+        steps = _v22_diagram_steps(topic)
+        mermaid = ""
+        prompt = (
+            "বিষয়: %s\nশুধু Mermaid flowchart কোড দাও (flowchart TD দিয়ে "
+            "শুরু), ধাপগুলো সহজ বাংলায়, ৫-৮টা ধাপ। কোড ছাড়া আর কিছু "
+            "লিখবে না, ``` চিহ্নও নয়।" % topic)
+        out = _v22_gemini(prompt)
+        if out:
+            cleaned = re.sub(r"```(?:mermaid)?", "", out).strip()
+            if cleaned.lower().startswith(("flowchart", "graph")) \
+                    and "-->" in cleaned:
+                mermaid = cleaned
+                labels = re.findall(r'\["([^"]+)"\]|\[([^\]]+)\]', cleaned)
+                found = [_v22_clean(a or b) for a, b in labels]
+                found = [f for f in found if f]
+                if len(found) >= 2:
+                    steps = found[:8]
+        if not mermaid:
+            mermaid = _v22_mermaid_from_steps(steps)
+        ascii_art = _v22_ascii_from_steps(steps)
+        result.update({"ok": True, "steps": steps, "mermaid": mermaid,
+                       "ascii": ascii_art})
+        result["message"] = (
+            "🎨 “%s”-এর ডায়াগ্রাম বানিয়ে দিলাম %s:\n\n%s\n\n"
+            "Mermaid কোড (কপি করে mermaid.live-এ বসালেই ছবি হবে):\n"
+            "```mermaid\n%s\n```"
+            % (topic, _v22_address(), ascii_art, mermaid))
+        _v22_diary("ডায়াগ্রাম: %s" % _v22_truncate(topic, 80),
+                   "%sটি ধাপ" % _v22_bn(len(steps)))
+        return result
+    except Exception:
+        result["message"] = ("ডায়াগ্রামটা বানাতে গিয়ে সমস্যা হলো %s।"
+                             % _v22_address())
+        return result
+
+
+# ---------------------------------------------------------------------
+# ৫) Cybersecurity checklist (নিজের PC; secret মান নয়)
+# ---------------------------------------------------------------------
+
+_V22_KNOWN_SECRET_KEYS = ("gemini_api_key", "youtube_api_key",
+                          "telegram_bot_token")
+
+
+def v22_security_check():
+    """নিজের PC যাচাই। প্রতিটি ✅/⚠️, কোনো secret মান নয়।
+    ফেরত dict: {ok, checks:[{label, ok, note}], text}"""
+    checks = []
+
+    def add(label, ok, note):
+        checks.append({"label": label, "ok": bool(ok), "note": note})
+
+    try:
+        cfg = {}
+        try:
+            cfg = get_config() or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+        except Exception:
+            cfg = {}
+
+        update_url = str(cfg.get("update_url") or "").strip()
+        if update_url.startswith("https://"):
+            add("আপডেটের ঠিকানা (update_url)", True,
+                "https ঠিকানা বসানো আছে।")
+        elif update_url:
+            add("আপডেটের ঠিকানা (update_url)", False,
+                "ঠিকানা আছে কিন্তু https নয় — নিরাপদ ঠিকানা বসানো ভালো।")
+        else:
+            add("আপডেটের ঠিকানা (update_url)", False,
+                "ফাঁকা আছে — আপডেট চেক চলবে না, settings-এ বসিয়ে নিও।")
+
+        try:
+            pin_exists = (DATA / "pin.txt").exists()
+        except Exception:
+            pin_exists = False
+        add("ফোন-নিয়ন্ত্রণের PIN ফাইল", pin_exists,
+            "PIN ফাইল আছে (মান দেখাচ্ছি না)।" if pin_exists else
+            "PIN ফাইল এখনো তৈরি হয়নি — ফোন-নিয়ন্ত্রণ চালু করলে তৈরি হবে।")
+
+        has_gemini = bool(str(cfg.get("gemini_api_key") or "").strip())
+        add("Gemini key বসানো আছে কিনা", has_gemini,
+            "হ্যাঁ, বসানো আছে (মান দেখাচ্ছি না)।" if has_gemini else
+            "না, বসানো নেই — Gemini ছাড়াও সখী চলবে, শুধু কিছু উত্তর "
+            "template থেকে আসবে।")
+
+        backup_ok = False
+        try:
+            backups = BASE / "backups"
+            backup_ok = backups.exists() and any(backups.iterdir())
+        except Exception:
+            backup_ok = False
+        add("Backup আছে কিনা", backup_ok,
+            "backups ফোল্ডারে আগের সংস্করণ রাখা আছে।" if backup_ok else
+            "এখনো কোনো backup নেই — প্রথম আপডেটের সময় তৈরি হবে।")
+
+        guardian = bool(cfg.get("voice_guardian"))
+        add("Voice guardian চালু কিনা", guardian,
+            "চালু আছে।" if guardian else
+            "বন্ধ আছে — চাইলে settings থেকে চালু করে নিও।")
+
+        unknown = []
+        for key, value in cfg.items():
+            k = str(key).lower()
+            if k in _V22_KNOWN_SECRET_KEYS:
+                continue
+            if any(w in k for w in ("token", "secret", "password",
+                                    "api_key", "apikey")):
+                if str(value or "").strip():
+                    unknown.append(str(key))
+        add("অচেনা token/secret field", not unknown,
+            "অচেনা কোনো token field-এ মান নেই।" if not unknown else
+            "এই field-গুলোতে মান আছে, চেনো কিনা দেখে নিও: "
+            + ", ".join(sorted(unknown)) + " (মান দেখাচ্ছি না)।")
+
+        lines = ["🛡️ নিরাপত্তা যাচাই, %s — নিজের PC-র হিসাব:" % _v22_address()]
+        for c in checks:
+            lines.append("%s %s — %s"
+                         % ("✅" if c["ok"] else "⚠️", c["label"], c["note"]))
+        warn = sum(1 for c in checks if not c["ok"])
+        lines.append("সারাংশ: %sটি ঠিক আছে, %sটি দেখে নেওয়ার মতো। "
+                     "কোনো secret মান আমি দেখাইনি %s।"
+                     % (_v22_bn(len(checks) - warn), _v22_bn(warn),
+                        _v22_address()))
+        text = "\n".join(lines)
+        _v22_diary("নিরাপত্তা যাচাই", "%sটি ⚠️" % _v22_bn(warn))
+        return {"ok": True, "checks": checks, "text": text}
+    except Exception:
+        return {"ok": False, "checks": checks,
+                "text": "নিরাপত্তা যাচাইটা এখন করতে পারলাম না %s।"
+                        % _v22_address()}
+
+
+# ---------------------------------------------------------------------
+# ৬) Harness orchestration + Developer Team catalog
+# ---------------------------------------------------------------------
+
+def v22_dev_catalog_text():
+    try:
+        parts = ["🧑‍🤝‍🧑 টিম ক্যাটালগ, %s — কে কী পারে "
+                 "(Developer Team রিপোর ধারণা থেকে, নিজের মতো সাজানো):"
+                 % _v22_address()]
+        for member in V22_DEV_TEAM_CATALOG:
+            parts.append("%s %s — %s\n   সীমা: %s"
+                         % (member["icon"], member["role"],
+                            ", ".join(member["skills"]), member["limit"]))
+        parts.append("মনে রেখো %s: কোডার শুধু পরিকল্পনা/খসড়া বানায়, "
+                     "কোড execute তোমার approval ছাড়া কখনো নয়।"
+                     % _v22_address())
+        return "\n".join(parts)
+    except Exception:
+        return "টিম ক্যাটালগটা এখন দেখাতে পারলাম না %s।" % _v22_address()
+
+
+def v22_plan_steps(task):
+    """কাজের ধাপ-পরিকল্পনা role অনুযায়ী। ফেরত dict:
+    {ok, task, steps:[{step, role, what}], text}"""
+    task = _v22_clean(task)
+    try:
+        if not task:
+            return {"ok": False, "task": task, "steps": [],
+                    "text": "কোন কাজের পরিকল্পনা বানাবো বলো %s।"
+                            % _v22_address()}
+        phases = [
+            ("পরিকল্পনাকারী", "লক্ষ্য ঠিক করা — “%s” শেষ হলে ঠিক কী হবে, "
+                               "এক লাইনে লেখা" % _v22_truncate(task, 60)),
+            ("গবেষক", "দরকারি তথ্য/সূত্র জোগাড় করা"),
+            ("লেখক", "প্রথম খসড়া সাজানো"),
+            ("কোডার", "বাস্তবায়নের পরিকল্পনা/খসড়া (execute approval ছাড়া নয়)"),
+            ("ডিজাইনার", "দরকার হলে ডায়াগ্রাম/সাজানো রূপ বানানো"),
+            ("যাচাইকারী", "সূত্র আর ফাঁক যাচাই করা"),
+            ("নিরাপত্তা", "secret/approval gate ঠিক আছে কিনা দেখা"),
+            ("স্মৃতিরক্ষক", "শেষে ডায়েরিতে হিসাব লিখে রাখা"),
+        ]
+        steps = [{"step": i + 1, "role": role, "what": what}
+                 for i, (role, what) in enumerate(phases)]
+        lines = ["🗂️ “%s”-এর ধাপ-পরিকল্পনা, %s:" % (task, _v22_address())]
+        for s in steps:
+            lines.append("%s. [%s] %s"
+                         % (_v22_bn(s["step"]), s["role"], s["what"]))
+        lines.append("এটা শুধু পরিকল্পনা %s — কোনো ধাপ নিজে থেকে "
+                     "চালাইনি, তুমি বললেই একে একে শুরু করবো, ইনশাআল্লাহ।"
+                     % _v22_address())
+        return {"ok": True, "task": task, "steps": steps,
+                "text": "\n".join(lines)}
+    except Exception:
+        return {"ok": False, "task": task, "steps": [],
+                "text": "পরিকল্পনাটা বানাতে গিয়ে সমস্যা হলো %s।"
+                        % _v22_address()}
+
+
+# ---------------------------------------------------------------------
+# ৭) Context manager (OpenViking ধাঁচে)
+# ---------------------------------------------------------------------
+
+def _v22_context_valid(keys):
+    valid = [o["key"] for o in V22_CONTEXT_OPTIONS]
+    out = []
+    try:
+        for k in keys or []:
+            k = str(k or "").strip().lower()
+            if k in valid and k not in out:
+                out.append(k)
+    except Exception:
+        pass
+    return out
+
+
+def v22_context_status():
+    """config context_keep অনুযায়ী কোন প্রসঙ্গ উত্তরে যাবে।
+    ফেরত dict: {ok, keep, options, text}"""
+    try:
+        cfg = {}
+        try:
+            cfg = get_config() or {}
+        except Exception:
+            cfg = {}
+        raw = cfg.get("context_keep") if isinstance(cfg, dict) else None
+        keep = _v22_context_valid(raw) if isinstance(raw, list) \
+            else list(V22_CONTEXT_DEFAULT)
+        labels = {o["key"]: o["label"] for o in V22_CONTEXT_OPTIONS}
+        lines = ["🧩 প্রসঙ্গ বাছাই (context), %s — উত্তরে যা যা যাবে:"
+                 % _v22_address()]
+        for opt in V22_CONTEXT_OPTIONS:
+            mark = "✅" if opt["key"] in keep else "⬜"
+            lines.append("%s %s (%s)" % (mark, opt["label"], opt["key"]))
+        lines.append("বদলাতে চাইলে settings থেকে বাছাই করে সেভ করো %s।"
+                     % _v22_address())
+        return {"ok": True, "keep": keep,
+                "options": _v22_copy(V22_CONTEXT_OPTIONS),
+                "labels": labels, "text": "\n".join(lines)}
+    except Exception:
+        return {"ok": False, "keep": list(V22_CONTEXT_DEFAULT),
+                "options": _v22_copy(V22_CONTEXT_OPTIONS), "labels": {},
+                "text": "প্রসঙ্গের হিসাবটা এখন দেখাতে পারলাম না %s।"
+                        % _v22_address()}
+
+
+def v22_context_save(keep):
+    """context_keep config-এ সেভ করে (শুধু বৈধ key)।"""
+    try:
+        cleaned = _v22_context_valid(keep)
+        cfg = {}
+        try:
+            cfg = get_config() or {}
+            if not isinstance(cfg, dict):
+                cfg = {}
+        except Exception:
+            cfg = {}
+        cfg["context_keep"] = cleaned
+        save_config(cfg)
+        labels = {o["key"]: o["label"] for o in V22_CONTEXT_OPTIONS}
+        chosen = ", ".join(labels.get(k, k) for k in cleaned) or "কিছুই নয়"
+        _v22_diary("প্রসঙ্গ বাছাই বদল", chosen)
+        return {"ok": True, "keep": cleaned,
+                "message": "সেভ হয়ে গেছে %s — এখন থেকে উত্তরে যাবে: %s।"
+                           % (_v22_address(), chosen)}
+    except Exception:
+        return {"ok": False, "keep": [],
+                "message": "প্রসঙ্গ বাছাই সেভ করতে গিয়ে সমস্যা হলো %s।"
+                           % _v22_address()}
+
+
+# ---------------------------------------------------------------------
+# ৮) Scientific research mode
+# ---------------------------------------------------------------------
+
+def v22_research(topic):
+    """web_search + সূত্রের নামসহ সারাংশ। সূত্র ছাড়া দাবি নয়।
+    ফেরত dict: {ok, topic, summary, sources, message}"""
+    topic = _v22_clean(topic)
+    result = {"ok": False, "topic": topic, "summary": "", "sources": [],
+              "message": ""}
+    try:
+        if not topic:
+            result["message"] = ("কী নিয়ে গবেষণা করবো বলো %s — যেমন: "
+                                 "“গবেষণা করো: সন্ধির নিয়ম”।"
+                                 % _v22_address())
+            return result
+        search_text, ok, note = _v22_search(topic)
+        sources = _v22_sources(search_text)
+        if not ok:
+            result["message"] = (
+                "🔬 “%s” নিয়ে গবেষণা করতে গেলাম %s, কিন্তু %s "
+                "সূত্র ছাড়া বানিয়ে দাবি করবো না — নেট ঠিক হলে আবার "
+                "বলো, ইনশাআল্লাহ।" % (topic, _v22_address(), note))
+            return result
+        summary = _v22_summarize(topic, search_text, sources)
+        result.update({"ok": True, "summary": summary, "sources": sources})
+        src_line = ("সূত্র: " + ", ".join(sources)) if sources else \
+            "সূত্রের সরাসরি নাম পাওয়া যায়নি — গুরুত্বপূর্ণ তথ্য মূল পেজে মিলিয়ে নিও।"
+        result["message"] = ("🔬 গবেষণা শেষ, %s — “%s”:\n\n%s\n\n%s"
+                             % (_v22_address(), topic, summary, src_line))
+        _v22_diary("গবেষণা: %s" % _v22_truncate(topic, 80),
+                   "সূত্র: %s" % (", ".join(sources) or "নাম পাওয়া যায়নি"))
+        return result
+    except Exception:
+        result["message"] = ("গবেষণাটা করতে গিয়ে সমস্যা হলো %s।"
+                             % _v22_address())
+        return result
+
+
+# ---------------------------------------------------------------------
+# Entry point — chat trigger
+# ---------------------------------------------------------------------
+
+_V22_BROWSER_RE = re.compile(
+    r"^(?:ব্রাউজারে\s*খোঁজো|ব্রাউজারে\s*খোজো|ব্রাউজার\s*কাজ)"
+    r"\s*[:：]?\s*(.*)$", re.S)
+_V22_DIAGRAM_RE = re.compile(
+    r"^(?:ডায়াগ্রাম\s*বানাও|ডায়াগ্রাম\s*দেখাও)\s*[:：]?\s*(.*)$", re.S)
+_V22_RESEARCH_RE = re.compile(
+    r"^(?:গবেষণা\s*করো|গবেষণা\s*করে\s*দাও)\s*[:：]?\s*(.*)$", re.S)
+_V22_PLAN_RE = re.compile(
+    r"^(?:ধাপ\s*পরিকল্পনা|পরিকল্পনা\s*বানাও)\s*[:：]?\s*(.*)$", re.S)
+
+
+def v22_handle_b(text, low):
+    """রিপো/ব্রাউজার/স্মৃতি/ডায়াগ্রাম/নিরাপত্তা/টিম/গবেষণা trigger
+    ধরলে বাংলা উত্তর, নইলে None।"""
+    try:
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+
+        if raw.startswith(("রিপো লাইব্রেরি", "রিপো দেখাও",
+                           "github রিপো", "GitHub রিপো")):
+            return v22_repo_library_text()
+        if raw.startswith(("স্মৃতি দেখাও", "মেমোরি দেখাও",
+                           "তোমার স্মৃতি")):
+            return v22_memory_layers()["text"]
+        if raw.startswith(("নিরাপত্তা যাচাই", "সিকিউরিটি চেক",
+                           "নিরাপত্তা দেখাও")):
+            return v22_security_check()["text"]
+        if raw.startswith(("টিম ক্যাটালগ", "দলের ক্যাটালগ",
+                           "developer team", "Developer Team")):
+            return v22_dev_catalog_text()
+        if raw.startswith(("প্রসঙ্গ দেখাও", "কনটেক্সট দেখাও",
+                           "context দেখাও")):
+            return v22_context_status()["text"]
+
+        m = _V22_BROWSER_RE.match(raw)
+        if m:
+            return v22_browser_task(_v22_clean(m.group(1)))["message"]
+        m = _V22_DIAGRAM_RE.match(raw)
+        if m:
+            return v22_diagram(_v22_clean(m.group(1)))["message"]
+        m = _V22_RESEARCH_RE.match(raw)
+        if m:
+            return v22_research(_v22_clean(m.group(1)))["message"]
+        m = _V22_PLAN_RE.match(raw)
+        if m:
+            return v22_plan_steps(_v22_clean(m.group(1)))["text"]
+        return None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------
+# Entry point — API
+# ---------------------------------------------------------------------
+
+def v22_api_b(action, data):
+    """repo_*/browser_*/memory_*/diagram/security_*/dev_*/plan_*/
+    context_*/research action; অজানা action-এ None।"""
+    try:
+        action = str(action or "").strip()
+        payload = data if isinstance(data, dict) else {}
+        if isinstance(payload.get("data"), dict) and not any(
+                k in payload for k in ("text", "topic", "task", "keep")):
+            payload = payload["data"]
+
+        if action == "repo_library":
+            return {"ok": True, "repos": _v22_copy(V22_REPO_LIBRARY),
+                    "text": v22_repo_library_text(),
+                    "html": v22_repo_library_html()}
+        if action == "browser_task":
+            return v22_browser_task(payload.get("text")
+                                    or payload.get("task") or "")
+        if action == "memory_layers":
+            return v22_memory_layers()
+        if action == "diagram":
+            return v22_diagram(payload.get("text")
+                               or payload.get("topic") or "")
+        if action == "security_check":
+            return v22_security_check()
+        if action == "dev_catalog":
+            return {"ok": True, "catalog": _v22_copy(V22_DEV_TEAM_CATALOG),
+                    "text": v22_dev_catalog_text()}
+        if action == "plan_steps":
+            return v22_plan_steps(payload.get("task")
+                                  or payload.get("text") or "")
+        if action == "context_status":
+            return v22_context_status()
+        if action == "context_save":
+            return v22_context_save(payload.get("keep") or [])
+        if action == "research":
+            return v22_research(payload.get("topic")
+                                or payload.get("text") or "")
+        return None
+    except Exception:
+        return {"ok": False,
+                "message": "কাজটা করতে গিয়ে সমস্যা হলো %s।" % _v22_address()}
+
+
+# ================= v2.2 frag_media.py =================
+# =====================================================================
+# Desktop Sokhi v2.2 — frag_media (worker-C: lecture recorder, image
+# generation, mini presence, Voice Guardian enrollment UI-এর backend)
+# ---------------------------------------------------------------------
+# Plain Python fragment: coordinator sokhi.py-র HTML-এর আগে paste করবে।
+# Fragment-এ শুধু def/constant — import-এ কোনো side-effect নেই, কোনো
+# top-level import-ই নেই (সব global বিদ্যমান app থেকে আসে; base64 app-এ
+# top-level না থাকলে ফাংশনের ভেতরে local import হয়)।
+# ব্যবহৃত বিদ্যমান global: DATA, BASE, load_json, save_json, get_config,
+# save_config, _gemini_or_none(prompt)->str|None, web_search, http_get,
+# queue_toast, log_change, datetime, date, time, re, json, os, sys, Path,
+# threading, urllib, base64, _bn_digits
+# Guarded global (globals().get দিয়ে, না থাকলেও চলবে):
+# v2_diary_add(what,result), _v2_address(), stt_transcribe(audio,mime),
+# v2_guardian_check(features), _v2c_guardian_state()
+# নিজের data: DATA/"v22_lecture_session.json" (শুধু লেখা, অডিও নয়),
+#             DATA/"lectures"/<তারিখ-slug>.md,
+#             DATA/"images"/<তারিখ-সময়-slug>.png + prompt-drafts.md
+# Config key (নতুন, সব default নিরাপদ): image_model (default ফাঁকা =
+#             বন্ধ), mini_presence_style (orb/face/wave, default orb),
+#             mini_presence_always (default False)
+# Entry point: v22_handle_c(text, low) -> str|None
+#              v22_api_c(action, data) -> dict|None
+# API action: lecture_start, lecture_chunk, lecture_stop, lecture_list,
+#             image_generate, image_model_save, mini_status, mini_save,
+#             guardian_ui_status
+# Settings UI: V22_MEDIA_SETTINGS_HTML (settings panel-এ বসাবে) +
+#              V22_MEDIA_SETTINGS_JS (<script>-এ, পেজের api() helper-এর
+#              পরে বসাবে; সব id v22media prefix, সব action /api/v2 দিয়ে,
+#              শুধু guardian_enroll/guardian_toggle/guardian_check
+#              বিদ্যমান action বলে সরাসরি সেই নামেই যায়)
+# নিয়ম: FREE only, key কখনো দেখানো/লগ/error-এ নয় (error থেকে key
+# মুছে দেওয়া হয়), পাঠানো/মোছা নিজে থেকে নয় (enrollment-এর replace
+# শুধু স্পষ্ট checkbox-এ, ছবি/লেকচার শুধু তোমার বোতাম/কমান্ডে),
+# persona মিষ্টি non-explicit, সব try/except-নিরাপদ, thread daemon।
+# সৎ সীমা: লেকচারের অডিও সেভ হয় না (privacy) — লেখা বানাতে chunk
+# Gemini STT-তে যায় (key থাকলে); image model default বসানো নেই,
+# model ID অনুমান করে চালু করা হয়নি; mini presence live wallpaper
+# নয় (WorkerW-এর ঝুঁকির পদ্ধতি ব্যবহার হয়নি); Voice Guardian হালকা
+# পরীক্ষামূলক, বড় মডেলের মানের নয়, default OFF।
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# Constant
+# ---------------------------------------------------------------------
+
+V22_LECTURE_SESSION_FILE = "v22_lecture_session.json"
+V22_LECTURE_DIR = "lectures"
+V22_IMAGE_DIR = "images"
+V22_IMAGE_DRAFT_FILE = "prompt-drafts.md"
+V22_LECTURE_LIST_MAX = 20
+V22_LECTURE_CHUNK_MAX_B64 = 6000000   # stt_transcribe-এর সীমার সঙ্গে মিল
+V22_IMAGE_PROMPT_MAX = 2000
+V22_MINI_STYLES = ("orb", "face", "wave")
+V22_MINI_STYLE_LABELS = {
+    "orb": "গোল আলোর বল (orb)",
+    "face": "মিষ্টি মুখ (face)",
+    "wave": "ঢেউ (wave)",
+}
+# শুধু উদাহরণ-hint, default নয়: তোমার key-তে এই model চলবে কিনা
+# নিশ্চিত নই, তাই settings-এ নিজে বসিয়ে যাচাই করতে হবে।
+V22_IMAGE_MODEL_HINT = "gemini-2.5-flash-image"
+V22_GUARDIAN_LIMIT = (
+    "মনে রেখো: এটা হালকা পরীক্ষামূলক সুবিধা, নিরাপত্তা-ব্যবস্থা নয় — "
+    "বড় মডেল ছাড়া শুধু গলার কিছু সংখ্যা (pitch/energy জাতীয় গড়) "
+    "মিলিয়ে দেখি, তাই ভুল হতেই পারে, আর এটা MAYA-মানের গলা-চেনা "
+    "নয়। Default বন্ধ (OFF) থাকে; তুমি চালু না করলে কিছুই আটকায় "
+    "না। ভুল হলে ভয় নেই: টাইপ করে লিখলেই সব চলবে — গার্ডিয়ান শুধু "
+    "ভয়েস-কমান্ডে কাজ করে, টাইপ করা chat কখনো আটকায় না। আসল অডিও "
+    "সেভ হয় না, শুধু কয়েকটা সংখ্যা থাকে।")
+V22_MINI_NOTE = (
+    "এটা live wallpaper নয় গো — desktop-এর পেছনে জোর করে বসানোর "
+    "ঝুঁকির WorkerW পদ্ধতি আমি ব্যবহার করিনি, তাতে Windows-এর "
+    "desktop ভেঙে যেতে পারে। তার বদলে app-এর ভেতরেই ছোট্ট animated "
+    "উপস্থিতি (orb/face/wave) — নিরাপদ, আর দেখতেও মিষ্টি।")
+V22_LECTURE_PRIVACY = (
+    "অডিও ফাইল আমি সেভ রাখি না (privacy) — শুধু লেখাটা থাকে। "
+    "লেখা বানাতে প্রতিটা chunk Gemini STT-তে পাঠানো হয়, তাই "
+    "Gemini key আর ইন্টারনেট লাগবে।")
+
+try:
+    _V22M_LOCK = threading.RLock()
+except Exception:  # threading না থাকলে lock ছাড়াই চলবে
+    _V22M_LOCK = None
+
+
+# ---------------------------------------------------------------------
+# ছোট helper (সব নিরাপদ)
+# ---------------------------------------------------------------------
+
+def _v22m_g(name):
+    """guarded global: থাকলে ফেরত, না থাকলে None।"""
+    try:
+        return globals().get(name)
+    except Exception:
+        return None
+
+
+def _v22m_address():
+    """ডাক: _v2_address() থাকলে সেটা, না হলে 'বাবু'।"""
+    try:
+        fn = _v22m_g("_v2_address")
+        if callable(fn):
+            name = str(fn() or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return "বাবু"
+
+
+def _v22m_clean(text):
+    try:
+        return re.sub(r"\s+", " ", str(text or "")).strip()
+    except Exception:
+        return str(text or "").strip()
+
+
+def _v22m_now_str():
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def _v22m_bn(num):
+    """ইংরেজি অঙ্ক -> বাংলা অঙ্ক (দেখানোর জন্য)।"""
+    try:
+        return str(num).translate(
+            str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+    except Exception:
+        return str(num)
+
+
+def _v22m_truncate(text, limit):
+    try:
+        s = str(text or "").strip()
+        if len(s) <= limit:
+            return s
+        return s[:limit].rstrip() + "…"
+    except Exception:
+        return str(text or "")
+
+
+def _v22m_cfg():
+    try:
+        cfg = get_config()
+        return dict(cfg) if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v22m_save_cfg(cfg):
+    try:
+        save_config(cfg)
+        return True
+    except Exception:
+        return False
+
+
+def _v22m_diary(what, result=""):
+    try:
+        fn = _v22m_g("v2_diary_add")
+        if callable(fn):
+            fn(str(what or ""), str(result or ""))
+    except Exception:
+        pass
+
+
+def _v22m_toast(title, message):
+    try:
+        fn = _v22m_g("queue_toast")
+        if callable(fn):
+            fn(str(title or ""), str(message or ""))
+    except Exception:
+        pass
+
+
+def _v22m_log(text):
+    try:
+        fn = _v22m_g("log_change")
+        if callable(fn):
+            fn(str(text or ""))
+    except Exception:
+        pass
+
+
+def _v22m_b64():
+    """base64 module: global থাকলে সেটা, না হলে local import।"""
+    mod = _v22m_g("base64")
+    if mod is not None and hasattr(mod, "b64decode"):
+        return mod
+    import base64 as _b64
+    return _b64
+
+
+def _v22m_scrub(text, key=""):
+    """error/বার্তা থেকে key মুছে দেয় — key কখনো ফাঁস নয়।"""
+    try:
+        s = str(text or "")
+        k = str(key or "").strip()
+        if k:
+            s = s.replace(k, "***")
+        # Gemini key-এর চেনা আকারও মুছে দিই, যেখান থেকেই আসুক
+        s = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "***", s)
+        s = re.sub(r"(?i)(api[_-]?key|x-goog-api-key)\s*[:=]\s*\S+",
+                   r"\1=***", s)
+        return s
+    except Exception:
+        return ""
+
+
+def _v22m_slug(title, fallback="lecture"):
+    """ফাইলের নামের slug: বাংলা/ইংরেজি অক্ষর-সংখ্যা থাকে, বাকি '-'।
+    Windows-এ নিষিদ্ধ চিহ্ন থাকে না।"""
+    try:
+        s = str(title or "").strip().lower()
+        s = re.sub(r"[^\w\u0980-\u09FF]+", "-", s, flags=re.UNICODE)
+        s = re.sub(r"-+", "-", s).strip("-._ ")
+        s = s[:60].strip("-")
+        return s or fallback
+    except Exception:
+        return fallback
+
+
+def _v22m_unique_path(folder, stem, suffix):
+    """folder/stem+suffix; থাকলে stem-2, stem-3... (কিছু মোছা নয়)।"""
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    candidate = folder / (stem + suffix)
+    n = 2
+    try:
+        while candidate.exists():
+            candidate = folder / ("%s-%d%s" % (stem, n, suffix))
+            n += 1
+    except Exception:
+        pass
+    return candidate
+
+
+def _v22m_lock_acquire():
+    lock = _V22M_LOCK
+    if lock is None:
+        return False
+    try:
+        lock.acquire()
+        return True
+    except Exception:
+        return False
+
+
+def _v22m_lock_release(acquired):
+    if acquired and _V22M_LOCK is not None:
+        try:
+            _V22M_LOCK.release()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------
+# ১) Lecture recorder — session, chunk, stop, list
+# অডিও সেভ হয় না; শুধু লেখা DATA/lectures/-এ থাকে।
+# ---------------------------------------------------------------------
+
+def _v22m_lecture_load():
+    try:
+        data = load_json(DATA / V22_LECTURE_SESSION_FILE, {})
+        if isinstance(data, dict) and data.get("active"):
+            data.setdefault("title", "")
+            data.setdefault("started_at", "")
+            if not isinstance(data.get("lines"), list):
+                data["lines"] = []
+            data["chunks_ok"] = int(data.get("chunks_ok") or 0)
+            data["chunks_failed"] = int(data.get("chunks_failed") or 0)
+            if not isinstance(data.get("fail_reasons"), dict):
+                data["fail_reasons"] = {}
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _v22m_lecture_save(session):
+    try:
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        save_json(DATA / V22_LECTURE_SESSION_FILE,
+                  session if isinstance(session, dict) else {})
+        return True
+    except Exception:
+        return False
+
+
+def v22_lecture_status():
+    """চলমান lecture session-এর অবস্থা (না থাকলে active=False)।"""
+    session = _v22m_lecture_load()
+    if not session:
+        return {"ok": True, "active": False, "title": "",
+                "chunks_ok": 0, "chunks_failed": 0, "chars": 0,
+                "message": "এখন কোনো লেকচার রেকর্ড হচ্ছে না %s। "
+                           "শুরু করতে বলো: “লেকচার শুরু: বিষয়ের নাম”।"
+                           % _v22m_address()}
+    chars = sum(len(str(x.get("text") or ""))
+                for x in session["lines"] if isinstance(x, dict))
+    return {"ok": True, "active": True,
+            "title": session.get("title", ""),
+            "started_at": session.get("started_at", ""),
+            "chunks_ok": session["chunks_ok"],
+            "chunks_failed": session["chunks_failed"],
+            "chars": chars,
+            "message": ("লেকচার চলছে %s: “%s” — %sটা chunk লেখা "
+                        "হয়েছে, %sটা হয়নি, মোট %s অক্ষর। শেষ করতে "
+                        "বলো: “লেকচার শেষ”।"
+                        % (_v22m_address(), session.get("title", ""),
+                           _v22m_bn(session["chunks_ok"]),
+                           _v22m_bn(session["chunks_failed"]),
+                           _v22m_bn(chars)))}
+
+
+def v22_lecture_start(title=""):
+    """নতুন lecture session শুরু। আগেরটা চললে সেটা ফেলে দিই না —
+    সৎভাবে জানিয়ে থামি, যাতে লেখা হারিয়ে না যায়।"""
+    acquired = _v22m_lock_acquire()
+    try:
+        existing = _v22m_lecture_load()
+        if existing:
+            return {"ok": False, "active": True,
+                    "title": existing.get("title", ""),
+                    "message": ("আগের লেকচারটা এখনো চলছে %s: “%s”। "
+                                "ওটা আগে “লেকচার শেষ” বলে সেভ করো, "
+                                "তারপর নতুনটা শুরু করব — চলমান লেখা "
+                                "আমি ফেলে দিই না।"
+                                % (_v22m_address(),
+                                   existing.get("title", "")))}
+        title = _v22m_clean(title)[:120] or "নামহীন লেকচার"
+        session = {"active": True, "title": title,
+                   "started_at": _v22m_now_str(), "lines": [],
+                   "chunks_ok": 0, "chunks_failed": 0,
+                   "fail_reasons": {}}
+        if not _v22m_lecture_save(session):
+            return {"ok": False, "active": False,
+                    "message": "লেকচার শুরু করতে পারলাম না %s — "
+                               "সেটিংস/data ফোল্ডারে লিখতে সমস্যা "
+                               "হলো।" % _v22m_address()}
+        _v22m_diary("লেকচার শুরু: %s" % title, "শুধু লেখা সেভ হবে")
+        key_set = bool(str(_v22m_cfg().get("gemini_api_key")
+                           or "").strip())
+        warn = "" if key_set else (
+            " তবে সৎভাবে বলি: Gemini key বসানো নেই, তাই chunk "
+            "থেকে লেখা বানাতে পারব না — কয়টা chunk লেখা হলো না, "
+            "সেই সংখ্যাটা গুনে রাখব, আর অডিও সেভ রাখি না বলে ওই "
+            "অংশের লেখা পরে আর পাওয়া যাবে না। সেটিংসে ফ্রি key "
+            "বসালেই লেখা উঠবে।")
+        return {"ok": True, "active": True, "title": title,
+                "started_at": session["started_at"],
+                "message": ("লেকচার শুরু করলাম %s: “%s”। %s "
+                            "সেটিংসের লেকচার বোতাম থেকে রেকর্ড "
+                            "চালু রাখো; শেষ হলে বলো “লেকচার শেষ”।%s"
+                            % (_v22m_address(), title,
+                               V22_LECTURE_PRIVACY, warn))}
+    except Exception:
+        return {"ok": False, "active": False,
+                "message": "লেকচার শুরু করতে গিয়ে সমস্যা হলো %s।"
+                           % _v22m_address()}
+    finally:
+        _v22m_lock_release(acquired)
+
+
+def _v22m_lecture_append(text):
+    """লেখা session-এ যোগ করে। ফেরত: (যোগ হলো কিনা, session|None)।"""
+    acquired = _v22m_lock_acquire()
+    try:
+        session = _v22m_lecture_load()
+        if not session:
+            return False, None
+        session["lines"].append({"ts": _v22m_now_str(),
+                                 "text": str(text or "").strip()})
+        session["chunks_ok"] = int(session.get("chunks_ok") or 0) + 1
+        _v22m_lecture_save(session)
+        return True, session
+    except Exception:
+        return False, None
+    finally:
+        _v22m_lock_release(acquired)
+
+
+def _v22m_lecture_note_failure(code):
+    """ব্যর্থ chunk ফেলে না দিয়ে সংখ্যা+কারণ গুনে রাখে।"""
+    acquired = _v22m_lock_acquire()
+    try:
+        session = _v22m_lecture_load()
+        if not session:
+            return None
+        session["chunks_failed"] = \
+            int(session.get("chunks_failed") or 0) + 1
+        reasons = session.get("fail_reasons") or {}
+        code = str(code or "unknown")[:40]
+        reasons[code] = int(reasons.get(code) or 0) + 1
+        session["fail_reasons"] = reasons
+        _v22m_lecture_save(session)
+        return session
+    except Exception:
+        return None
+    finally:
+        _v22m_lock_release(acquired)
+
+
+def v22_lecture_chunk(audio_b64="", mime=None, text=None):
+    """একটা অডিও chunk -> বাংলা লেখা session-এ জমা।
+
+    stt_transcribe(audio, mime) দিয়ে লেখা আনে। key/STT না থাকলে
+    honest বার্তা দেয় আর chunk-টা নীরবে ফেলে না দিয়ে ব্যর্থের
+    সংখ্যা গুনে রাখে (অডিও নিজে সেভ হয় না — privacy, তাই ওই
+    অংশের লেখা পরে পাওয়া যাবে না, সেটাও সৎভাবে বলা হয়)।
+    text দিলে (browser Web Speech পথ) সরাসরি লেখা যোগ হয়।"""
+    try:
+        if not _v22m_lecture_load():
+            return {"ok": False, "active": False, "code": "no_session",
+                    "message": "কোনো লেকচার চলছে না %s — আগে "
+                               "“লেকচার শুরু” বলো, তারপর chunk "
+                               "পাঠাও।" % _v22m_address()}
+        # সরাসরি লেখা (Web Speech) পথ
+        if text is not None and str(text).strip():
+            added, session = _v22m_lecture_append(str(text).strip())
+            if not added:
+                return {"ok": False, "active": False,
+                        "code": "no_session",
+                        "text": str(text).strip(),
+                        "message": "লেকচারটা এর মধ্যে শেষ হয়ে গেছে "
+                                   "%s, তাই লেখাটা যোগ করতে "
+                                   "পারলাম না — লেখাটা ফেরত দিলাম, "
+                                   "হারায়নি।" % _v22m_address()}
+            return {"ok": True, "active": True,
+                    "text": str(text).strip(),
+                    "chunks_ok": session["chunks_ok"],
+                    "chunks_failed": session["chunks_failed"],
+                    "message": "লেখা যোগ হলো (%sটা chunk)।"
+                               % _v22m_bn(session["chunks_ok"])}
+        audio = str(audio_b64 or "").strip()
+        if not audio:
+            session = _v22m_lecture_note_failure("empty_audio")
+            return {"ok": False, "active": True, "code": "empty_audio",
+                    "chunks_failed": (session or {}).get(
+                        "chunks_failed", 0),
+                    "message": "chunk-এ অডিও পাইনি %s — এই chunk-টা "
+                               "লেখা হলো না, সংখ্যাটা গুনে রাখলাম।"
+                               % _v22m_address()}
+        if len(audio) > V22_LECTURE_CHUNK_MAX_B64:
+            session = _v22m_lecture_note_failure("too_big")
+            return {"ok": False, "active": True, "code": "too_big",
+                    "chunks_failed": (session or {}).get(
+                        "chunks_failed", 0),
+                    "message": "chunk-টা বড় হয়ে গেছে %s — ছোট "
+                               "chunk করে পাঠাও। এটা লেখা হলো না, "
+                               "সংখ্যাটা গুনে রাখলাম।"
+                               % _v22m_address()}
+        stt = _v22m_g("stt_transcribe")
+        if not callable(stt):
+            session = _v22m_lecture_note_failure("no_stt")
+            return {"ok": False, "active": True, "code": "no_stt",
+                    "chunks_failed": (session or {}).get(
+                        "chunks_failed", 0),
+                    "message": "গলা থেকে লেখা বানানোর ব্যবস্থা "
+                               "(STT) এখন পাচ্ছি না %s — এই "
+                               "chunk-টা লেখা হলো না। অডিও সেভ "
+                               "রাখি না বলে ওই অংশ পরে আর লেখা "
+                               "যাবে না; ব্যর্থ chunk-এর সংখ্যাটা "
+                               "গুনে রাখলাম।" % _v22m_address()}
+        try:
+            result = stt(audio, mime)
+        except Exception as exc:
+            result = {"ok": False, "code": "stt_error",
+                      "error": _v22m_scrub(
+                          str(exc),
+                          _v22m_cfg().get("gemini_api_key", ""))[:200]}
+        heard = ""
+        code = "stt_error"
+        error = ""
+        if isinstance(result, dict):
+            if result.get("ok"):
+                heard = str(result.get("text") or "").strip()
+            code = str(result.get("code") or code)
+            error = str(result.get("error") or "")
+        elif isinstance(result, str):
+            heard = result.strip()
+        if not heard:
+            session = _v22m_lecture_note_failure(code)
+            failed = (session or {}).get("chunks_failed", 0)
+            detail = _v22m_scrub(
+                error, _v22m_cfg().get("gemini_api_key", ""))
+            return {"ok": False, "active": True, "code": code,
+                    "chunks_failed": failed,
+                    "message": ("এই chunk-টা লেখা হলো না %s%s "
+                                "অডিও সেভ রাখি না (privacy) বলে ওই "
+                                "অংশের লেখা পরে আর পাওয়া যাবে না — "
+                                "তবে ব্যর্থ chunk ফেলে না দিয়ে "
+                                "সংখ্যাটা গুনে রাখলাম (এখন পর্যন্ত "
+                                "%sটা)।"
+                                % (_v22m_address(),
+                                   (" — " + detail + "।")
+                                   if detail else "।",
+                                   _v22m_bn(failed)))}
+        added, session = _v22m_lecture_append(heard)
+        if not added:
+            return {"ok": False, "active": False,
+                    "code": "no_session", "text": heard,
+                    "message": "লেকচারটা এর মধ্যে শেষ হয়ে গেছে %s, "
+                               "তাই লেখাটা যোগ করতে পারলাম না — "
+                               "লেখাটা ফেরত দিলাম, হারায়নি: %s"
+                               % (_v22m_address(), heard)}
+        return {"ok": True, "active": True, "text": heard,
+                "chunks_ok": session["chunks_ok"],
+                "chunks_failed": session["chunks_failed"],
+                "message": "chunk লেখা হলো (%sটা)।"
+                           % _v22m_bn(session["chunks_ok"])}
+    except Exception:
+        return {"ok": False, "active": True, "code": "error",
+                "message": "chunk-টা নিতে গিয়ে সমস্যা হলো %s।"
+                           % _v22m_address()}
+
+
+def _v22m_lecture_summary_fill(path, full_text):
+    """Gemini থাকলে সারাংশ বসায় (daemon thread থেকে ডাকা হয়);
+    না পারলে placeholder-ই থাকে — বানিয়ে সারাংশ লেখা হয় না।"""
+    try:
+        fn = _v22m_g("_gemini_or_none")
+        if not callable(fn) or len(str(full_text or "")) < 200:
+            return False
+        prompt = (
+            "তুমি সখী, মিষ্টি করে সহজ বাংলায় লেখো। নিচের লেকচারের "
+            "লেখা থেকে ছোট সারাংশ আর মূল পয়েন্টগুলো বুলেটে সাজাও। "
+            "লেখায় নেই এমন কিছু বানিয়ে যোগ করবে না।\n\n"
+            + str(full_text)[:8000])
+        out = fn(prompt)
+        if not out or not str(out).strip():
+            return False
+        summary = _v22m_scrub(str(out).strip(),
+                              _v22m_cfg().get("gemini_api_key", ""))
+        p = Path(str(path))
+        content = p.read_text(encoding="utf-8")
+        marker = "<!-- v22-summary -->"
+        if marker not in content:
+            return False
+        head, _, tail = content.partition(marker)
+        # placeholder লাইনটা (marker-এর পরের প্রথম অনুচ্ছেদ) বদলে দিই
+        tail = re.sub(r"^\n[^\n]*\n", "\n", tail, count=1)
+        p.write_text(head + summary + "\n" + tail, encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def v22_lecture_stop():
+    """Session শেষ করে DATA/lectures/<তারিখ-slug>.md-তে পুরো লেখা
+    + সারাংশের জায়গা সেভ করে। লেখা না থাকলেও ফাইল হয় (ব্যর্থ
+    chunk-এর হিসাবসহ), যাতে হিসাব হারিয়ে না যায়।"""
+    acquired = _v22m_lock_acquire()
+    try:
+        session = _v22m_lecture_load()
+        if not session:
+            return {"ok": False, "active": False,
+                    "message": "কোনো লেকচার চলছে না %s, তাই শেষ "
+                               "করার কিছু নেই।" % _v22m_address()}
+        title = session.get("title") or "নামহীন লেকচার"
+        lines = [x for x in session.get("lines", [])
+                 if isinstance(x, dict) and str(x.get("text") or "")
+                 .strip()]
+        full_text = "\n\n".join(str(x["text"]).strip() for x in lines)
+        chunks_ok = int(session.get("chunks_ok") or 0)
+        chunks_failed = int(session.get("chunks_failed") or 0)
+        try:
+            day = date.today().isoformat()
+        except Exception:
+            day = _v22m_now_str()[:10]
+        folder = DATA / V22_LECTURE_DIR
+        path = _v22m_unique_path(
+            folder, "%s-%s" % (day, _v22m_slug(title)), ".md")
+        fail_note = ""
+        if chunks_failed:
+            reasons = session.get("fail_reasons") or {}
+            reason_text = ", ".join(
+                "%s: %sটা" % (k, _v22m_bn(v))
+                for k, v in sorted(reasons.items()))
+            fail_note = (
+                "\n> ⚠️ %sটা chunk লেখা হয়নি (%s)। অডিও সেভ রাখা "
+                "হয় না (privacy) বলে ওই অংশের লেখা এই ফাইলে নেই।\n"
+                % (_v22m_bn(chunks_failed), reason_text))
+        body = full_text if full_text else (
+            "_(কোনো লেখা ওঠেনি — chunk থেকে লেখা বানানো যায়নি। "
+            "Gemini key বসিয়ে আবার রেকর্ড করলে লেখা উঠবে।)_")
+        content = (
+            "# %s\n\n"
+            "- শুরু: %s\n"
+            "- শেষ: %s\n"
+            "- chunk: %sটা লেখা হয়েছে, %sটা হয়নি\n"
+            "- অডিও সেভ রাখা হয়নি (privacy), শুধু লেখা\n"
+            "%s\n"
+            "## পুরো লেখা\n\n%s\n\n"
+            "## সারাংশ\n\n"
+            "<!-- v22-summary -->\n"
+            "_(সারাংশ এখনো বসানো হয়নি — Gemini key থাকলে একটু "
+            "পরেই নিজে থেকে বসে যাবে, নইলে এখানে নিজে লিখে "
+            "রেখো।)_\n"
+            % (title, session.get("started_at", ""), _v22m_now_str(),
+               _v22m_bn(chunks_ok), _v22m_bn(chunks_failed),
+               fail_note, body))
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        except Exception:
+            return {"ok": False, "active": True,
+                    "message": "লেকচারটা ফাইলে সেভ করতে পারলাম না "
+                               "%s — session-টা রেখে দিলাম, লেখা "
+                               "হারায়নি। আবার “লেকচার শেষ” বলো।"
+                               % _v22m_address()}
+        _v22m_lecture_save({})
+        _v22m_diary("লেকচার সেভ: %s" % title, str(path))
+        _v22m_log("v2.2 lecture সেভ: %s (%s chunk ok, %s failed)"
+                  % (path.name, chunks_ok, chunks_failed))
+        # সারাংশ daemon thread-এ — chat আটকে থাকবে না
+        summary_note = ""
+        if full_text and len(full_text) >= 200:
+            try:
+                th = threading.Thread(
+                    target=_v22m_lecture_summary_fill,
+                    args=(str(path), full_text), daemon=True)
+                th.start()
+                summary_note = (" সারাংশের জায়গা রেখেছি — Gemini "
+                                "থাকলে একটু পরেই বসে যাবে।")
+            except Exception:
+                summary_note = " সারাংশের জায়গা ফাইলে রেখেছি।"
+        else:
+            summary_note = " সারাংশের জায়গা ফাইলে রেখেছি।"
+        fail_msg = ""
+        if chunks_failed:
+            fail_msg = (" সৎভাবে বলি: %sটা chunk লেখা হয়নি, "
+                        "অডিও সেভ রাখি না বলে ওই অংশ ফাইলে নেই — "
+                        "হিসাবটা ফাইলের মাথায় লিখে রেখেছি।"
+                        % _v22m_bn(chunks_failed))
+        return {"ok": True, "active": False, "title": title,
+                "path": str(path), "name": path.name,
+                "chunks_ok": chunks_ok,
+                "chunks_failed": chunks_failed,
+                "chars": len(full_text),
+                "message": ("লেকচার শেষ করে সেভ করলাম %s: “%s” "
+                            "(%sটা chunk, %s অক্ষর)। ফাইল: %s।%s%s"
+                            % (_v22m_address(), title,
+                               _v22m_bn(chunks_ok),
+                               _v22m_bn(len(full_text)), str(path),
+                               summary_note, fail_msg))}
+    except Exception:
+        return {"ok": False, "active": True,
+                "message": "লেকচার শেষ করতে গিয়ে সমস্যা হলো %s — "
+                           "session রেখে দিলাম।" % _v22m_address()}
+    finally:
+        _v22m_lock_release(acquired)
+
+
+def v22_lecture_list(limit=V22_LECTURE_LIST_MAX):
+    """সেভ করা লেকচারের তালিকা, নতুন আগে। ফেরত: list[dict]।"""
+    try:
+        folder = DATA / V22_LECTURE_DIR
+        if not folder.exists():
+            return []
+        files = [p for p in folder.glob("*.md") if p.is_file()]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        out = []
+        for p in files[:max(1, int(limit or V22_LECTURE_LIST_MAX))]:
+            title = p.stem
+            try:
+                head = p.read_text(encoding="utf-8")[:200]
+                m = re.search(r"^#\s+(.+)$", head, re.M)
+                if m:
+                    title = m.group(1).strip()
+            except Exception:
+                pass
+            try:
+                stamp = datetime.fromtimestamp(
+                    p.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+                size = p.stat().st_size
+            except Exception:
+                stamp, size = "", 0
+            out.append({"name": p.name, "path": str(p),
+                        "title": title, "modified": stamp,
+                        "size": size})
+        return out
+    except Exception:
+        return []
+
+
+def _v22m_lecture_list_text():
+    items = v22_lecture_list()
+    if not items:
+        return ("এখনো কোনো লেকচার সেভ হয়নি %s। শুরু করতে বলো: "
+                "“লেকচার শুরু: বিষয়ের নাম”।" % _v22m_address())
+    lines = ["তোমার সেভ করা লেকচার %s:" % _v22m_address()]
+    for i, item in enumerate(items, 1):
+        lines.append("%s. %s (%s) — %s"
+                     % (_v22m_bn(i), item["title"],
+                        item["modified"], item["name"]))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------
+# ২) Image generation — config image_model (default ফাঁকা = বন্ধ)
+# Model ID অনুমান করে চালু করা হয়নি; settings-এ নিজে বসাতে হবে।
+# ---------------------------------------------------------------------
+
+def _v22m_image_model(cfg=None):
+    cfg = _v22m_cfg() if cfg is None else cfg
+    model = str(cfg.get("image_model") or "").strip()
+    if model.startswith("models/"):
+        model = model[len("models/"):]
+    return model
+
+
+def _v22m_valid_model(model):
+    return bool(re.match(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,79}$",
+                         str(model or "")))
+
+
+def v22_image_model_save(model=""):
+    """image_model config-এ সেভ। ফাঁকা দিলে বন্ধ (default অবস্থা)।"""
+    try:
+        model = str(model or "").strip()
+        if model.startswith("models/"):
+            model = model[len("models/"):]
+        if model and not _v22m_valid_model(model):
+            return {"ok": False, "image_model": _v22m_image_model(),
+                    "message": "model-এর নামটা ঠিক লাগছে না %s — "
+                               "শুধু ইংরেজি অক্ষর/সংখ্যা/./-/_ চলবে, "
+                               "সর্বোচ্চ ৮০ অক্ষর। যেমন উদাহরণ: %s "
+                               "(এটা শুধু উদাহরণ, তোমার key-তে "
+                               "চলবে কিনা যাচাই করে বসাও)।"
+                               % (_v22m_address(), V22_IMAGE_MODEL_HINT)}
+        cfg = _v22m_cfg()
+        cfg["image_model"] = model
+        if not _v22m_save_cfg(cfg):
+            return {"ok": False, "image_model": _v22m_image_model(),
+                    "message": "image model সেভ করতে পারলাম না %s।"
+                               % _v22m_address()}
+        if not model:
+            return {"ok": True, "image_model": "",
+                    "message": "ছবি বানানো বন্ধ করে দিলাম %s "
+                               "(image model ফাঁকা)। আবার চালু করতে "
+                               "settings-এ model বসাও।"
+                               % _v22m_address()}
+        return {"ok": True, "image_model": model,
+                "message": "image model সেভ হলো %s: %s। এবার "
+                           "“ছবি বানাও: …” বললেই চেষ্টা করব — "
+                           "model-টা তোমার key-তে না চললে সৎভাবে "
+                           "জানিয়ে prompt খসড়া সেভ রাখব।"
+                           % (_v22m_address(), model)}
+    except Exception:
+        return {"ok": False, "image_model": "",
+                "message": "image model সেভ করতে গিয়ে সমস্যা হলো %s।"
+                           % _v22m_address()}
+
+
+def _v22m_image_draft_save(prompt, reason):
+    """ব্যর্থ/বন্ধ থাকলে prompt খসড়া সেভ — কথা হারায় না।"""
+    try:
+        folder = DATA / V22_IMAGE_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / V22_IMAGE_DRAFT_FILE
+        entry = ("\n## %s\n\n- কারণ: %s\n- prompt: %s\n"
+                 % (_v22m_now_str(), reason, prompt))
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(entry)
+        return str(path)
+    except Exception:
+        return ""
+
+
+def v22_image_generate(prompt=""):
+    """Prompt থেকে ছবি বানানোর চেষ্টা।
+
+    model+key থাকলে Gemini generateContent (responseModalities
+    IMAGE) ডাকে, সফল হলে DATA/images/-এ PNG সেভ করে পথ ফেরত
+    দেয়। model/key না থাকলে বা ব্যর্থ হলে honest fallback বার্তা
+    + prompt খসড়া সেভ। key শুধু header-এ যায়, error/বার্তা/
+    লগে কখনো নয় (মুছে দেওয়া হয়)। Prompt-টা Gemini-তে যায় —
+    শুধু তোমার বোতাম/কমান্ডেই এই ফাংশন চলে।"""
+    try:
+        prompt = _v22m_clean(prompt)[:V22_IMAGE_PROMPT_MAX]
+        if not prompt:
+            return {"ok": False, "code": "empty_prompt",
+                    "message": "কী ছবি বানাবো বলো %s — যেমন: "
+                               "“ছবি বানাও: বৃষ্টির দিনে গ্রামের "
+                               "পুকুরপাড়ে ছোট্ট নৌকা”।"
+                               % _v22m_address()}
+        cfg = _v22m_cfg()
+        model = _v22m_image_model(cfg)
+        key = str(cfg.get("gemini_api_key") or "").strip()
+        if not model:
+            draft = _v22m_image_draft_save(
+                prompt, "image model বসানো নেই")
+            return {"ok": False, "code": "no_model",
+                    "draft_path": draft,
+                    "message": ("ছবি বানানো এখন বন্ধ আছে %s — "
+                                "image model বসানো নেই, আর model "
+                                "ID অনুমান করে আমি নিজে চালু করি "
+                                "না। Settings-এর ছবির ঘরে model "
+                                "বসাও (উদাহরণ হিসেবে পরিচিত নাম: "
+                                "%s — তোমার key-তে চলবে কিনা "
+                                "যাচাই করে বসাও)। তোমার prompt-টা "
+                                "খসড়া সেভ করে রাখলাম%s, হারায়নি।"
+                                % (_v22m_address(),
+                                   V22_IMAGE_MODEL_HINT,
+                                   (": " + draft) if draft else ""))}
+        if not _v22m_valid_model(model):
+            draft = _v22m_image_draft_save(
+                prompt, "image model-এর নাম ঠিক নেই")
+            return {"ok": False, "code": "bad_model",
+                    "draft_path": draft,
+                    "message": "বসানো image model-এর নামটা ঠিক "
+                               "লাগছে না %s — settings-এ ঠিক করে "
+                               "বসাও। Prompt খসড়া সেভ রাখলাম।"
+                               % _v22m_address()}
+        if not key:
+            draft = _v22m_image_draft_save(
+                prompt, "Gemini key বসানো নেই")
+            return {"ok": False, "code": "no_key",
+                    "draft_path": draft,
+                    "message": ("Gemini key বসানো নেই %s, তাই ছবি "
+                                "বানাতে পারলাম না। সেটিংসে ফ্রি key "
+                                "বসালেই হবে। Prompt খসড়া সেভ "
+                                "রাখলাম%s।"
+                                % (_v22m_address(),
+                                   (": " + draft) if draft else ""))}
+        body = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]},
+        }
+        url = ("https://generativelanguage.googleapis.com/v1beta/"
+               "models/%s:generateContent" % model)
+        try:
+            req = urllib.request.Request(
+                url, data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json",
+                         "x-goog-api-key": key},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            detail = str(exc)
+            try:
+                if hasattr(exc, "read"):
+                    detail += " " + exc.read().decode(
+                        "utf-8", errors="ignore")[:300]
+            except Exception:
+                pass
+            detail = _v22m_scrub(detail, key)[:300]
+            draft = _v22m_image_draft_save(
+                prompt, "Gemini ছবি দিল না: " + detail[:160])
+            _v22m_log("v2.2 image ব্যর্থ (%s): %s" % (model, detail))
+            return {"ok": False, "code": "api", "draft_path": draft,
+                    "message": ("ছবিটা বানানো গেল না %s — model "
+                                "(%s) সাড়া দিল না বা তোমার key-তে "
+                                "চলল না। আসল কারণ: %s। Prompt "
+                                "খসড়া সেভ রাখলাম, model বদলে "
+                                "আবার চেষ্টা করা যাবে।"
+                                % (_v22m_address(), model, detail))}
+        b64_data = ""
+        mime = "image/png"
+        text_part = ""
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") \
+                    or part.get("inline_data") or {}
+                if isinstance(inline, dict) and inline.get("data"):
+                    b64_data = str(inline["data"])
+                    mime = str(inline.get("mimeType")
+                               or inline.get("mime_type")
+                               or "image/png").split(";")[0].strip() \
+                        .lower()
+                    break
+                if part.get("text"):
+                    text_part = str(part["text"]).strip()
+        except Exception:
+            b64_data = ""
+        if not b64_data:
+            draft = _v22m_image_draft_save(
+                prompt, "সাড়ায় ছবি ছিল না")
+            note = (" Model বলল: " + _v22m_scrub(text_part, key)[:200]
+                    if text_part else "")
+            return {"ok": False, "code": "no_image",
+                    "draft_path": draft,
+                    "message": ("সাড়া পেলাম %s, কিন্তু তাতে ছবি "
+                                "ছিল না।%s Prompt খসড়া সেভ "
+                                "রাখলাম।" % (_v22m_address(), note))}
+        try:
+            raw = _v22m_b64().b64decode(b64_data, validate=False)
+        except Exception:
+            raw = b""
+        if len(raw) < 100:
+            draft = _v22m_image_draft_save(
+                prompt, "ছবির data ছোট/খালি ছিল")
+            return {"ok": False, "code": "bad_image",
+                    "draft_path": draft,
+                    "message": "ছবির data-টা ঠিকমতো পাইনি %s — "
+                               "আবার চেষ্টা করো। Prompt খসড়া সেভ "
+                               "রাখলাম।" % _v22m_address()}
+        ext = {"image/png": ".png", "image/jpeg": ".jpg",
+               "image/webp": ".webp"}.get(mime, ".png")
+        try:
+            stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+        except Exception:
+            stamp = "image"
+        folder = DATA / V22_IMAGE_DIR
+        path = _v22m_unique_path(
+            folder, "%s-%s" % (stamp, _v22m_slug(prompt, "image")),
+            ext)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        except Exception:
+            draft = _v22m_image_draft_save(
+                prompt, "ছবি ফাইলে সেভ করা গেল না")
+            return {"ok": False, "code": "save_failed",
+                    "draft_path": draft,
+                    "message": "ছবিটা এলো %s, কিন্তু ফাইলে সেভ "
+                               "করতে পারলাম না। Prompt খসড়া সেভ "
+                               "রাখলাম।" % _v22m_address()}
+        _v22m_diary("ছবি বানানো: %s" % _v22m_truncate(prompt, 80),
+                    str(path))
+        _v22m_log("v2.2 image সেভ: %s (model %s)" % (path.name, model))
+        return {"ok": True, "code": "done", "path": str(path),
+                "name": path.name, "model": model, "prompt": prompt,
+                "message": "ছবিটা বানিয়ে সেভ করলাম %s: %s"
+                           % (_v22m_address(), str(path))}
+    except Exception:
+        return {"ok": False, "code": "error",
+                "message": "ছবি বানাতে গিয়ে সমস্যা হলো %s।"
+                           % _v22m_address()}
+
+
+def _v22m_image_generate_bg(prompt):
+    """Chat পথের daemon thread: শেষ হলে toast + diary।"""
+    try:
+        out = v22_image_generate(prompt)
+        _v22m_toast("সখীর ছবি", out.get("message", "ছবির কাজ শেষ"))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------
+# ৩) Mini presence — live wallpaper-এর নিরাপদ বিকল্প
+# config: mini_presence_style (orb/face/wave), mini_presence_always
+# ---------------------------------------------------------------------
+
+def _v22m_mini_style(cfg=None):
+    cfg = _v22m_cfg() if cfg is None else cfg
+    style = str(cfg.get("mini_presence_style") or "orb").strip().lower()
+    return style if style in V22_MINI_STYLES else "orb"
+
+
+def v22_mini_status():
+    """Mini presence-এর বর্তমান অবস্থা + সৎ সীমার নোট।"""
+    cfg = _v22m_cfg()
+    style = _v22m_mini_style(cfg)
+    always = bool(cfg.get("mini_presence_always", False))
+    return {"ok": True, "style": style,
+            "style_label": V22_MINI_STYLE_LABELS[style],
+            "always": always,
+            "styles": [{"id": s, "label": V22_MINI_STYLE_LABELS[s]}
+                       for s in V22_MINI_STYLES],
+            "note": V22_MINI_NOTE,
+            "message": ("আমার ছোট্ট উপস্থিতি এখন %s %s, %s। %s"
+                        % (V22_MINI_STYLE_LABELS[style],
+                           _v22m_address(),
+                           "সবসময় দেখানোর কথা" if always
+                           else "দরকারে দেখা দেব",
+                           V22_MINI_NOTE))}
+
+
+def v22_mini_save(style=None, always=None):
+    """Mini presence style/always config-এ সেভ।"""
+    try:
+        cfg = _v22m_cfg()
+        if style is not None:
+            style = str(style).strip().lower()
+            if style not in V22_MINI_STYLES:
+                return {"ok": False, "style": _v22m_mini_style(cfg),
+                        "message": "style হতে হবে orb, face বা "
+                                   "wave %s — ওইটা বুঝলাম না, কিছু "
+                                   "বদলাইনি।" % _v22m_address()}
+            cfg["mini_presence_style"] = style
+        if always is not None:
+            if isinstance(always, str):
+                always = always.strip().lower() in (
+                    "1", "true", "yes", "হ্যাঁ", "চালু")
+            cfg["mini_presence_always"] = bool(always)
+        if not _v22m_save_cfg(cfg):
+            return {"ok": False, "style": _v22m_mini_style(),
+                    "message": "mini presence সেভ করতে পারলাম না %s।"
+                               % _v22m_address()}
+        status = v22_mini_status()
+        status["message"] = ("সেভ হলো %s — এখন থেকে %s। %s"
+                             % (_v22m_address(),
+                                status["style_label"], V22_MINI_NOTE))
+        return status
+    except Exception:
+        return {"ok": False, "style": "orb",
+                "message": "mini presence সেভ করতে গিয়ে সমস্যা হলো %s।"
+                           % _v22m_address()}
+
+
+# ---------------------------------------------------------------------
+# ৪) Voice Guardian enrollment UI-এর backend
+# বিদ্যমান guardian API-র উপর: _v2c_guardian_state / guardian_enroll /
+# guardian_toggle / guardian_check action। Default OFF, হালকা
+# পরীক্ষামূলক — MAYA-মানের নয়, সীমা সবসময় বাংলায় জানানো হয়।
+# ---------------------------------------------------------------------
+
+def v22_guardian_ui_status():
+    """Enrollment UI-এর অবস্থা: enrolled কিনা, samples, enabled।
+    গলার সংখ্যা (features) কখনো ফেরত দেওয়া হয় না।"""
+    enrolled = False
+    samples = 0
+    enabled = False
+    try:
+        state_fn = _v22m_g("_v2c_guardian_state")
+        if callable(state_fn):
+            state = state_fn() or {}
+            enrolled = bool(state.get("enrolled"))
+            samples = int(state.get("samples") or 0)
+            enabled = bool(state.get("enabled"))
+        else:
+            # বিদ্যমান state ফাংশন না থাকলে config + সেভ করা
+            # record থেকে শুধু সংখ্যা পড়ি (features ফেরত নয়)
+            cfg = _v22m_cfg()
+            enabled = bool(cfg.get("voice_guardian", False))
+            saved = load_json(DATA / "v2_guardian.json", {})
+            if isinstance(saved, dict):
+                feats = saved.get("features")
+                enrolled = isinstance(feats, list) and len(feats) >= 2
+                samples = int(saved.get("samples")
+                              or (1 if enrolled else 0))
+    except Exception:
+        enrolled, samples, enabled = False, 0, False
+    if enrolled and samples < 1:
+        samples = 1
+    if not enrolled:
+        samples = 0
+    if enrolled:
+        head = ("তোমার গলা চেনানো আছে %s (%sটা নমুনার গড়), "
+                "গার্ডিয়ান এখন %s।"
+                % (_v22m_address(), _v22m_bn(samples),
+                   "চালু" if enabled else "বন্ধ"))
+    else:
+        head = ("তোমার গলা এখনো চেনানো হয়নি %s, গার্ডিয়ান এখন "
+                "%s (default বন্ধ থাকে)।"
+                % (_v22m_address(),
+                   "চালু" if enabled else "বন্ধ"))
+    return {"ok": True, "enrolled": enrolled, "samples": samples,
+            "enabled": enabled, "default_off": True,
+            "limit": V22_GUARDIAN_LIMIT,
+            "message": head + "\n" + V22_GUARDIAN_LIMIT}
+
+
+# ---------------------------------------------------------------------
+# ৫) Settings HTML/JS — coordinator settings panel-এ বসাবে
+# HTML: settings-এর ভেতরে; JS: মূল <script>-এ api() helper-এর পরে।
+# সব id v22media prefix, কোনো বাইরের CDN নয়, সব action /api/v2 দিয়ে
+# (guardian_enroll/guardian_toggle/guardian_check বিদ্যমান action)।
+# ---------------------------------------------------------------------
+
+V22_MEDIA_SETTINGS_HTML = r"""
+<style>
+.v22media-box{margin-top:10px}
+.v22media-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.v22media-row input{flex:1}
+.v22media-preview{width:110px;height:110px;margin:8px auto;position:relative;display:flex;align-items:center;justify-content:center}
+.v22media-orb{width:84px;height:84px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffffff,#7cc4ff 45%,#2563eb 80%);box-shadow:0 0 28px rgba(80,160,255,.65);animation:v22mediaPulse 2.6s ease-in-out infinite;position:relative}
+.v22media-preview-face .v22media-orb{background:radial-gradient(circle at 35% 35%,#ffffff,#ffd6e8 45%,#f472b6 85%);box-shadow:0 0 28px rgba(244,114,182,.55)}
+.v22media-eye{position:absolute;top:32px;width:9px;height:13px;border-radius:50%;background:#1f2937;display:none}
+.v22media-eye-l{left:24px}.v22media-eye-r{right:24px}
+.v22media-mouth{position:absolute;left:50%;top:50px;width:26px;height:14px;margin-left:-13px;border-bottom:3px solid #1f2937;border-radius:50%;display:none}
+.v22media-preview-face .v22media-eye,.v22media-preview-face .v22media-mouth{display:block}
+.v22media-wave{display:none;align-items:center;gap:5px;height:84px}
+.v22media-wave span{display:block;width:9px;height:26px;border-radius:5px;background:linear-gradient(#7cc4ff,#2563eb);animation:v22mediaWave 1.1s ease-in-out infinite}
+.v22media-wave span:nth-child(2){animation-delay:.12s}.v22media-wave span:nth-child(3){animation-delay:.24s}
+.v22media-wave span:nth-child(4){animation-delay:.36s}.v22media-wave span:nth-child(5){animation-delay:.48s}
+.v22media-preview-wave .v22media-orb{display:none}
+.v22media-preview-wave .v22media-wave{display:flex}
+@keyframes v22mediaPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.09)}}
+@keyframes v22mediaWave{0%,100%{transform:scaleY(.55)}50%{transform:scaleY(1.9)}}
+</style>
+<div class="v22media-box" id="v22mediaBox">
+ <hr>
+ <div class="secttl">🎙️ v2.2 — লেকচার রেকর্ডার (শুধু লেখা থাকে)</div>
+ <div class="hint">অডিও ফাইল সেভ হয় না (privacy) — শুধু লেখা থাকে। লেখা বানাতে প্রতিটা chunk Gemini STT-তে পাঠানো হয়, তাই Gemini key আর ইন্টারনেট লাগবে। Key না থাকলে chunk লেখা হবে না; কয়টা হলো না সেই সংখ্যা গুনে রাখা হবে, কিন্তু ওই অংশের লেখা পরে আর পাওয়া যাবে না।</div>
+ <div class="v22media-row">
+  <input id="v22mediaLectureTitle" type="text" placeholder="লেকচারের বিষয়, যেমন: সন্ধি — স্বরসন্ধি">
+  <button id="v22mediaLectureStartBtn" onclick="v22mediaLectureStart()">লেকচার শুরু</button>
+  <button id="v22mediaLectureStopBtn" onclick="v22mediaLectureStop()">লেকচার শেষ ও সেভ</button>
+  <button onclick="v22mediaLectureList()">তালিকা</button>
+ </div>
+ <div id="v22mediaLectureMsg" class="statline" style="white-space:pre-wrap"></div>
+ <div id="v22mediaLectureListBox" class="statline" style="white-space:pre-wrap"></div>
+
+ <div class="secttl" style="margin-top:12px">🎨 ছবি বানানো (Gemini image model)</div>
+ <div class="hint">Default বন্ধ: image model বসানো নেই, model ID অনুমান করে চালু করা হয়নি। উদাহরণ হিসেবে পরিচিত নাম gemini-2.5-flash-image — তোমার key-তে চলবে কিনা যাচাই করে নিজে বসাও। ছবি বানালে prompt-টা Gemini-তে যায়; ব্যর্থ হলে prompt খসড়া সেভ থাকে।</div>
+ <div class="v22media-row">
+  <input id="v22mediaImageModel" type="text" placeholder="image model, যেমন: gemini-2.5-flash-image (উদাহরণ মাত্র)">
+  <button onclick="v22mediaImageModelSave()">model সেভ</button>
+ </div>
+ <div class="v22media-row">
+  <input id="v22mediaImagePrompt" type="text" placeholder="কী ছবি বানাবো? যেমন: বৃষ্টির দিনে গ্রামের পুকুরপাড়ে ছোট্ট নৌকা">
+  <button id="v22mediaImageBtn" onclick="v22mediaImageGenerate()">ছবি বানাও</button>
+ </div>
+ <div id="v22mediaImageMsg" class="statline" style="white-space:pre-wrap"></div>
+
+ <div class="secttl" style="margin-top:12px">✨ মিনি সখী (mini presence)</div>
+ <div class="hint">এটা live wallpaper নয় — desktop-এর পেছনে জোর করে বসানোর ঝুঁকির WorkerW পদ্ধতি ব্যবহার হয়নি, তাতে Windows-এর desktop ভেঙে যেতে পারে। তার বদলে app-এর ভেতরেই ছোট্ট animated উপস্থিতি, নিরাপদ আর মিষ্টি।</div>
+ <div id="v22mediaMiniPreview" class="v22media-preview v22media-preview-orb">
+  <div class="v22media-orb">
+   <span class="v22media-eye v22media-eye-l"></span>
+   <span class="v22media-eye v22media-eye-r"></span>
+   <span class="v22media-mouth"></span>
+  </div>
+  <div class="v22media-wave"><span></span><span></span><span></span><span></span><span></span></div>
+ </div>
+ <div class="v22media-row">
+  <select id="v22mediaMiniStyle" onchange="v22mediaMiniPreview()">
+   <option value="orb">গোল আলোর বল (orb)</option>
+   <option value="face">মিষ্টি মুখ (face)</option>
+   <option value="wave">ঢেউ (wave)</option>
+  </select>
+  <label><input type="checkbox" id="v22mediaMiniAlways"> সবসময় দেখাও</label>
+  <button onclick="v22mediaMiniSave()">সেভ</button>
+ </div>
+ <div id="v22mediaMiniMsg" class="statline" style="white-space:pre-wrap"></div>
+
+ <div class="secttl" style="margin-top:12px">🛡️ গলা চেনা (Voice Guardian, পরীক্ষামূলক)</div>
+ <div class="hint">হালকা পরীক্ষামূলক সুবিধা, নিরাপত্তা-ব্যবস্থা নয় — বড় মডেল ছাড়া শুধু গলার কিছু সংখ্যা (pitch/energy জাতীয় গড়) মিলিয়ে দেখা হয়, তাই ভুল হতেই পারে, আর এটা MAYA-মানের গলা-চেনা নয়। Default বন্ধ (OFF)। আসল অডিও সেভ হয় না, শুধু কয়েকটা সংখ্যা থাকে। টাইপ করা chat কখনো আটকায় না।</div>
+ <div id="v22mediaGuardianMsg" class="statline" style="white-space:pre-wrap"></div>
+ <div class="v22media-row">
+  <button id="v22mediaGuardianEnrollBtn" onclick="v22mediaGuardianEnroll()">🎤 আমার গলা চিনে রাখো (৩ সেকেন্ড বলো)</button>
+  <button onclick="v22mediaGuardianCheck()">গলা মিলিয়ে দেখো</button>
+  <button id="v22mediaGuardianToggleBtn" onclick="v22mediaGuardianToggle()">চালু/বন্ধ</button>
+  <button onclick="v22mediaGuardianStatus()">অবস্থা</button>
+ </div>
+ <label class="hint"><input type="checkbox" id="v22mediaGuardianReplace"> আগের নমুনা মুছে একদম নতুন করে চেনাও (শুধু এই ঘরে টিক দিলেই মুছবে)</label>
+</div>
+"""
+
+V22_MEDIA_SETTINGS_JS = r"""
+/* v2.2 media settings — সব action /api/v2 দিয়ে, id v22media prefix।
+   guardian_enroll/guardian_toggle/guardian_check বিদ্যমান action। */
+function v22mediaEl(id){return document.getElementById(id)}
+function v22mediaMsg(id,text){var el=v22mediaEl(id);if(el)el.textContent=text||''}
+async function v22mediaApi(action,data){
+ if(typeof api==='function'){return await api('/api/v2',{action:action,data:data||{}})}
+ var pin='';try{pin=localStorage.getItem('sokhi_pin')||''}catch(e){}
+ var r=await fetch('/api/v2',{method:'POST',headers:{'Content-Type':'application/json','X-PIN':pin},body:JSON.stringify({action:action,data:data||{}})});
+ return await r.json();
+}
+async function v22mediaLoad(){
+ try{var m=await v22mediaApi('mini_status',{});
+  if(m&&m.style){v22mediaEl('v22mediaMiniStyle').value=m.style;v22mediaEl('v22mediaMiniAlways').checked=!!m.always;v22mediaMiniPreview()}
+ }catch(e){}
+ v22mediaGuardianStatus();
+ v22mediaLectureList();
+}
+/* ---------- লেকচার: ২৫ সেকেন্ডের segment ধরে chunk পাঠানো ---------- */
+var v22mediaLec={on:false,rec:null,stream:null,chunks:[],mime:'',timer:0,finalResolve:null};
+function v22mediaLecMime(){
+ var cands=['audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus','audio/mp4','audio/ogg'];
+ for(var k=0;k<cands.length;k++){try{if(window.MediaRecorder&&MediaRecorder.isTypeSupported(cands[k]))return cands[k]}catch(e){}}
+ return '';
+}
+async function v22mediaLectureStart(){
+ var title=(v22mediaEl('v22mediaLectureTitle').value||'').trim();
+ var r=null;
+ try{r=await v22mediaApi('lecture_start',{title:title})}catch(e){}
+ if(!r||!r.ok){v22mediaMsg('v22mediaLectureMsg',(r&&r.message)||'লেকচার শুরু করা গেল না।');return}
+ v22mediaMsg('v22mediaLectureMsg',r.message+'\n🎙️ মাইক চালু করছি…');
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia||!window.MediaRecorder){
+  v22mediaMsg('v22mediaLectureMsg',r.message+'\n⚠️ এই উইন্ডোতে রেকর্ডার পাওয়া যাচ্ছে না — Chrome browser-এ খুলে চেষ্টা করো। Session চালু আছে, “লেকচার শেষ” বললে হিসাবসহ সেভ হবে।');
+  return;
+ }
+ try{v22mediaLec.stream=await navigator.mediaDevices.getUserMedia({audio:true})}
+ catch(e){v22mediaMsg('v22mediaLectureMsg',r.message+'\n⚠️ মাইকের অনুমতি পাইনি — Windows Settings → Privacy → Microphone দেখো। Session চালু আছে।');return}
+ v22mediaLec.on=true;
+ v22mediaLecSegment();
+}
+function v22mediaLecSegment(){
+ if(!v22mediaLec.on||!v22mediaLec.stream)return;
+ var mime=v22mediaLecMime();
+ var rec=null;
+ try{rec=mime?new MediaRecorder(v22mediaLec.stream,{mimeType:mime}):new MediaRecorder(v22mediaLec.stream)}
+ catch(e){try{rec=new MediaRecorder(v22mediaLec.stream)}catch(e2){v22mediaMsg('v22mediaLectureMsg','রেকর্ডার চালু করা গেল না।');return}}
+ v22mediaLec.rec=rec;v22mediaLec.chunks=[];v22mediaLec.mime=(rec.mimeType||mime||'audio/webm').split(';')[0];
+ rec.ondataavailable=function(ev){if(ev.data&&ev.data.size)v22mediaLec.chunks.push(ev.data)};
+ rec.onstop=function(){v22mediaLecSend()};
+ try{rec.start(250)}catch(e){v22mediaMsg('v22mediaLectureMsg','রেকর্ড শুরু করা গেল না।');return}
+ v22mediaMsg('v22mediaLectureMsg','🎙️ লেকচার রেকর্ড হচ্ছে… প্রতি ২৫ সেকেন্ডে লেখা জমা হচ্ছে। শেষ হলে “লেকচার শেষ ও সেভ” চাপো।');
+ v22mediaLec.timer=setTimeout(function(){
+  try{if(v22mediaLec.rec&&v22mediaLec.rec.state!=='inactive')v22mediaLec.rec.stop()}catch(e){}
+ },25000);
+}
+function v22mediaLecSend(){
+ if(v22mediaLec.timer){clearTimeout(v22mediaLec.timer);v22mediaLec.timer=0}
+ var blob=new Blob(v22mediaLec.chunks,{type:v22mediaLec.mime||'audio/webm'});
+ var mime=v22mediaLec.mime||'audio/webm';
+ v22mediaLec.chunks=[];v22mediaLec.rec=null;
+ var done=function(){
+  if(v22mediaLec.finalResolve){var f=v22mediaLec.finalResolve;v22mediaLec.finalResolve=null;f()}
+  else if(v22mediaLec.on){v22mediaLecSegment()}
+ };
+ if(!blob.size){done();return}
+ var rd=new FileReader();
+ rd.onload=async function(){
+  var s=String(rd.result||'');var i=s.indexOf(',');
+  var b64=i>=0?s.slice(i+1):s;
+  try{
+   var r=await v22mediaApi('lecture_chunk',{audio:b64,mime:mime});
+   if(r&&r.ok){v22mediaMsg('v22mediaLectureMsg','🎙️ রেকর্ড হচ্ছে… '+r.message)}
+   else{v22mediaMsg('v22mediaLectureMsg','⚠️ '+((r&&r.message)||'chunk লেখা হলো না।'))}
+  }catch(e){v22mediaMsg('v22mediaLectureMsg','⚠️ chunk পাঠানো গেল না — Sokhi চালু আছে কিনা দেখো।')}
+  done();
+ };
+ rd.onerror=function(){done()};
+ rd.readAsDataURL(blob);
+}
+async function v22mediaLectureStop(){
+ v22mediaLec.on=false;
+ if(v22mediaLec.rec&&v22mediaLec.rec.state!=='inactive'){
+  v22mediaMsg('v22mediaLectureMsg','শেষ chunk-টা পাঠিয়ে সেভ করছি…');
+  await new Promise(function(resolve){
+   v22mediaLec.finalResolve=resolve;
+   try{v22mediaLec.rec.stop()}catch(e){resolve()}
+   setTimeout(resolve,20000);
+  });
+ }
+ if(v22mediaLec.stream){try{v22mediaLec.stream.getTracks().forEach(function(t){t.stop()})}catch(e){}v22mediaLec.stream=null}
+ var r=null;
+ try{r=await v22mediaApi('lecture_stop',{})}catch(e){}
+ v22mediaMsg('v22mediaLectureMsg',(r&&r.message)||'লেকচার শেষ করা গেল না।');
+ v22mediaLectureList();
+}
+async function v22mediaLectureList(){
+ try{
+  var r=await v22mediaApi('lecture_list',{});
+  var items=(r&&r.lectures)||[];
+  if(!items.length){v22mediaMsg('v22mediaLectureListBox','এখনো কোনো লেকচার সেভ হয়নি।');return}
+  var lines=items.map(function(x,i){return (i+1)+'. '+x.title+' ('+(x.modified||'')+') — '+x.name});
+  v22mediaMsg('v22mediaLectureListBox','সেভ করা লেকচার:\n'+lines.join('\n'));
+ }catch(e){}
+}
+/* ---------- ছবি ---------- */
+async function v22mediaImageModelSave(){
+ var model=(v22mediaEl('v22mediaImageModel').value||'').trim();
+ var r=null;
+ try{r=await v22mediaApi('image_model_save',{model:model})}catch(e){}
+ v22mediaMsg('v22mediaImageMsg',(r&&r.message)||'model সেভ করা গেল না।');
+}
+async function v22mediaImageGenerate(){
+ var prompt=(v22mediaEl('v22mediaImagePrompt').value||'').trim();
+ if(!prompt){v22mediaMsg('v22mediaImageMsg','কী ছবি বানাবো লেখো আগে।');return}
+ var btn=v22mediaEl('v22mediaImageBtn');if(btn)btn.disabled=true;
+ v22mediaMsg('v22mediaImageMsg','🎨 ছবি বানাচ্ছি… একটু সময় লাগতে পারে।');
+ var r=null;
+ try{r=await v22mediaApi('image_generate',{prompt:prompt})}catch(e){}
+ if(btn)btn.disabled=false;
+ v22mediaMsg('v22mediaImageMsg',(r&&r.message)||'ছবি বানানো গেল না।');
+}
+/* ---------- মিনি সখী ---------- */
+function v22mediaMiniPreview(){
+ var sel=v22mediaEl('v22mediaMiniStyle');var box=v22mediaEl('v22mediaMiniPreview');
+ if(!sel||!box)return;
+ box.className='v22media-preview v22media-preview-'+sel.value;
+}
+async function v22mediaMiniSave(){
+ var r=null;
+ try{r=await v22mediaApi('mini_save',{style:v22mediaEl('v22mediaMiniStyle').value,always:v22mediaEl('v22mediaMiniAlways').checked})}catch(e){}
+ v22mediaMsg('v22mediaMiniMsg',(r&&r.message)||'সেভ করা গেল না।');
+}
+/* ---------- Voice Guardian: WebAudio pitch/energy গড় ----------
+   বিদ্যমান পেজে feature বের করার JS ছিল না, তাই এখানে সহজ
+   WebAudio পদ্ধতি: ৩ সেকেন্ড শুনে pitch (autocorrelation), energy
+   (RMS), spectral centroid আর zero-crossing-এর গড়/ছড়ানো —
+   মোট ৮টা সংখ্যা। প্রতিবার একই পদ্ধতি, তাই enroll/check মেলে।
+   আসল অডিও কোথাও পাঠানো/সেভ হয় না, শুধু এই ৮টা সংখ্যা যায়। */
+function v22mediaPitch(buf,sampleRate){
+ var rms=0,i;
+ for(i=0;i<buf.length;i++)rms+=buf[i]*buf[i];
+ rms=Math.sqrt(rms/buf.length);
+ if(rms<0.01)return -1;
+ var minLag=Math.floor(sampleRate/400),maxLag=Math.floor(sampleRate/60);
+ var bestLag=-1,bestCorr=0;
+ for(var lag=minLag;lag<=maxLag;lag++){
+  var corr=0;
+  for(i=0;i<buf.length-lag;i++)corr+=buf[i]*buf[i+lag];
+  corr=corr/(buf.length-lag);
+  if(corr>bestCorr){bestCorr=corr;bestLag=lag}
+ }
+ if(bestLag<=0||bestCorr<0.3*rms*rms)return -1;
+ return sampleRate/bestLag;
+}
+function v22mediaMean(a){if(!a.length)return 0;var s=0;for(var i=0;i<a.length;i++)s+=a[i];return s/a.length}
+function v22mediaStd(a,m){if(a.length<2)return 0;var s=0;for(var i=0;i<a.length;i++){var d=a[i]-m;s+=d*d}return Math.sqrt(s/a.length)}
+async function v22mediaVoiceFeatures(seconds){
+ seconds=seconds||3;
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('মাইক পাওয়া যাচ্ছে না — Chrome-এ খুলে চেষ্টা করো।');
+ var stream=await navigator.mediaDevices.getUserMedia({audio:true});
+ try{
+  var AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC)throw new Error('এই উইন্ডোতে WebAudio নেই — Chrome-এ খুলে চেষ্টা করো।');
+  var ctx=new AC();
+  var src=ctx.createMediaStreamSource(stream);
+  var an=ctx.createAnalyser();an.fftSize=2048;src.connect(an);
+  var td=new Float32Array(an.fftSize);
+  var bd=new Uint8Array(an.fftSize);
+  var fd=new Uint8Array(an.frequencyBinCount);
+  var pitches=[],energies=[],cents=[],zcrs=[],frames=0,voiced=0;
+  var t0=Date.now();
+  while(Date.now()-t0<seconds*1000){
+   if(an.getFloatTimeDomainData){an.getFloatTimeDomainData(td)}
+   else{an.getByteTimeDomainData(bd);for(var j=0;j<bd.length;j++)td[j]=(bd[j]-128)/128}
+   an.getByteFrequencyData(fd);
+   var sum=0,zc=0,i;
+   for(i=0;i<td.length;i++){sum+=td[i]*td[i];if(i>0&&(td[i]>=0)!==(td[i-1]>=0))zc++}
+   var rms=Math.sqrt(sum/td.length);
+   energies.push(rms);zcrs.push(zc/td.length);
+   var num=0,den=0;
+   for(var k=1;k<fd.length;k++){var f=k*ctx.sampleRate/an.fftSize;num+=f*fd[k];den+=fd[k]}
+   cents.push(den?num/den:0);
+   var p=v22mediaPitch(td,ctx.sampleRate);
+   frames++;
+   if(p>0&&rms>0.01){pitches.push(p);voiced++}
+   await new Promise(function(r){setTimeout(r,90)});
+  }
+  try{ctx.close()}catch(e){}
+  if(!pitches.length)throw new Error('গলা ঠিক শোনা যায়নি — শান্ত জায়গায় মাইকের কাছে থেকে স্বাভাবিক গলায় বলো।');
+  var pm=v22mediaMean(pitches),em=v22mediaMean(energies),cm=v22mediaMean(cents),zm=v22mediaMean(zcrs);
+  return [pm/100,v22mediaStd(pitches,pm)/100,em*10,v22mediaStd(energies,em)*10,
+          cm/1000,v22mediaStd(cents,cm)/1000,zm*10,frames?voiced/frames:0];
+ }finally{
+  try{stream.getTracks().forEach(function(t){t.stop()})}catch(e){}
+ }
+}
+async function v22mediaGuardianStatus(){
+ try{
+  var r=await v22mediaApi('guardian_ui_status',{});
+  if(r)v22mediaMsg('v22mediaGuardianMsg',r.message||'');
+  return r;
+ }catch(e){return null}
+}
+async function v22mediaGuardianEnroll(){
+ var btn=v22mediaEl('v22mediaGuardianEnrollBtn');if(btn)btn.disabled=true;
+ v22mediaMsg('v22mediaGuardianMsg','🎤 শুনছি… ৩ সেকেন্ড স্বাভাবিক গলায় কিছু বলো (যেমন: আসসালামু আলাইকুম, আমি বলছি)।');
+ try{
+  var features=await v22mediaVoiceFeatures(3);
+  var replace=!!(v22mediaEl('v22mediaGuardianReplace')&&v22mediaEl('v22mediaGuardianReplace').checked);
+  var r=await v22mediaApi('guardian_enroll',{features:features,replace:replace});
+  v22mediaMsg('v22mediaGuardianMsg',(r&&r.message)||'গলা চেনানো গেল না — আবার চেষ্টা করো।');
+ }catch(e){
+  v22mediaMsg('v22mediaGuardianMsg','⚠️ '+((e&&e.message)||'মাইকের অনুমতি পাইনি — Windows Settings → Privacy → Microphone দেখো।'));
+ }
+ if(btn)btn.disabled=false;
+}
+async function v22mediaGuardianCheck(){
+ v22mediaMsg('v22mediaGuardianMsg','🎤 শুনছি… ৩ সেকেন্ড বলো, মিলিয়ে দেখছি।');
+ try{
+  var features=await v22mediaVoiceFeatures(3);
+  var r=await v22mediaApi('guardian_check',{features:features});
+  v22mediaMsg('v22mediaGuardianMsg',(r&&r.message)||'মেলানো গেল না।');
+ }catch(e){
+  v22mediaMsg('v22mediaGuardianMsg','⚠️ '+((e&&e.message)||'মাইকের অনুমতি পাইনি।'));
+ }
+}
+async function v22mediaGuardianToggle(){
+ var st=await v22mediaGuardianStatus();
+ var next=!(st&&st.enabled);
+ var r=null;
+ try{r=await v22mediaApi('guardian_toggle',{enabled:next})}catch(e){}
+ v22mediaMsg('v22mediaGuardianMsg',(r&&r.message)||'গার্ডিয়ান বদলানো গেল না।');
+}
+setTimeout(function(){try{v22mediaLoad()}catch(e){}},1500);
+"""
+
+
+# ---------------------------------------------------------------------
+# Entry point — chat trigger
+# ---------------------------------------------------------------------
+
+_V22M_LECTURE_START_RE = re.compile(
+    r"^লেকচার\s*শুরু(?:\s*করো)?\s*[:：\-]?\s*(.*)$", re.S)
+_V22M_IMAGE_RE = re.compile(
+    r"^(?:ছবি\s*(?:বানাও|তৈরি\s*করো|আঁকো)|image\s*বানাও)"
+    r"\s*[:：\-]?\s*(.*)$", re.S | re.I)
+
+
+def v22_handle_c(text, low):
+    """শুধু স্পষ্ট phrase-এ উত্তর; বাকি সবসময় None (অন্য handler চলবে)।
+    কমান্ড: লেকচার শুরু/শেষ/তালিকা, ছবি বানাও: …, গলা চেনা অবস্থা।"""
+    try:
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        lowered = str(low or raw).strip().lower()
+
+        # গলা চেনা অবস্থা (guardian-এর সাধারণ কমান্ড বিদ্যমান handler-এর)
+        if raw.startswith("গলা চেনা অবস্থা") \
+                or raw.startswith("গলা চেনানো আছে") \
+                or "গলা চেনা অবস্থা" in raw:
+            return v22_guardian_ui_status()["message"]
+
+        # লেকচার তালিকা / অবস্থা (শুরু/শেষের আগে, যাতে গুলিয়ে না যায়)
+        if raw.startswith("লেকচার তালিকা") \
+                or raw.startswith("লেকচারগুলো দেখাও") \
+                or raw.startswith("লেকচার দেখাও"):
+            return _v22m_lecture_list_text()
+        if raw.startswith("লেকচার অবস্থা"):
+            return v22_lecture_status()["message"]
+
+        # লেকচার শেষ
+        if raw.startswith("লেকচার শেষ") or raw.startswith("লেকচার বন্ধ") \
+                or raw.startswith("লেকচার থামাও"):
+            return v22_lecture_stop()["message"]
+
+        # লেকচার শুরু [: বিষয়]
+        m = _V22M_LECTURE_START_RE.match(raw)
+        if m:
+            return v22_lecture_start(m.group(1))["message"]
+
+        # ছবি বানাও: …
+        m = _V22M_IMAGE_RE.match(raw)
+        if m:
+            prompt = _v22m_clean(m.group(1))
+            if not prompt:
+                return ("কী ছবি বানাবো বলো %s — যেমন: “ছবি বানাও: "
+                        "বৃষ্টির দিনে গ্রামের পুকুরপাড়ে ছোট্ট নৌকা”।"
+                        % _v22m_address())
+            cfg = _v22m_cfg()
+            model = _v22m_image_model(cfg)
+            key_set = bool(str(cfg.get("gemini_api_key")
+                               or "").strip())
+            if not model or not key_set or not _v22m_valid_model(model):
+                # দ্রুত honest fallback + খসড়া সেভ, thread লাগে না
+                return v22_image_generate(prompt)["message"]
+            try:
+                th = threading.Thread(
+                    target=_v22m_image_generate_bg, args=(prompt,),
+                    daemon=True)
+                th.start()
+            except Exception:
+                return v22_image_generate(prompt)["message"]
+            return ("ছবিটা বানাচ্ছি %s: “%s” — হয়ে গেলে জানিয়ে "
+                    "দেব, ফাইলটা data/images ফোল্ডারে থাকবে।"
+                    % (_v22m_address(), _v22m_truncate(prompt, 80)))
+
+        return None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------
+# Entry point — API
+# ---------------------------------------------------------------------
+
+def v22_api_c(action, data):
+    """lecture_*/image_*/mini_*/guardian_ui_status action;
+    অজানা action-এ None।"""
+    try:
+        action = str(action or "").strip()
+        payload = data if isinstance(data, dict) else {}
+        if isinstance(payload.get("data"), dict) and not any(
+                k in payload for k in
+                ("title", "audio", "audio_b64", "mime", "text",
+                 "prompt", "model", "image_model", "style", "always")):
+            payload = payload["data"]
+
+        if action == "lecture_start":
+            return v22_lecture_start(payload.get("title", ""))
+        if action == "lecture_chunk":
+            audio = payload.get("audio")
+            if audio is None:
+                audio = payload.get("audio_b64")
+            if audio is None:
+                audio = payload.get("data")
+            return v22_lecture_chunk(
+                audio if isinstance(audio, str) else "",
+                mime=payload.get("mime"),
+                text=payload.get("text"))
+        if action == "lecture_stop":
+            return v22_lecture_stop()
+        if action == "lecture_list":
+            items = v22_lecture_list(payload.get("limit")
+                                     or V22_LECTURE_LIST_MAX)
+            return {"ok": True, "lectures": items,
+                    "active": v22_lecture_status()["active"],
+                    "message": _v22m_lecture_list_text()}
+        if action == "image_generate":
+            return v22_image_generate(payload.get("prompt", ""))
+        if action == "image_model_save":
+            model = payload.get("model")
+            if model is None:
+                model = payload.get("image_model", "")
+            return v22_image_model_save(model)
+        if action == "mini_status":
+            return v22_mini_status()
+        if action == "mini_save":
+            return v22_mini_save(style=payload.get("style"),
+                                 always=payload.get("always"))
+        if action == "guardian_ui_status":
+            return v22_guardian_ui_status()
+        return None
+    except Exception:
+        return {"ok": False,
+                "message": "কাজটা করতে গিয়ে সমস্যা হলো %s।"
+                           % _v22m_address()}
+
+
 HTML = r"""<!DOCTYPE html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -20215,6 +24257,100 @@ body.guest #pane-memory,body.guest #convowrap,body.guest #rightcol{display:none!
   <div style="display:flex;gap:6px"><input id="ytkey" type="password" placeholder="YouTube Data API key (ফ্রি, চ্যাটে পাঠাবে না)" style="flex:1"><button onclick="api('/api/settings',{youtube_api_key:document.getElementById('ytkey').value}).then(function(){document.getElementById('ytkey').value='';alert('সেভ হয়েছে')})">সেভ</button></div>
   <div class="hint">টাইপিং গতি মাপতে <a href="/typing" target="_blank">/typing পেজ</a> খোলো।</div>
   <hr>
+  <div class="secttl">📚 রিপো লাইব্রেরি — কোন ধারণা কোথা থেকে শিখলাম</div>
+  <button onclick="v22RepoLib()">লাইব্রেরি দেখাও</button>
+  <div id="v22repolib" class="statline" style="white-space:normal"></div>
+  <div class="secttl" style="margin-top:10px">🔗 n8n bridge (নিজের n8n থাকলে)</div>
+  <input id="v22n8nurl" type="text" placeholder="http://127.0.0.1:5678/webhook/..." style="width:100%;margin-bottom:6px">
+  <div style="display:flex;gap:6px"><input id="v22n8ntoken" type="password" placeholder="bridge token (চ্যাটে নয়)" style="flex:1"><label><input type="checkbox" id="v22n8nenabled"> চালু</label><button onclick="v22N8nSave()">সেভ</button><button onclick="v22N8nStatus()">অবস্থা</button></div>
+  <div style="display:flex;gap:6px;margin-top:6px"><button onclick="v22N8nTemplates()">টেমপ্লেট বানাও</button><button onclick="v22N8nGuide()">সহজ গাইড</button></div>
+  <div id="v22n8nmsg" class="statline" style="white-space:pre-wrap"></div>
+  <div class="secttl" style="margin-top:10px">🚨 জরুরি ডাক (আসল ফোন কল নয় — toast + গলা + Telegram)</div>
+  <div style="display:flex;gap:6px"><label><input type="checkbox" id="v22alertenabled" checked> চালু</label><button onclick="v22AlertSave()">সেভ</button><button onclick="v22AlertTest()">টেস্ট ডাক</button></div>
+  <div id="v22alertmsg" class="statline"></div>
+  <div class="secttl" style="margin-top:10px">🛡️ নিরাপত্তা যাচাই</div>
+  <button onclick="v22Security()">যাচাই করো</button>
+  <div id="v22secmsg" class="statline" style="white-space:pre-wrap"></div>
+
+<style>
+.v22media-box{margin-top:10px}
+.v22media-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.v22media-row input{flex:1}
+.v22media-preview{width:110px;height:110px;margin:8px auto;position:relative;display:flex;align-items:center;justify-content:center}
+.v22media-orb{width:84px;height:84px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffffff,#7cc4ff 45%,#2563eb 80%);box-shadow:0 0 28px rgba(80,160,255,.65);animation:v22mediaPulse 2.6s ease-in-out infinite;position:relative}
+.v22media-preview-face .v22media-orb{background:radial-gradient(circle at 35% 35%,#ffffff,#ffd6e8 45%,#f472b6 85%);box-shadow:0 0 28px rgba(244,114,182,.55)}
+.v22media-eye{position:absolute;top:32px;width:9px;height:13px;border-radius:50%;background:#1f2937;display:none}
+.v22media-eye-l{left:24px}.v22media-eye-r{right:24px}
+.v22media-mouth{position:absolute;left:50%;top:50px;width:26px;height:14px;margin-left:-13px;border-bottom:3px solid #1f2937;border-radius:50%;display:none}
+.v22media-preview-face .v22media-eye,.v22media-preview-face .v22media-mouth{display:block}
+.v22media-wave{display:none;align-items:center;gap:5px;height:84px}
+.v22media-wave span{display:block;width:9px;height:26px;border-radius:5px;background:linear-gradient(#7cc4ff,#2563eb);animation:v22mediaWave 1.1s ease-in-out infinite}
+.v22media-wave span:nth-child(2){animation-delay:.12s}.v22media-wave span:nth-child(3){animation-delay:.24s}
+.v22media-wave span:nth-child(4){animation-delay:.36s}.v22media-wave span:nth-child(5){animation-delay:.48s}
+.v22media-preview-wave .v22media-orb{display:none}
+.v22media-preview-wave .v22media-wave{display:flex}
+@keyframes v22mediaPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.09)}}
+@keyframes v22mediaWave{0%,100%{transform:scaleY(.55)}50%{transform:scaleY(1.9)}}
+</style>
+<div class="v22media-box" id="v22mediaBox">
+ <hr>
+ <div class="secttl">🎙️ v2.2 — লেকচার রেকর্ডার (শুধু লেখা থাকে)</div>
+ <div class="hint">অডিও ফাইল সেভ হয় না (privacy) — শুধু লেখা থাকে। লেখা বানাতে প্রতিটা chunk Gemini STT-তে পাঠানো হয়, তাই Gemini key আর ইন্টারনেট লাগবে। Key না থাকলে chunk লেখা হবে না; কয়টা হলো না সেই সংখ্যা গুনে রাখা হবে, কিন্তু ওই অংশের লেখা পরে আর পাওয়া যাবে না।</div>
+ <div class="v22media-row">
+  <input id="v22mediaLectureTitle" type="text" placeholder="লেকচারের বিষয়, যেমন: সন্ধি — স্বরসন্ধি">
+  <button id="v22mediaLectureStartBtn" onclick="v22mediaLectureStart()">লেকচার শুরু</button>
+  <button id="v22mediaLectureStopBtn" onclick="v22mediaLectureStop()">লেকচার শেষ ও সেভ</button>
+  <button onclick="v22mediaLectureList()">তালিকা</button>
+ </div>
+ <div id="v22mediaLectureMsg" class="statline" style="white-space:pre-wrap"></div>
+ <div id="v22mediaLectureListBox" class="statline" style="white-space:pre-wrap"></div>
+
+ <div class="secttl" style="margin-top:12px">🎨 ছবি বানানো (Gemini image model)</div>
+ <div class="hint">Default বন্ধ: image model বসানো নেই, model ID অনুমান করে চালু করা হয়নি। উদাহরণ হিসেবে পরিচিত নাম gemini-2.5-flash-image — তোমার key-তে চলবে কিনা যাচাই করে নিজে বসাও। ছবি বানালে prompt-টা Gemini-তে যায়; ব্যর্থ হলে prompt খসড়া সেভ থাকে।</div>
+ <div class="v22media-row">
+  <input id="v22mediaImageModel" type="text" placeholder="image model, যেমন: gemini-2.5-flash-image (উদাহরণ মাত্র)">
+  <button onclick="v22mediaImageModelSave()">model সেভ</button>
+ </div>
+ <div class="v22media-row">
+  <input id="v22mediaImagePrompt" type="text" placeholder="কী ছবি বানাবো? যেমন: বৃষ্টির দিনে গ্রামের পুকুরপাড়ে ছোট্ট নৌকা">
+  <button id="v22mediaImageBtn" onclick="v22mediaImageGenerate()">ছবি বানাও</button>
+ </div>
+ <div id="v22mediaImageMsg" class="statline" style="white-space:pre-wrap"></div>
+
+ <div class="secttl" style="margin-top:12px">✨ মিনি সখী (mini presence)</div>
+ <div class="hint">এটা live wallpaper নয় — desktop-এর পেছনে জোর করে বসানোর ঝুঁকির WorkerW পদ্ধতি ব্যবহার হয়নি, তাতে Windows-এর desktop ভেঙে যেতে পারে। তার বদলে app-এর ভেতরেই ছোট্ট animated উপস্থিতি, নিরাপদ আর মিষ্টি।</div>
+ <div id="v22mediaMiniPreview" class="v22media-preview v22media-preview-orb">
+  <div class="v22media-orb">
+   <span class="v22media-eye v22media-eye-l"></span>
+   <span class="v22media-eye v22media-eye-r"></span>
+   <span class="v22media-mouth"></span>
+  </div>
+  <div class="v22media-wave"><span></span><span></span><span></span><span></span><span></span></div>
+ </div>
+ <div class="v22media-row">
+  <select id="v22mediaMiniStyle" onchange="v22mediaMiniPreview()">
+   <option value="orb">গোল আলোর বল (orb)</option>
+   <option value="face">মিষ্টি মুখ (face)</option>
+   <option value="wave">ঢেউ (wave)</option>
+  </select>
+  <label><input type="checkbox" id="v22mediaMiniAlways"> সবসময় দেখাও</label>
+  <button onclick="v22mediaMiniSave()">সেভ</button>
+ </div>
+ <div id="v22mediaMiniMsg" class="statline" style="white-space:pre-wrap"></div>
+
+ <div class="secttl" style="margin-top:12px">🛡️ গলা চেনা (Voice Guardian, পরীক্ষামূলক)</div>
+ <div class="hint">হালকা পরীক্ষামূলক সুবিধা, নিরাপত্তা-ব্যবস্থা নয় — বড় মডেল ছাড়া শুধু গলার কিছু সংখ্যা (pitch/energy জাতীয় গড়) মিলিয়ে দেখা হয়, তাই ভুল হতেই পারে, আর এটা MAYA-মানের গলা-চেনা নয়। Default বন্ধ (OFF)। আসল অডিও সেভ হয় না, শুধু কয়েকটা সংখ্যা থাকে। টাইপ করা chat কখনো আটকায় না।</div>
+ <div id="v22mediaGuardianMsg" class="statline" style="white-space:pre-wrap"></div>
+ <div class="v22media-row">
+  <button id="v22mediaGuardianEnrollBtn" onclick="v22mediaGuardianEnroll()">🎤 আমার গলা চিনে রাখো (৩ সেকেন্ড বলো)</button>
+  <button onclick="v22mediaGuardianCheck()">গলা মিলিয়ে দেখো</button>
+  <button id="v22mediaGuardianToggleBtn" onclick="v22mediaGuardianToggle()">চালু/বন্ধ</button>
+  <button onclick="v22mediaGuardianStatus()">অবস্থা</button>
+ </div>
+ <label class="hint"><input type="checkbox" id="v22mediaGuardianReplace"> আগের নমুনা মুছে একদম নতুন করে চেনাও (শুধু এই ঘরে টিক দিলেই মুছবে)</label>
+</div>
+
+  <hr>
   <div class="secttl">🧠 v2.1 — আমার brain.md (নিয়মের ফাইল)</div>
   <textarea id="braintext" rows="6" style="width:100%" placeholder="brain.md-এর নিয়ম এখানে লেখো"></textarea>
   <div style="display:flex;gap:6px;flex-wrap:wrap"><button onclick="v21BrainLoad()">brain আনো</button><button onclick="v21BrainSave()">brain সেভ করো</button><button onclick="v21BrainHistory()">ইতিহাস দেখো</button></div>
@@ -20303,6 +24439,7 @@ body.guest #pane-memory,body.guest #convowrap,body.guest #rightcol{display:none!
  <input id="pin" inputmode="numeric" placeholder="PIN" style="width:140px;text-align:center">
  <button onclick="savePin()">ঢোকো</button></div>
 
+<div id="v22loading" style="padding:28px;text-align:center;font-size:17px">🌸 Sokhi আসছে গো, এক মুহূর্ত…</div>
 <div id="main" style="display:none">
 <div id="layout">
 
@@ -20997,6 +25134,250 @@ async function v21Workflow(){const t=document.getElementById('wftopic').value;co
 async function v21TgSave(){const body={telegram_enabled:document.getElementById('tgenabled').checked};const tk=document.getElementById('tgtoken').value.trim();const ch=document.getElementById('tgchat').value.trim();if(tk)body.telegram_bot_token=tk;if(ch)body.telegram_chat_id=ch;try{const r=await api('/api/settings',body);document.getElementById('tgtoken').value='';document.getElementById('tgmsg').textContent=r.message||(r.ok?'সেভ হয়েছে':'সেভ হয়নি')}catch(e){document.getElementById('tgmsg').textContent='সেভ হয়নি'}}
 async function v21TgStatus(){try{const r=await api('/api/v2',{action:'telegram_status',data:{}});document.getElementById('tgmsg').textContent=r.message||JSON.stringify(r)}catch(e){}}
 async function v21SchedLoad(){try{const r=await api('/api/v2',{action:'scheduled_list',data:{}});const box=document.getElementById('schedlist');box.textContent='';(r.tasks||r.scheduled||[]).forEach(function(t){const row=document.createElement('div');const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!t.enabled;cb.onchange=function(){api('/api/v2',{action:'scheduled_toggle',data:{id:t.id,enabled:cb.checked}})};row.appendChild(cb);row.appendChild(document.createTextNode(' '+(t.label||t.id)+' — '+(t.time||'')+(t.last_run?(' · শেষ: '+t.last_run):'')));box.appendChild(row)})}catch(e){}}
+
+async function v22RepoLib(){try{const r=await api('/api/v2',{action:'repo_library',data:{}});document.getElementById('v22repolib').innerHTML=r.html||(''+(r.text||r.message||''))}catch(e){document.getElementById('v22repolib').textContent='লাইব্রেরি আনা গেল না গো'}}
+async function v22N8nSave(){const body={n8n_enabled:document.getElementById('v22n8nenabled').checked};const u=document.getElementById('v22n8nurl').value.trim();const t=document.getElementById('v22n8ntoken').value.trim();if(u)body.n8n_webhook_url=u;if(t)body.n8n_bridge_token=t;try{const r=await api('/api/v2',{action:'n8n_save',data:body});document.getElementById('v22n8ntoken').value='';document.getElementById('v22n8nmsg').textContent=r.message||(r.ok?'সেভ হয়েছে':'সেভ হয়নি')}catch(e){document.getElementById('v22n8nmsg').textContent='সেভ হয়নি গো'}}
+async function v22N8nStatus(){try{const r=await api('/api/v2',{action:'n8n_status',data:{}});document.getElementById('v22n8nmsg').textContent=r.message||JSON.stringify(r)}catch(e){}}
+async function v22N8nTemplates(){try{const r=await api('/api/v2',{action:'n8n_export',data:{}});document.getElementById('v22n8nmsg').textContent=r.message||JSON.stringify(r)}catch(e){}}
+async function v22N8nGuide(){try{const r=await api('/api/v2',{action:'n8n_status',data:{guide:true}});document.getElementById('v22n8nmsg').textContent=r.guide||r.message||'চ্যাটে বলো: n8n গাইড'}catch(e){document.getElementById('v22n8nmsg').textContent='চ্যাটে বলো: n8n গাইড'}}
+async function v22AlertSave(){try{const r=await api('/api/v2',{action:'alert_save',data:{enabled:document.getElementById('v22alertenabled').checked}});document.getElementById('v22alertmsg').textContent=r.message||(r.ok?'সেভ হয়েছে':'সেভ হয়নি')}catch(e){}}
+async function v22AlertTest(){try{const r=await api('/api/v2',{action:'alert_test',data:{}});document.getElementById('v22alertmsg').textContent=r.message||JSON.stringify(r)}catch(e){}}
+async function v22Security(){try{const r=await api('/api/v2',{action:'security_check',data:{}});document.getElementById('v22secmsg').textContent=r.text||r.message||JSON.stringify(r)}catch(e){document.getElementById('v22secmsg').textContent='যাচাই করা গেল না গো'}}
+
+/* v2.2 media settings — সব action /api/v2 দিয়ে, id v22media prefix।
+   guardian_enroll/guardian_toggle/guardian_check বিদ্যমান action। */
+function v22mediaEl(id){return document.getElementById(id)}
+function v22mediaMsg(id,text){var el=v22mediaEl(id);if(el)el.textContent=text||''}
+async function v22mediaApi(action,data){
+ if(typeof api==='function'){return await api('/api/v2',{action:action,data:data||{}})}
+ var pin='';try{pin=localStorage.getItem('sokhi_pin')||''}catch(e){}
+ var r=await fetch('/api/v2',{method:'POST',headers:{'Content-Type':'application/json','X-PIN':pin},body:JSON.stringify({action:action,data:data||{}})});
+ return await r.json();
+}
+async function v22mediaLoad(){
+ try{var m=await v22mediaApi('mini_status',{});
+  if(m&&m.style){v22mediaEl('v22mediaMiniStyle').value=m.style;v22mediaEl('v22mediaMiniAlways').checked=!!m.always;v22mediaMiniPreview()}
+ }catch(e){}
+ v22mediaGuardianStatus();
+ v22mediaLectureList();
+}
+/* ---------- লেকচার: ২৫ সেকেন্ডের segment ধরে chunk পাঠানো ---------- */
+var v22mediaLec={on:false,rec:null,stream:null,chunks:[],mime:'',timer:0,finalResolve:null};
+function v22mediaLecMime(){
+ var cands=['audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus','audio/mp4','audio/ogg'];
+ for(var k=0;k<cands.length;k++){try{if(window.MediaRecorder&&MediaRecorder.isTypeSupported(cands[k]))return cands[k]}catch(e){}}
+ return '';
+}
+async function v22mediaLectureStart(){
+ var title=(v22mediaEl('v22mediaLectureTitle').value||'').trim();
+ var r=null;
+ try{r=await v22mediaApi('lecture_start',{title:title})}catch(e){}
+ if(!r||!r.ok){v22mediaMsg('v22mediaLectureMsg',(r&&r.message)||'লেকচার শুরু করা গেল না।');return}
+ v22mediaMsg('v22mediaLectureMsg',r.message+'\n🎙️ মাইক চালু করছি…');
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia||!window.MediaRecorder){
+  v22mediaMsg('v22mediaLectureMsg',r.message+'\n⚠️ এই উইন্ডোতে রেকর্ডার পাওয়া যাচ্ছে না — Chrome browser-এ খুলে চেষ্টা করো। Session চালু আছে, “লেকচার শেষ” বললে হিসাবসহ সেভ হবে।');
+  return;
+ }
+ try{v22mediaLec.stream=await navigator.mediaDevices.getUserMedia({audio:true})}
+ catch(e){v22mediaMsg('v22mediaLectureMsg',r.message+'\n⚠️ মাইকের অনুমতি পাইনি — Windows Settings → Privacy → Microphone দেখো। Session চালু আছে।');return}
+ v22mediaLec.on=true;
+ v22mediaLecSegment();
+}
+function v22mediaLecSegment(){
+ if(!v22mediaLec.on||!v22mediaLec.stream)return;
+ var mime=v22mediaLecMime();
+ var rec=null;
+ try{rec=mime?new MediaRecorder(v22mediaLec.stream,{mimeType:mime}):new MediaRecorder(v22mediaLec.stream)}
+ catch(e){try{rec=new MediaRecorder(v22mediaLec.stream)}catch(e2){v22mediaMsg('v22mediaLectureMsg','রেকর্ডার চালু করা গেল না।');return}}
+ v22mediaLec.rec=rec;v22mediaLec.chunks=[];v22mediaLec.mime=(rec.mimeType||mime||'audio/webm').split(';')[0];
+ rec.ondataavailable=function(ev){if(ev.data&&ev.data.size)v22mediaLec.chunks.push(ev.data)};
+ rec.onstop=function(){v22mediaLecSend()};
+ try{rec.start(250)}catch(e){v22mediaMsg('v22mediaLectureMsg','রেকর্ড শুরু করা গেল না।');return}
+ v22mediaMsg('v22mediaLectureMsg','🎙️ লেকচার রেকর্ড হচ্ছে… প্রতি ২৫ সেকেন্ডে লেখা জমা হচ্ছে। শেষ হলে “লেকচার শেষ ও সেভ” চাপো।');
+ v22mediaLec.timer=setTimeout(function(){
+  try{if(v22mediaLec.rec&&v22mediaLec.rec.state!=='inactive')v22mediaLec.rec.stop()}catch(e){}
+ },25000);
+}
+function v22mediaLecSend(){
+ if(v22mediaLec.timer){clearTimeout(v22mediaLec.timer);v22mediaLec.timer=0}
+ var blob=new Blob(v22mediaLec.chunks,{type:v22mediaLec.mime||'audio/webm'});
+ var mime=v22mediaLec.mime||'audio/webm';
+ v22mediaLec.chunks=[];v22mediaLec.rec=null;
+ var done=function(){
+  if(v22mediaLec.finalResolve){var f=v22mediaLec.finalResolve;v22mediaLec.finalResolve=null;f()}
+  else if(v22mediaLec.on){v22mediaLecSegment()}
+ };
+ if(!blob.size){done();return}
+ var rd=new FileReader();
+ rd.onload=async function(){
+  var s=String(rd.result||'');var i=s.indexOf(',');
+  var b64=i>=0?s.slice(i+1):s;
+  try{
+   var r=await v22mediaApi('lecture_chunk',{audio:b64,mime:mime});
+   if(r&&r.ok){v22mediaMsg('v22mediaLectureMsg','🎙️ রেকর্ড হচ্ছে… '+r.message)}
+   else{v22mediaMsg('v22mediaLectureMsg','⚠️ '+((r&&r.message)||'chunk লেখা হলো না।'))}
+  }catch(e){v22mediaMsg('v22mediaLectureMsg','⚠️ chunk পাঠানো গেল না — Sokhi চালু আছে কিনা দেখো।')}
+  done();
+ };
+ rd.onerror=function(){done()};
+ rd.readAsDataURL(blob);
+}
+async function v22mediaLectureStop(){
+ v22mediaLec.on=false;
+ if(v22mediaLec.rec&&v22mediaLec.rec.state!=='inactive'){
+  v22mediaMsg('v22mediaLectureMsg','শেষ chunk-টা পাঠিয়ে সেভ করছি…');
+  await new Promise(function(resolve){
+   v22mediaLec.finalResolve=resolve;
+   try{v22mediaLec.rec.stop()}catch(e){resolve()}
+   setTimeout(resolve,20000);
+  });
+ }
+ if(v22mediaLec.stream){try{v22mediaLec.stream.getTracks().forEach(function(t){t.stop()})}catch(e){}v22mediaLec.stream=null}
+ var r=null;
+ try{r=await v22mediaApi('lecture_stop',{})}catch(e){}
+ v22mediaMsg('v22mediaLectureMsg',(r&&r.message)||'লেকচার শেষ করা গেল না।');
+ v22mediaLectureList();
+}
+async function v22mediaLectureList(){
+ try{
+  var r=await v22mediaApi('lecture_list',{});
+  var items=(r&&r.lectures)||[];
+  if(!items.length){v22mediaMsg('v22mediaLectureListBox','এখনো কোনো লেকচার সেভ হয়নি।');return}
+  var lines=items.map(function(x,i){return (i+1)+'. '+x.title+' ('+(x.modified||'')+') — '+x.name});
+  v22mediaMsg('v22mediaLectureListBox','সেভ করা লেকচার:\n'+lines.join('\n'));
+ }catch(e){}
+}
+/* ---------- ছবি ---------- */
+async function v22mediaImageModelSave(){
+ var model=(v22mediaEl('v22mediaImageModel').value||'').trim();
+ var r=null;
+ try{r=await v22mediaApi('image_model_save',{model:model})}catch(e){}
+ v22mediaMsg('v22mediaImageMsg',(r&&r.message)||'model সেভ করা গেল না।');
+}
+async function v22mediaImageGenerate(){
+ var prompt=(v22mediaEl('v22mediaImagePrompt').value||'').trim();
+ if(!prompt){v22mediaMsg('v22mediaImageMsg','কী ছবি বানাবো লেখো আগে।');return}
+ var btn=v22mediaEl('v22mediaImageBtn');if(btn)btn.disabled=true;
+ v22mediaMsg('v22mediaImageMsg','🎨 ছবি বানাচ্ছি… একটু সময় লাগতে পারে।');
+ var r=null;
+ try{r=await v22mediaApi('image_generate',{prompt:prompt})}catch(e){}
+ if(btn)btn.disabled=false;
+ v22mediaMsg('v22mediaImageMsg',(r&&r.message)||'ছবি বানানো গেল না।');
+}
+/* ---------- মিনি সখী ---------- */
+function v22mediaMiniPreview(){
+ var sel=v22mediaEl('v22mediaMiniStyle');var box=v22mediaEl('v22mediaMiniPreview');
+ if(!sel||!box)return;
+ box.className='v22media-preview v22media-preview-'+sel.value;
+}
+async function v22mediaMiniSave(){
+ var r=null;
+ try{r=await v22mediaApi('mini_save',{style:v22mediaEl('v22mediaMiniStyle').value,always:v22mediaEl('v22mediaMiniAlways').checked})}catch(e){}
+ v22mediaMsg('v22mediaMiniMsg',(r&&r.message)||'সেভ করা গেল না।');
+}
+/* ---------- Voice Guardian: WebAudio pitch/energy গড় ----------
+   বিদ্যমান পেজে feature বের করার JS ছিল না, তাই এখানে সহজ
+   WebAudio পদ্ধতি: ৩ সেকেন্ড শুনে pitch (autocorrelation), energy
+   (RMS), spectral centroid আর zero-crossing-এর গড়/ছড়ানো —
+   মোট ৮টা সংখ্যা। প্রতিবার একই পদ্ধতি, তাই enroll/check মেলে।
+   আসল অডিও কোথাও পাঠানো/সেভ হয় না, শুধু এই ৮টা সংখ্যা যায়। */
+function v22mediaPitch(buf,sampleRate){
+ var rms=0,i;
+ for(i=0;i<buf.length;i++)rms+=buf[i]*buf[i];
+ rms=Math.sqrt(rms/buf.length);
+ if(rms<0.01)return -1;
+ var minLag=Math.floor(sampleRate/400),maxLag=Math.floor(sampleRate/60);
+ var bestLag=-1,bestCorr=0;
+ for(var lag=minLag;lag<=maxLag;lag++){
+  var corr=0;
+  for(i=0;i<buf.length-lag;i++)corr+=buf[i]*buf[i+lag];
+  corr=corr/(buf.length-lag);
+  if(corr>bestCorr){bestCorr=corr;bestLag=lag}
+ }
+ if(bestLag<=0||bestCorr<0.3*rms*rms)return -1;
+ return sampleRate/bestLag;
+}
+function v22mediaMean(a){if(!a.length)return 0;var s=0;for(var i=0;i<a.length;i++)s+=a[i];return s/a.length}
+function v22mediaStd(a,m){if(a.length<2)return 0;var s=0;for(var i=0;i<a.length;i++){var d=a[i]-m;s+=d*d}return Math.sqrt(s/a.length)}
+async function v22mediaVoiceFeatures(seconds){
+ seconds=seconds||3;
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('মাইক পাওয়া যাচ্ছে না — Chrome-এ খুলে চেষ্টা করো।');
+ var stream=await navigator.mediaDevices.getUserMedia({audio:true});
+ try{
+  var AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC)throw new Error('এই উইন্ডোতে WebAudio নেই — Chrome-এ খুলে চেষ্টা করো।');
+  var ctx=new AC();
+  var src=ctx.createMediaStreamSource(stream);
+  var an=ctx.createAnalyser();an.fftSize=2048;src.connect(an);
+  var td=new Float32Array(an.fftSize);
+  var bd=new Uint8Array(an.fftSize);
+  var fd=new Uint8Array(an.frequencyBinCount);
+  var pitches=[],energies=[],cents=[],zcrs=[],frames=0,voiced=0;
+  var t0=Date.now();
+  while(Date.now()-t0<seconds*1000){
+   if(an.getFloatTimeDomainData){an.getFloatTimeDomainData(td)}
+   else{an.getByteTimeDomainData(bd);for(var j=0;j<bd.length;j++)td[j]=(bd[j]-128)/128}
+   an.getByteFrequencyData(fd);
+   var sum=0,zc=0,i;
+   for(i=0;i<td.length;i++){sum+=td[i]*td[i];if(i>0&&(td[i]>=0)!==(td[i-1]>=0))zc++}
+   var rms=Math.sqrt(sum/td.length);
+   energies.push(rms);zcrs.push(zc/td.length);
+   var num=0,den=0;
+   for(var k=1;k<fd.length;k++){var f=k*ctx.sampleRate/an.fftSize;num+=f*fd[k];den+=fd[k]}
+   cents.push(den?num/den:0);
+   var p=v22mediaPitch(td,ctx.sampleRate);
+   frames++;
+   if(p>0&&rms>0.01){pitches.push(p);voiced++}
+   await new Promise(function(r){setTimeout(r,90)});
+  }
+  try{ctx.close()}catch(e){}
+  if(!pitches.length)throw new Error('গলা ঠিক শোনা যায়নি — শান্ত জায়গায় মাইকের কাছে থেকে স্বাভাবিক গলায় বলো।');
+  var pm=v22mediaMean(pitches),em=v22mediaMean(energies),cm=v22mediaMean(cents),zm=v22mediaMean(zcrs);
+  return [pm/100,v22mediaStd(pitches,pm)/100,em*10,v22mediaStd(energies,em)*10,
+          cm/1000,v22mediaStd(cents,cm)/1000,zm*10,frames?voiced/frames:0];
+ }finally{
+  try{stream.getTracks().forEach(function(t){t.stop()})}catch(e){}
+ }
+}
+async function v22mediaGuardianStatus(){
+ try{
+  var r=await v22mediaApi('guardian_ui_status',{});
+  if(r)v22mediaMsg('v22mediaGuardianMsg',r.message||'');
+  return r;
+ }catch(e){return null}
+}
+async function v22mediaGuardianEnroll(){
+ var btn=v22mediaEl('v22mediaGuardianEnrollBtn');if(btn)btn.disabled=true;
+ v22mediaMsg('v22mediaGuardianMsg','🎤 শুনছি… ৩ সেকেন্ড স্বাভাবিক গলায় কিছু বলো (যেমন: আসসালামু আলাইকুম, আমি বলছি)।');
+ try{
+  var features=await v22mediaVoiceFeatures(3);
+  var replace=!!(v22mediaEl('v22mediaGuardianReplace')&&v22mediaEl('v22mediaGuardianReplace').checked);
+  var r=await v22mediaApi('guardian_enroll',{features:features,replace:replace});
+  v22mediaMsg('v22mediaGuardianMsg',(r&&r.message)||'গলা চেনানো গেল না — আবার চেষ্টা করো।');
+ }catch(e){
+  v22mediaMsg('v22mediaGuardianMsg','⚠️ '+((e&&e.message)||'মাইকের অনুমতি পাইনি — Windows Settings → Privacy → Microphone দেখো।'));
+ }
+ if(btn)btn.disabled=false;
+}
+async function v22mediaGuardianCheck(){
+ v22mediaMsg('v22mediaGuardianMsg','🎤 শুনছি… ৩ সেকেন্ড বলো, মিলিয়ে দেখছি।');
+ try{
+  var features=await v22mediaVoiceFeatures(3);
+  var r=await v22mediaApi('guardian_check',{features:features});
+  v22mediaMsg('v22mediaGuardianMsg',(r&&r.message)||'মেলানো গেল না।');
+ }catch(e){
+  v22mediaMsg('v22mediaGuardianMsg','⚠️ '+((e&&e.message)||'মাইকের অনুমতি পাইনি।'));
+ }
+}
+async function v22mediaGuardianToggle(){
+ var st=await v22mediaGuardianStatus();
+ var next=!(st&&st.enabled);
+ var r=null;
+ try{r=await v22mediaApi('guardian_toggle',{enabled:next})}catch(e){}
+ v22mediaMsg('v22mediaGuardianMsg',(r&&r.message)||'গার্ডিয়ান বদলানো গেল না।');
+}
+setTimeout(function(){try{v22mediaLoad()}catch(e){}},1500);
+
 async function micDiag200(){try{const r=await api('/api/v2',{action:'mic_diagnostic',data:{}});alert((r&&r.message)||JSON.stringify(r))}catch(e){alert('মাইক রিপোর্ট আনা গেল না')}}
 function mic(){
  try{stopSpeak()}catch(e){} /* v1.4 #113 barge-in: মাইক শুরু হলেই বলা থামবে */
@@ -21160,19 +25541,19 @@ armIdle();
 /* ---------- boot / status (v0.5 behaviour) ---------- */
 (async()=>{
  if(!pin()){document.getElementById('pinbox').style.display='block';return}
- try{const s=await api('/api/status');document.getElementById('main').style.display='block';
+ try{const s=await api('/api/status');document.getElementById('main').style.display='block';var _ld=document.getElementById('v22loading');if(_ld)_ld.style.display='none';
  document.getElementById('status').textContent='ভার্সন v'+s.version+' • স্কিল '+s.skills+'টা • কথা হয়েছে '+s.interactions+' বার • সম্পূর্ণ ফ্রি';
  document.getElementById('skillsnode').textContent='Skills '+s.skills+'টা';
  document.getElementById('keystat').textContent=s.key_set?'✅ key বসানো আছে — স্মার্ট মাথা চালু':'❌ key বসানো নেই — অফলাইন মাথায় চলছে';
  document.getElementById('voicestat').textContent=s.voice_engine?('ভালো গলা চলছে: '+s.voice_engine):(s.voice_edge?'ভালো গলা বসানো আছে — টেস্ট করে দেখো':'ভালো গলার টুল এখনো বসেনি — Sokhi আবার চালালে পেছনে বসবে; টেস্ট বোতামে আসল গলা যাচাই হবে');
  const ve=document.getElementById('voiceengine');if(ve)ve.textContent=s.voice_engine?('গলা: '+s.voice_engine):'';
  if(s.voice_rate!=null){const vr=parseFloat(s.voice_rate);if(!isNaN(vr)){window.voiceRate=vr;const vel=document.getElementById('voicerate');if(vel)vel.value=vr;const vlbl=document.getElementById('voicerateval');if(vlbl)vlbl.textContent=vr.toFixed(2)+'×'}}
- document.getElementById('callname').value=s.call_name||'';var _ms=document.getElementById('morningstudy');if(_ms)_ms.checked=!!s.morning_study;var _vg=document.getElementById('voiceguardian');if(_vg)_vg.checked=!!s.voice_guardian;var _tg=document.getElementById('tgenabled');if(_tg)_tg.checked=!!s.telegram_enabled;try{v21SchedLoad()}catch(e){} try{v21TeamBoard()}catch(e){}
+ document.getElementById('callname').value=s.call_name||'';var _ms=document.getElementById('morningstudy');if(_ms)_ms.checked=!!s.morning_study;var _vg=document.getElementById('voiceguardian');if(_vg)_vg.checked=!!s.voice_guardian;var _tg=document.getElementById('tgenabled');if(_tg)_tg.checked=!!s.telegram_enabled;setTimeout(()=>{try{v21SchedLoad()}catch(e){} try{v21TeamBoard()}catch(e){}},1200)
  document.getElementById('tonepreset').value=s.tts_preset||'মিষ্টি';
  if(s.update_url)document.getElementById('updateurl').value=s.update_url;
   try{loadQR()}catch(e){}
   try{applyGuest(!!s.guest_mode);applyOrb(s.orb_style||'blue');document.getElementById('orbstyle').value=s.orb_style||'blue'}catch(e){}
- document.getElementById('ghstat').textContent=s.update_url_set?'✅ GitHub ঠিকানা বসানো আছে':'❌ এখনো বসানো হয়নি — Saba-র গাইড দেখে বসাও';
+ document.getElementById('ghstat').textContent=s.update_url_set?'✅ GitHub ঠিকানা বসানো আছে':'✅ GitHub ঠিকানা নিজে থেকে বসানো আছে — চ্যাটে "আপগ্রেড চেক করো" বললেই হবে';
  document.getElementById('orb').onclick=()=>{if(speakingNow)stopSpeak()};
  document.getElementById('autostat').textContent=(s.auto_upgrade?'✅ চালু আছে':'❌ বন্ধ আছে')+' • শেখা উত্তর: '+s.knowledge+'টা • প্রতিদিন নিজে নিজে একটু করে ভালো হয়';
  document.getElementById('status').textContent+=' • শেখা উত্তর '+s.knowledge+'টা';
@@ -21180,9 +25561,9 @@ armIdle();
  const care=hh<12?'নাশতা হয়েছে তো?':hh<17?'দুপুরের খাবারটা ঠিকমতো খেয়ে নিয়ো।':hh<22?'পড়া কেমন চলছে?':'রাত জাগবে না বেশি, ঘুমও দরকার।';
  add('আসসালামু আলাইকুম'+(s.call_name?' '+s.call_name:'')+'! '+greet+'। আমি Sokhi — তোমার ল্যাপটপেই আছি। '+care+' গলায় বললে গলায় উত্তর দেব, লিখলে লিখে উত্তর দেব।','sokhi');
  pollPanels();setInterval(pollPanels,300000);
- pollAgents();setInterval(pollAgents,8000);
- pollBoard();setInterval(pollBoard,8000);
- loadTasks();loadNotes();
+ setTimeout(pollAgents,600);setInterval(()=>{if(!document.hidden)pollAgents()},20000);
+ setTimeout(pollBoard,900);setInterval(()=>{if(!document.hidden)pollBoard()},20000);
+ setTimeout(()=>{try{loadTasks();loadNotes()}catch(e){}},700);
  }catch(e){}})();
 speechSynthesis && speechSynthesis.getVoices();
 </script>
@@ -23087,9 +27468,14 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path in ("/", "/index.html"):
-            body = HTML.encode("utf-8")
+            body = HTML.encode("utf-8")  # v2.2 perf: gzip + cache
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                import gzip as _gz
+                body = _gz.compress(body, 6)
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -23232,6 +27618,15 @@ class Handler(BaseHTTPRequestHandler):
                     _out = v21_api_b(_act, _d)
                 if _out is None:
                     _out = v21_api_c(_act, _d)
+                if _out is None:
+                    if _act == "n8n_incoming" and isinstance(_d, dict):
+                        _d = dict(_d)
+                        _d["_headers"] = {k: v for k, v in self.headers.items()}
+                    _out = v22_api_a(_act, _d)
+                if _out is None:
+                    _out = v22_api_b(_act, _d)
+                if _out is None:
+                    _out = v22_api_c(_act, _d)
                 if _out is None:
                     return self._json({"ok": False, "error": "অজানা v2 action"}, 404)
                 return self._json(_out)
@@ -23588,7 +27983,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 
 def main():
@@ -23653,6 +28048,8 @@ def main():
         log_change("আপগ্রেড: v1.9.4 — ফিক্স: (১) Windows app (WebView2) উইন্ডোতে mic/live voice চলত না (Web Speech API নেই) — MediaRecorder + /api/stt (Gemini) fallback, mic status + টেস্ট বোতাম; (২) পুরোনো শিক্ষক-সেশন সব বার্তাকে যাচাই-উত্তর ধরে আটকাত — প্রশ্ন/কমান্ড escape, ৩০-মিনিট idle expiry, 'পড়া চলছে' chip + থামানোর বোতাম")
         register_capability("v200-consolidated", "v2.0: ১৭ NEW (persona, voice-shape, shortcut, নিয়ম-ইতিহাস/rollback, ডায়েরি, সকালের পড়া+৫MCQ, টাইপিং গতি, দোয়া মাসুরা, সার্কুলার-যোগ্যতা, নামাজ-রুটিন, দিনের হিসাব, কমেন্ট খসড়া, SEO, বহুভাষা প্যাক, আয়-খরচ+মাসিক রিপোর্ট, ভিডিও প্যাক, ডুপ্লিকেট ধরা) + MAYA (Downloads/Desktop গুছানো অনুমতি-gate, আস্তে/জোরে বলো, brightness, গলা বেছে নেওয়া, Voice Guardian হালকা default OFF) + মাইক diagnostic")
         log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
+        register_capability("v220-notes-audit", "v2.2: নোটের সব আইডিয়া — n8n bridge (local webhook, অনুমতি-gate, টেমপ্লেট), জরুরি ডাক (toast+গলা+Telegram, quiet hours), রিপো লাইব্রেরি পেজ, নিরাপদ ব্রাউজার খসড়া, স্মৃতির স্তর, ডায়াগ্রাম, নিরাপত্তা যাচাই, ডেভেলপার টিম ক্যাটালগ, context manager, গবেষণা মোড, লেকচার রেকর্ডার, ছবি বানানো (model বসালে), mini presence, Voice Guardian enrollment UI, সহজ আপগ্রেড (default GitHub ঠিকানা), perf (gzip, polling কম, দ্রুত voice fallback)")
+        log_change("আপগ্রেড: v2.2.0 — নোটের সব আইডিয়া + audit: n8n bridge, জরুরি ডাক, রিপো লাইব্রেরি, লেকচার/ছবি/guardian UI, সহজ আপগ্রেড, দ্রুত খোলা ও গলা")
         register_capability("v210-agent-learnings", "v2.1: ৪ AI-agent ভিডিওর শেখা — personal নোট খোঁজা RAG-lite (local BM25 index, সূত্র দেখায়), brain.md নিয়ম-ফাইল (প্রতিটি Gemini উত্তরে + ইতিহাস/rollback), টিম বোর্ড (গবেষক/লেখক/কোডার/যাচাইকারী live status), ওয়ার্কফ্লো research→summary→speak→save (পাঠানোতে অনুমতি-gate, auto-send নেই), Telegram ফোন-রিমোট (নিজের chat-ই শুধু, ধ্বংসাত্মকে অনুমতি), scheduled proactive কাজের তালিকা এক জায়গায়")
         log_change("আপগ্রেড: v2.1.0 — AI-agent ভিডিও থেকে শেখা: RAG-lite নোট-খোঁজা+সূত্র, brain.md, টিম বোর্ড, ওয়ার্কফ্লো chain, Telegram রিমোট, scheduled কাজ")
         register_capability("v195-rerelease", "v1.9.4-এর একই ফিক্স (app-উইন্ডো mic/STT fallback + শিক্ষক-সেশন ফাঁদ-মুক্তি) — কোডে নতুন বদল নেই, শুধু সংস্করণ-সংখ্যা")
