@@ -25964,7 +25964,42 @@ def v27_status_heavy():
 # =====================================================================
 import ctypes as _v28_ctypes
 import html as _v28_html
-import html.parser as _v28_html_parser
+try:
+    import html.parser as _v28_html_parser
+except Exception:  # v2.13: frozen exe-তে module না থাকলেও server মরবে না
+    class _V28FallbackHTMLParser:
+        """html.parser না থাকলে হালকা regex-ভিত্তিক বিকল্প —
+        Scout/browser-read চলবে, পুরো server থামবে না।"""
+        def __init__(self, convert_charrefs=True):
+            self.convert_charrefs = convert_charrefs
+        def feed(self, data):
+            import re as _re
+            data = re.sub(r"(?is)<(script|style|noscript|svg|iframe)\b[^>]*>.*?</\1>", " ", str(data or ""))
+            pos = 0
+            for m in re.finditer(r"<(/?)([a-zA-Z][\w:-]*)((?:\s+[^<>]*?)?)(/?)>", data):
+                if m.start() > pos:
+                    self.handle_data(data[pos:m.start()])
+                tag = m.group(2).lower()
+                if m.group(1):
+                    self.handle_endtag(tag)
+                else:
+                    attrs = [(k.lower(), v) for k, v in re.findall(r"([\w:-]+)\s*=\s*[\"']([^\"']*)[\"']", m.group(3) or "")]
+                    self.handle_starttag(tag, attrs)
+                    if m.group(4):
+                        self.handle_endtag(tag)
+                pos = m.end()
+            if pos < len(data):
+                self.handle_data(data[pos:])
+        def close(self):
+            pass
+        def handle_starttag(self, tag, attrs):
+            pass
+        def handle_endtag(self, tag):
+            pass
+        def handle_data(self, data):
+            pass
+    class _v28_html_parser:  # noqa: N801 - module-এর মতো ব্যবহার
+        HTMLParser = _V28FallbackHTMLParser
 import ipaddress as _v28_ipaddress
 import json as _v28_json
 import os as _v28_os
@@ -27796,7 +27831,7 @@ def _v29_log(text):
 
 
 def _v29_version():
-    return str(_v29_g("APP_VERSION") or "2.12.0")
+    return str(_v29_g("APP_VERSION") or "2.13.0")
 
 
 def _v29_bool_value(value):
@@ -31899,7 +31934,7 @@ async function saveSetting(key,value){
 }
 async function refreshStatus(){
  try{S.status=await api('/api/status');
-  $('logoVer').textContent='v'+(S.status.version||'2.12.0');
+  $('logoVer').textContent='v'+(S.status.version||'2.13.0');
   $('brainState').textContent=S.status.key_set?'🧠 স্মার্ট মাথা চালু':'🧠 অফলাইন (key নেই)';
   $('tgDot').className='dot'+(S.status.telegram_enabled?' on':'');
   renderIdentity();
@@ -31977,7 +32012,7 @@ async function loadSettings(){
  '<div class="row" style="margin-top:12px"><button onclick="upgradeCheck()">⬆️ আপগ্রেড চেক করো</button>'+
  '<button onclick="doctorCheck()">🩺 নিজের ডাক্তার (health check)</button>'+
  '<button onclick="backupExport()">💾 ব্যাকআপ নামাও</button>'+
- '<span class="muted">ভার্সন v'+esc(st.version||'2.12.0')+'</span></div>'+
+ '<span class="muted">ভার্সন v'+esc(st.version||'2.13.0')+'</span></div>'+
  '<div id="safeOut" style="margin-top:10px"></div></div>';
 }
 function schedText(s){
@@ -34337,7 +34372,7 @@ function v29AdvancedHtml(){
 
 function v29AboutHtml(){
  var st=(typeof S!=='undefined'&&S.status)||{};
- var ver=V29.version||st.version||'2.12.0';
+ var ver=V29.version||st.version||'2.13.0';
  var lines=V29.changelog||[];
  var inner='<div class="card setgroup" id="set-about">'
   +v29Wrap('সংস্করণ version about সম্পর্কে',
@@ -38287,7 +38322,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.12.0"
+APP_VERSION = "2.13.0"
 
 
 def main():
@@ -38366,6 +38401,8 @@ def main():
         log_change("আপগ্রেড: v2.11.0 — UI/server আলাদা process + supervisor restart + Bangla অবস্থা banner + PIN-ছাড়া হালকা /api/healthz; সরাসরি python sokhi.py চালালে আগের আচরণ অক্ষত")
         register_capability("v2120-safe-mode", "v2.12: জরুরি safe mode (SOKHI_SAFE_MODE=1 বা data/safe-mode.flag হলে হালকা পেজ: শুধু chat+কল+composer, panel/avatar/animation/polling/ভারী init ও deferred boot বন্ধ; Settings/বোতাম থেকে normal mode-এ ফেরা, normal Settings থেকেও চালু) + এক ক্লিকে সমস্যার report (data/diagnostic-report.txt + download: version, exe/launcher পথ, _internal, health/uptime, safe mode অবস্থা, শেষ log — key/PIN/token কখনো নয়, PIN gate অক্ষত)")
         log_change("আপগ্রেড: v2.12.0 — জরুরি safe mode হালকা পেজ + এক ক্লিকে সমস্যার report (sanitize করা, PIN gate অক্ষত); feature/data/approval অক্ষত")
+        register_capability("v2130-frozen-imports", "v2.13: frozen exe import ফিক্স — sokhi.py-র সব stdlib module (html.parser সহ) exe-তে bundle, html.parser না থাকলে fallback parser-এ server চলবে, server child import error হলে জানালায় স্পষ্ট Bangla কারণ+করণীয়")
+        log_change("আপগ্রেড: v2.13.0 — ModuleNotFoundError html.parser ফিক্স: সব stdlib hidden-import bundle + fallback parser + Bangla error বার্তা; feature/data/approval অক্ষত")
         register_capability("v290-advanced-settings", "v2.9: অ্যাডভান্স সেটিংস (Muse-ধাঁচে ৯ বিভাগ: সাধারণ/মডেল/ভয়েস/নোটিফিকেশন/গোপনীয়তা/চ্যানেল/শর্টকাট/অ্যাডভান্স/সম্পর্কে, সেটিংস খোঁজা, সাথে সাথে সেভ+ভুলে আগের মানে ফেরত, থিম হালকা/গাঢ়/সিস্টেম, temperature/উত্তরের দৈর্ঘ্য/স্মৃতি toggle সত্যি কার্যকর, PIN বদল, ডেটা রপ্তানি/আমদানি/মোছা snapshot-সহ, লগ/diagnostic key ছাড়া, cache/index, autostart)")
         log_change("আপগ্রেড: v2.8.0 — ভয়েস ফিক্স + কথা-বলা avatar + Scout খোঁজা/স্কোর + ব্রাউজার পড়া + অটো-রিস্টার্ট")
         register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
