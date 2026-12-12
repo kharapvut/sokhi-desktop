@@ -1,7 +1,7 @@
 {
-  "version": "2.10.0",
+  "version": "2.11.0",
   "url": "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/sokhi.py",
-  "size": 2103317,
+  "size": 2105652,
   "launcher_url": "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/sokhi_app.py",
   "build_url": "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/build-sokhi-exe.bat"
 }
