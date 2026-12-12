@@ -1,7 +1,7 @@
 @echo off
-title Sokhi App Build v2.6.0
+title Sokhi App Build v2.10.0
 echo ================================================
-echo   Sokhi App v2.6.0 (Sokhi.exe) is being built - sub-agent team + faster opening...
+echo   Sokhi App v2.10.0 (Sokhi.exe) is being built - fast opening, no more not responding...
 echo   First time may take a few minutes. Please wait.
 echo ================================================
 cd /d %~dp0
@@ -15,9 +15,9 @@ python -m pip install --upgrade --disable-pip-version-check pyinstaller pywebvie
 if errorlevel 1 goto PIP_FAIL
 echo.
 echo Step 2 of 3: Building Sokhi.exe...
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name Sokhi --icon sokhi.ico --collect-all webview --hidden-import edge_tts --hidden-import edge_tts.__main__ --hidden-import segno --hidden-import pystray._win32 sokhi_app.py >> build-log.txt 2>&1
+python -m PyInstaller --noconfirm --clean --onedir --windowed --name Sokhi --icon sokhi.ico --collect-all webview --hidden-import edge_tts --hidden-import edge_tts.__main__ --hidden-import segno --hidden-import pystray._win32 sokhi_app.py >> build-log.txt 2>&1
 if errorlevel 1 goto BUILD_FAIL
-copy /y dist\Sokhi.exe .\Sokhi.exe >nul
+xcopy /e /i /y dist\Sokhi . >nul
 if not exist Sokhi.exe goto COPY_FAIL
 rmdir /s /q build >nul 2>nul
 rmdir /s /q dist >nul 2>nul
@@ -31,6 +31,7 @@ echo   DONE! Sokhi.exe is ready.
 echo.
 echo   Now double-click the Sokhi icon on your Desktop.
 echo   Sokhi will open in its own window - no browser needed.
+echo   Keep the _internal folder next to Sokhi.exe - do not delete it.
 echo   Your PIN is in this folder: data\pin.txt
 echo ================================================
 goto END
