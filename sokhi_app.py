@@ -2,20 +2,30 @@
 """
 Sokhi App Launcher — Desktop Sokhi-র আসল app-রূপ (Windows .exe)
 ================================================================
-এই launcher-টাই PyInstaller দিয়ে Sokhi.exe হয়। কাজ খুব সরল:
+এই launcher-টাই PyInstaller দিয়ে Sokhi.exe হয়। v2.11 থেকে UI আর
+সার্ভার আলাদা process — সার্ভার আটকে গেলেও জানালা/tray বেঁচে থাকে:
 
-  ১. পাশে থাকা বর্তমান sokhi.py-কেই নিজের process-এর একটা thread-এ
-     চালায় (runpy দিয়ে) — sokhi.py exe-র ভেতরে বন্দি নয়, আলাদা
-     ফাইল হিসেবেই থাকে, তাই GitHub থেকে "আপগ্রেড চেক করো" দিলে নতুন
-     sokhi.py নেমে আসে আর পরের চালুতে সেটাই চলে। Self-update অক্ষত।
-  ২. Port 8765-তে সার্ভার ওঠা পর্যন্ত অপেক্ষা করে।
-  ৩. তারপর Sokhi-র নিজের উইন্ডো খোলে (pywebview) — browser-এর ট্যাব/
+  ১. UI process পাশে থাকা বর্তমান sokhi.py-কে আলাদা server child
+     process-এ চালায় (নিজেকেই "--sokhi-server" mode-এ ডেকে; সেই
+     mode runpy দিয়ে sokhi.py চালায়, env SOKHI_SERVER_CHILD=1) —
+     sokhi.py exe-র ভেতরে বন্দি নয়, আলাদা ফাইল হিসেবেই থাকে, তাই
+     GitHub থেকে "আপগ্রেড চেক করো" দিলে নতুন sokhi.py নেমে আসে আর
+     পরের চালুতে সেটাই চলে। Self-update অক্ষত। Child-এর
+     stdout/stderr যায় data/sokhi-server.log-এ।
+  ২. Supervisor thread child-এর poll + /api/healthz (না থাকলে socket
+     fallback) প্রতি ~২ সেকেন্ডে দেখে; child মরলে বা health পরপর
+     ব্যর্থ হলে (শুরুর ৪৫ সেকেন্ড grace, তারপর ৩ বার) backoff দিয়ে
+     নিজে restart করে, ঘণ্টায় সর্বোচ্চ ৫ বার। অবস্থা জানালায় বাংলা
+     splash step + উপরে banner-এ দেখায়।
+  ৩. Sokhi-র নিজের উইন্ডো খোলে (pywebview) — browser-এর ট্যাব/
      অ্যাড্রেস বার নেই। pywebview না থাকলে Edge/Chrome --app মোড,
-     তাও না থাকলে সাধারণ browser।
-  ৪. সার্ভার আগেই চলমান থাকলে (port busy) দ্বিতীয় কপি চালায় না —
-     শুধু উইন্ডো খোলে।
-  ৫. উইন্ডো বন্ধ হলে সার্ভারসহ সুন্দরভাবে বন্ধ হয়ে যায়।
-     কোনো কালো console উইন্ডো নয় (exe --windowed মোডে বানানো)।
+     তাও না থাকলে সাধারণ browser (keep-alive supervisor/quit ভিত্তিক)।
+  ৪. সার্ভার আগেই চলমান থাকলে (port busy, আমাদের child নয়) দ্বিতীয়
+     spawn নয় — supervisor শুধু health দেখে, সেটা মরলে নিজের child
+     চালু করে।
+  ৫. Tray quit / quit flag-এ restart নয়; child terminate→wait→kill
+     করে সুন্দরভাবে বন্ধ হয়। কোনো কালো console উইন্ডো নয়
+     (exe --windowed মোডে বানানো, child-এ CREATE_NO_WINDOW)।
 
 যোগ হওয়া launcher-ফিচার (সবই optional/lazy — pystray/PIL না থাকলে
 app আগের মতোই চলে, শুধু log-এ নোট থাকে; প্রতিটি অংশ আলাদা
@@ -47,6 +57,8 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -73,6 +85,7 @@ APP_DIR = app_dir()
 SOKHI_PY = APP_DIR / "sokhi.py"
 DATA_DIR = APP_DIR / "data"
 LOG_FILE = DATA_DIR / "sokhi-app.log"
+SERVER_LOG_FILE = DATA_DIR / "sokhi-server.log"
 ICON_FILE = APP_DIR / "sokhi.ico"
 PNG_FILE = APP_DIR / "sokhi.png"
 
@@ -128,6 +141,8 @@ def _boot_log(step: str) -> None:
 
 # ------------------------------------------------------- shared state
 _quit_event = threading.Event()   # fallback keep-alive loop এই flag দেখে
+_quit_started = threading.Event()  # tray quit sequence শুরু হয়েছে
+_quit_child_stopped = threading.Event()  # quit sequence child থামিয়েছে
 _tray_icon = None                 # pystray Icon (থাকলে)
 _main_window = None               # pywebview main window (থাকলে)
 _mini_window = None               # pywebview mini window (থাকলে)
@@ -658,9 +673,16 @@ def _tray_image():
 
 
 def _quit_app(icon=None, item=None) -> None:
-    """সম্পূর্ণ বন্ধ — শুধু tray মেনু থেকেই ডাকা হয়। v2.10 graceful:
-    quit flag (watchdog ফিরবে না), window destroy, mutex ছাড়া; শেষ
-    ভরসা হিসেবেই শুধু os._exit (WebView2 profile lock আটকে না থাকে)।"""
+    """সম্পূর্ণ বন্ধ — শুধু tray মেনু থেকেই ডাকা হয়। Graceful: quit
+    flag (watchdog/supervisor ফিরবে না), server child
+    terminate→wait→kill, window destroy, mutex ছাড়া; শেষ ভরসা
+    হিসেবেই শুধু os._exit (WebView2 profile lock আটকে না থাকে)।
+    Child থামতে সময় লাগতে পারে বলে আসল কাজটা আলাদা thread-এ —
+    tray callback আটকে থাকে না, আর os._exit child থামার আগেই
+    UI মেরে orphan রেখে যায় না।"""
+    if _quit_started.is_set():
+        return
+    _quit_started.set()
     _log("tray মেনু থেকে সম্পূর্ণ বন্ধ করা হচ্ছে।")
     _quit_event.set()
     try:
@@ -675,21 +697,33 @@ def _quit_app(icon=None, item=None) -> None:
             tray.stop()
     except Exception:
         pass
-    for win in (_main_window, _mini_window):
+
+    def _quit_sequence() -> None:
         try:
-            if win is not None:
-                win.destroy()
+            _set_server_status("Sokhi বন্ধ করা হচ্ছে…", "failed")
         except Exception:
             pass
-    try:
-        lock = DATA_DIR / "sokhi-instance.lock"
-        if lock.exists() and lock.read_text(
-                encoding="utf-8").strip() == str(os.getpid()):
-            lock.unlink()
-    except Exception:
-        pass
-    # Give WebView2 a moment to release the profile, then exit.
-    threading.Timer(1.5, lambda: os._exit(0)).start()
+        _stop_server_child("tray quit")
+        _quit_child_stopped.set()
+        for win in (_main_window, _mini_window):
+            try:
+                if win is not None:
+                    win.destroy()
+            except Exception:
+                pass
+        try:
+            lock = DATA_DIR / "sokhi-instance.lock"
+            if lock.exists() and lock.read_text(
+                    encoding="utf-8").strip() == str(os.getpid()):
+                lock.unlink()
+        except Exception:
+            pass
+        # Give WebView2 a moment to release the profile, then exit.
+        time.sleep(0.8)
+        os._exit(0)
+
+    threading.Thread(target=_quit_sequence, name="sokhi-quit",
+                     daemon=True).start()
 
 
 def _start_tray() -> None:
@@ -1347,28 +1381,23 @@ def _start_background_services() -> None:
 
 
 # ----------------------------------------------------------------- server
-_server_error = {}
+# v2.11: UI process আর server আলাদা process। UI supervisor thread
+# দিয়ে server child পাহারা দেয়; "--sokhi-server" mode-এ এই একই
+# launcher sokhi.py runpy চালায় (tray/window/single-instance নয়)।
 _orig_browser_open = webbrowser.open
+HEALTH_URL = URL + "/api/healthz"
+_SERVER_STARTUP_GRACE_S = 45.0
+_SERVER_HEALTH_FAIL_LIMIT = 3
+_SERVER_MAX_RESTARTS_PER_HOUR = 5
 
-
-def _run_server_thread() -> None:
-    """sokhi.py-কে এই process-এর thread-এ চালায়। sokhi.py শুরুতেই
-    webbrowser.open() দিয়ে browser খোলে — app মোডে সেটা চাই না, তাই
-    সার্ভার ওঠা পর্যন্ত webbrowser.open সাময়িকভাবে চুপ করিয়ে রাখি
-    (port জবাব দিলেই main thread আসলটা ফিরিয়ে দেয়; পরে chat থেকে
-    'YouTube খোলো' জাতীয় কমান্ডে browser আগের মতোই খুলবে)।"""
-
-    def _swallow(*a, **k):
-        return True
-
-    webbrowser.open = _swallow
-    try:
-        runpy.run_path(str(SOKHI_PY), run_name="__main__")
-    except SystemExit as e:  # sokhi.py নিজে exit ডাকলে
-        _server_error["exit"] = e.code
-    except BaseException as e:  # আসল ভুল — লুকোবো না, log-এ থাকবে
-        _server_error["error"] = repr(e)
-        _log(f"sokhi.py চালাতে গিয়ে ভুল: {e!r}")
+_server_child = None                # আমাদের spawn করা Popen (থাকলে)
+_server_child_lock = threading.Lock()
+_server_healthy = threading.Event()
+_supervisor_exhausted = threading.Event()
+_server_status_lock = threading.Lock()
+_server_status = {"text": "সার্ভার জাগছে…", "kind": "starting",
+                  "since": time.time(), "show_check": False}
+_banner_inflight = threading.Lock()
 
 
 def server_up(timeout: float = 0.6) -> bool:
@@ -1379,21 +1408,559 @@ def server_up(timeout: float = 0.6) -> bool:
         return False
 
 
+def _health_check(timeout: float = 1.5) -> tuple:
+    """(healthy, port_busy)। /api/healthz 2xx = সুস্থ; 5xx = অসুস্থ
+    কিন্তু port ব্যস্ত; endpoint না থাকলে (404/405/501) socket
+    fallback — port জবাব দিলেই সুস্থ ধরা হয়। অন্য 4xx (যেমন PIN
+    401) মানে সার্ভার সাড়া দিচ্ছে — restart করে লাভ নেই, সুস্থ ধরি।
+    সাড়া না পেলে socket দিয়ে দেখি port ব্যস্ত কি না (ব্যস্ত হলে
+    দ্বিতীয় spawn নয়)।"""
+    try:
+        req = urllib.request.Request(
+            HEALTH_URL, headers={"User-Agent": "Sokhi-Launcher",
+                                 "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = int(getattr(resp, "status", 200) or 200)
+            body = resp.read(4096)
+        if 200 <= code < 300:
+            try:  # {"ok": false} জাতীয় জবাব এলে অসুস্থ ধরো
+                data = json.loads(body.decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and (
+                        data.get("ok") is False
+                        or str(data.get("status") or "").lower()
+                        in ("down", "error", "unhealthy")):
+                    return (False, True)
+            except Exception:
+                pass
+            return (True, True)
+        if code >= 500:
+            return (False, True)
+        return (True, True)
+    except urllib.error.HTTPError as e:
+        try:
+            e.close()
+        except Exception:
+            pass
+        if e.code in (404, 405, 501):  # healthz এখনো নেই — socket fallback
+            busy = server_up(0.5)
+            return (busy, busy)
+        if e.code >= 500:
+            return (False, True)
+        return (True, True)
+    except Exception:
+        busy = server_up(0.4)
+        return (False, busy)
+
+
 def wait_for_server(timeout_s: float = 90.0) -> bool:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        if _server_error:
-            return False
-        if server_up(0.5):
+        if _quit_event.is_set() or _supervisor_exhausted.is_set():
+            return _health_check(1.0)[0]
+        if _health_check(1.0)[0]:
             return True
-        time.sleep(0.25)
-    return server_up(1.0)
+        _quit_event.wait(0.5)
+    return _health_check(1.0)[0]
+
+
+# ------------------------------------------- server অবস্থা জানালায়
+def _set_server_status(text: str, kind: str) -> None:
+    """kind: starting/restarting/stuck/failed/ok। Splash step আর
+    পেজ লোডের পরের banner — দুটোই এই এক অবস্থা থেকে যায়।"""
+    with _server_status_lock:
+        if (_server_status["text"] == text
+                and _server_status["kind"] == kind):
+            return
+        prev_kind = _server_status["kind"]
+        _server_status.update(
+            text=text, kind=kind, since=time.time(),
+            show_check=(kind == "ok" and prev_kind != "ok"))
+    _log(f"সার্ভার অবস্থা: {text}")
+    _apply_server_banner_async()
+
+
+def _apply_server_banner_async() -> None:
+    """Banner বসানো আলাদা thread-এ — UI আটকে থাকলে evaluate_js
+    ব্লক করলেও supervisor-এর restart আটকায় না। আগেরটা চললে
+    নতুনটা বাদ; supervisor প্রতি loop-এ আবার ডাকে, তাই সর্বশেষ
+    অবস্থাটাই শেষে পৌঁছায় (পেজ বদলালেও banner ফিরে আসে)।"""
+    if not _banner_inflight.acquire(blocking=False):
+        return
+
+    def _run() -> None:
+        try:
+            _apply_server_banner()
+        except Exception:
+            pass
+        finally:
+            _banner_inflight.release()
+
+    try:
+        threading.Thread(target=_run, name="sokhi-banner",
+                         daemon=True).start()
+    except Exception:
+        _banner_inflight.release()
+
+
+def _apply_server_banner() -> None:
+    win = _main_window
+    if win is None:
+        return
+    with _server_status_lock:
+        text = _server_status["text"]
+        kind = _server_status["kind"]
+        since = _server_status["since"]
+        show_check = _server_status["show_check"]
+    # সুস্থ হলে banner সরে যায়; শুধু সেরে ওঠার মুহূর্তে ✓ অল্পক্ষণ।
+    if kind == "ok" and not (show_check and time.time() - since < 2.5):
+        js = ("var e=document.getElementById('sokhi-server-banner');"
+              "if(e)e.remove();")
+    else:
+        js = (
+            "(function(){var t=%s;"
+            "var s=document.getElementById('step');"
+            "if(s){s.textContent=t;return;}"  # splash-এ step-ই যথেষ্ট
+            "var e=document.getElementById('sokhi-server-banner');"
+            "if(!e){e=document.createElement('div');"
+            "e.id='sokhi-server-banner';"
+            "e.style.cssText='position:fixed;top:14px;left:50%%;"
+            "transform:translateX(-50%%);z-index:2147483647;"
+            "background:rgba(13,19,48,.94);color:#e8ecff;"
+            "padding:10px 18px;border-radius:999px;"
+            "font:600 14px \"Hind Siliguri\",\"Nirmala UI\",sans-serif;"
+            "box-shadow:0 8px 30px rgba(0,0,0,.35);"
+            "pointer-events:none;max-width:92vw;text-align:center';"
+            "document.body.appendChild(e);}"
+            "e.textContent=t;})()"
+            % json.dumps(text, ensure_ascii=False))
+    try:
+        win.evaluate_js(js)
+    except Exception:
+        pass  # জানালা এখনো তৈরি নয়/বন্ধ — চুপ; পরের loop-এ আবার হবে
+
+
+# ------------------------------------------- server child spawn/stop
+def _rotate_server_log() -> None:
+    """হালকা rotation: 1MB ছাড়ালে শেষ ~200KB রেখে বাকিটা ফেলো।
+    শুধু spawn-এর আগে ডাকা হয়, যখন আমাদের child চলছে না।"""
+    try:
+        if (SERVER_LOG_FILE.exists()
+                and SERVER_LOG_FILE.stat().st_size > 1024 * 1024):
+            tail = SERVER_LOG_FILE.read_bytes()[-200 * 1024:]
+            SERVER_LOG_FILE.write_bytes(tail)
+    except Exception:
+        pass
+
+
+def _spawn_server_child():
+    """Server child চালু করে Popen ফেরত দেয়; ব্যর্থ হলে None।
+    Frozen হলে নিজের exe-ই --sokhi-server mode-এ, dev হলে এই
+    ফাইলটাই। stdout/stderr data/sokhi-server.log-এ append।"""
+    global _server_child
+    if _quit_event.is_set():
+        return None
+    with _server_child_lock:
+        if _server_child is not None and _server_child.poll() is None:
+            return _server_child
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            _rotate_server_log()
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--sokhi-server"]
+            else:
+                cmd = [sys.executable,
+                       str(Path(__file__).resolve()), "--sokhi-server"]
+            env = dict(os.environ)
+            env["SOKHI_SERVER_CHILD"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            env.setdefault("PYTHONUTF8", "1")
+            kwargs = {"cwd": str(APP_DIR), "env": env,
+                      "stdin": subprocess.DEVNULL,
+                      "stderr": subprocess.STDOUT}
+            if _IS_WINDOWS:
+                kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0)
+            fh = open(SERVER_LOG_FILE, "ab")
+            try:
+                fh.write(("\n=== [%s] server child চালু হচ্ছে "
+                          "(UI pid=%d) ===\n"
+                          % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                             os.getpid())).encode("utf-8"))
+                fh.flush()
+                proc = subprocess.Popen(cmd, stdout=fh, **kwargs)
+            finally:
+                fh.close()  # child নিজের copy ধরে রেখেছে
+            _server_child = proc
+        except Exception as e:
+            _log(f"server child চালু করা গেল না: {e!r}")
+            return None
+    _log(f"server child চালু: pid={proc.pid}")
+    return proc
+
+
+def _get_server_child():
+    with _server_child_lock:
+        return _server_child
+
+
+def _clear_server_child(child) -> None:
+    global _server_child
+    with _server_child_lock:
+        if _server_child is child:
+            _server_child = None
+
+
+def _stop_server_child(reason: str = "") -> None:
+    """আমাদের child থাকলে terminate→wait→kill। বাইরের (external)
+    সার্ভার কখনো ছোঁয়া হয় না — সেটা আমাদের নয়।"""
+    global _server_child
+    with _server_child_lock:
+        child = _server_child
+        _server_child = None
+    if child is None:
+        return
+    try:
+        rc = child.poll()
+        if rc is not None:
+            _log(f"server child আগেই বন্ধ (pid={child.pid}, rc={rc})।")
+            return
+        _log(f"server child থামাচ্ছি (pid={child.pid}"
+             f"{', ' + reason if reason else ''})…")
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _log("server child terminate-এ থামল না — kill করছি।")
+            child.kill()
+            child.wait(timeout=3)
+        _log(f"server child থেমেছে (pid={child.pid}, "
+             f"rc={child.poll()})।")
+    except Exception as e:
+        _log(f"server child থামাতে ভুল: {e!r}")
+
+
+def _quit_flag_active() -> bool:
+    """এই session চলাকালে লেখা quit flag-ই আসল quit সংকেত; আগের
+    session-এর পুরনো flag (tray quit-এর পর রয়ে যাওয়া) নতুন চালুতে
+    supervisor থামাবে না।"""
+    try:
+        return (QUIT_FLAG.exists()
+                and QUIT_FLAG.stat().st_mtime > _BOOT_T0)
+    except Exception:
+        return False
+
+
+# ------------------------------------------- supervisor
+def _supervisor_loop() -> None:
+    """Server পাহারা: প্রতি ~২ সেকেন্ডে child poll + health।
+    Child মরলে / health পরপর ৩ বার ব্যর্থ হলে (শুরুর grace ৪৫
+    সেকেন্ড বাদে) backoff দিয়ে restart, ঘণ্টায় সর্বোচ্চ ৫ বার।
+    Port আগেই ব্যস্ত থাকলে (external সার্ভার) spawn নয় — শুধু
+    নজর; সেটা মরলে (port ফাঁকা হলে) নিজের child চালু হয়।"""
+    stamps = []            # এই ঘণ্টায় restart-এর সময়গুলো
+    streak = 0             # পরপর restart (backoff-এর জন্য)
+    fails = 0              # পরপর health ব্যর্থতা
+    down_checks = 0        # পরপর port-ফাঁকা দেখা (external মৃত্যু)
+    grace_until = 0.0
+    ever_healthy = False   # এই child একবার সুস্থ হয়েছিল কি না
+    healthy_since = None
+    next_spawn_at = None
+    pending_text = "সার্ভার আটকে গেছে — নিজে আবার চালু করছি বাবু…"
+    initial = True
+    external_logged = False
+    exhausted_text = ("সার্ভার বারবার আটকে যাচ্ছে বাবু — এক ঘণ্টায় "
+                      "৫ বার চেষ্টা শেষ, data/sokhi-server.log দেখো")
+
+    def _schedule_restart(text: str) -> None:
+        nonlocal streak, next_spawn_at, pending_text
+        now = time.time()
+        stamps[:] = [t for t in stamps if now - t < 3600]
+        pending_text = text
+        if len(stamps) >= _SERVER_MAX_RESTARTS_PER_HOUR:
+            _supervisor_exhausted.set()
+            next_spawn_at = stamps[0] + 3600  # ঘণ্টা ঘুরলে আবার চেষ্টা
+            _log("supervisor: ঘণ্টায় ৫ বার restart সীমা শেষ — "
+                 "আপাতত থামছি, log দেখো (data/sokhi-server.log)।")
+            _set_server_status(exhausted_text, "failed")
+            show_toast("Sokhi সার্ভার", exhausted_text)
+            return
+        streak += 1
+        delay = min(30.0, float(2 ** streak))  # 2,4,8,16,30…
+        next_spawn_at = now + delay
+        _log(f"supervisor: {delay:.0f} সেকেন্ড পর server restart "
+             f"(পরপর {streak} বার, এই ঘণ্টায় {len(stamps)} বার হয়েছে)।")
+        _set_server_status(text, "restarting")
+
+    def _do_spawn(is_restart: bool) -> None:
+        nonlocal grace_until, ever_healthy, fails, down_checks
+        nonlocal next_spawn_at, initial
+        if _quit_event.is_set():
+            return
+        if server_up(0.3):  # এর মধ্যে কেউ port নিয়ে নিয়েছে
+            _log("supervisor: port এখন ব্যস্ত — spawn বাদ, "
+                 "external সার্ভার হিসেবে নজর রাখছি।")
+            next_spawn_at = None
+            initial = False
+            return
+        proc = _spawn_server_child()
+        initial = False
+        if proc is None:
+            # Spawn ব্যর্থতাও restart চেষ্টা হিসেবে গোনা হয়, নইলে
+            # quota কখনো শেষ না হয়ে চিরকাল চেষ্টা চলত।
+            stamps.append(time.time())
+            _schedule_restart(
+                "সার্ভার চালু করা গেল না — আবার চেষ্টা করছি বাবু…")
+            return
+        if is_restart:
+            stamps.append(time.time())
+        _supervisor_exhausted.clear()
+        grace_until = time.time() + _SERVER_STARTUP_GRACE_S
+        ever_healthy = False
+        fails = 0
+        down_checks = 0
+        next_spawn_at = None
+        _set_server_status("সার্ভার জাগছে…", "starting")
+
+    _log("supervisor চালু — server child/health পাহারা দিচ্ছি।")
+    while not _quit_event.is_set():
+        try:
+            if _quit_flag_active():
+                _log("supervisor: quit flag — restart নয়, "
+                     "child থামিয়ে শেষ করছি।")
+                _quit_event.set()
+                _set_server_status("Sokhi বন্ধ করা হচ্ছে…", "failed")
+                _stop_server_child("quit flag")
+                break
+            now = time.time()
+            child = _get_server_child()
+            if child is not None:
+                rc = child.poll()
+                if rc is not None:
+                    _clear_server_child(child)
+                    _server_healthy.clear()
+                    healthy_since = None
+                    fails = 0
+                    ever_healthy = False
+                    _log(f"server child মরে গেছে (pid={child.pid}, "
+                         f"rc={rc})।")
+                    if _quit_event.is_set():
+                        break
+                    healthy, busy = _health_check()
+                    if healthy:
+                        initial = False
+                        _server_healthy.set()
+                        _log("অন্য সার্ভার সাড়া দিচ্ছে — external "
+                             "হিসেবে নজর রাখছি, spawn নয়।")
+                        _set_server_status("সার্ভার চালু হয়েছে ✓", "ok")
+                    elif busy:
+                        initial = False
+                        _set_server_status(
+                            "পুরোনো Sokhi আটকে থাকতে পারে বাবু — tray থেকে Quit করে আবার চালাও…",
+                            "stuck")
+                    else:
+                        _schedule_restart(
+                            "সার্ভার বন্ধ হয়ে গেছে — নিজে আবার "
+                            "চালু করছি বাবু…")
+                else:
+                    healthy, _busy = _health_check()
+                    if healthy:
+                        if not ever_healthy:
+                            ever_healthy = True
+                            _log(f"সার্ভার চালু: {URL} "
+                                 f"({time.time() - _BOOT_T0:.1f}s)")
+                        fails = 0
+                        _server_healthy.set()
+                        if healthy_since is None:
+                            healthy_since = now
+                        elif now - healthy_since >= 60:
+                            streak = 0  # অনেকক্ষণ সুস্থ — backoff reset
+                        _supervisor_exhausted.clear()
+                        _set_server_status("সার্ভার চালু হয়েছে ✓", "ok")
+                    else:
+                        _server_healthy.clear()
+                        healthy_since = None
+                        if not ever_healthy and now < grace_until:
+                            _set_server_status("সার্ভার জাগছে…",
+                                               "starting")
+                        else:
+                            fails += 1
+                            _log(f"supervisor: health ব্যর্থ "
+                                 f"({fails}/{_SERVER_HEALTH_FAIL_LIMIT})")
+                            if fails >= _SERVER_HEALTH_FAIL_LIMIT:
+                                _set_server_status(
+                                    "সার্ভার আটকে গেছে — নিজে আবার "
+                                    "চালু করছি বাবু…", "restarting")
+                                _stop_server_child("health ব্যর্থ")
+                                fails = 0
+                                ever_healthy = False
+                                _schedule_restart(
+                                    "সার্ভার আটকে গেছে — নিজে আবার "
+                                    "চালু করছি বাবু…")
+                            else:
+                                _set_server_status(
+                                    "সার্ভার সাড়া দিচ্ছে না বাবু — "
+                                    "দেখছি…", "stuck")
+            else:
+                healthy, busy = _health_check()
+                if healthy:
+                    if not external_logged:
+                        external_logged = True
+                        _log("সার্ভার আগেই চলছে (আমাদের child নয়) — "
+                             "দ্বিতীয় spawn নয়, supervisor শুধু "
+                             "health দেখবে।")
+                    initial = False
+                    fails = 0
+                    down_checks = 0
+                    next_spawn_at = None
+                    streak = 0
+                    stamps.clear()
+                    _server_healthy.set()
+                    _supervisor_exhausted.clear()
+                    _set_server_status("সার্ভার চালু হয়েছে ✓", "ok")
+                elif busy:
+                    # External সার্ভার port ধরে আছে কিন্তু সাড়া নেই —
+                    # আমাদের নয় বলে মারতে পারি না, spawn-ও নয়
+                    # (port ব্যস্ত); port ফাঁকা হলেই নিজের child যাবে।
+                    _server_healthy.clear()
+                    down_checks = 0
+                    fails += 1
+                    if initial and now - _BOOT_T0 < _SERVER_STARTUP_GRACE_S:
+                        _set_server_status("সার্ভার জাগছে…", "starting")
+                    else:
+                        if fails == _SERVER_HEALTH_FAIL_LIMIT:
+                            _log("supervisor: external সার্ভার সাড়া "
+                                 "দিচ্ছে না, port ব্যস্ত — অপেক্ষা "
+                                 "করছি, port ফাঁকা হলে নিজের child "
+                                 "চালু করব।")
+                        _set_server_status(
+                            "পুরোনো Sokhi আটকে থাকতে পারে বাবু — tray থেকে Quit করে আবার চালাও…",
+                            "stuck")
+                else:
+                    _server_healthy.clear()
+                    fails = 0
+                    down_checks += 1
+                    if initial:
+                        _do_spawn(is_restart=False)
+                    elif next_spawn_at is not None:
+                        if now >= next_spawn_at:
+                            stamps[:] = [t for t in stamps
+                                         if now - t < 3600]
+                            if len(stamps) >= _SERVER_MAX_RESTARTS_PER_HOUR:
+                                _set_server_status(exhausted_text,
+                                                   "failed")
+                            else:
+                                _do_spawn(is_restart=True)
+                        elif _supervisor_exhausted.is_set():
+                            _set_server_status(exhausted_text, "failed")
+                        else:
+                            _set_server_status(pending_text,
+                                               "restarting")
+                    elif down_checks >= 2:
+                        # External সার্ভার মরে গেছে — নিজের child যাক।
+                        _log("supervisor: external সার্ভার আর নেই — "
+                             "নিজের server child চালু করছি।")
+                        external_logged = False
+                        _schedule_restart(
+                            "সার্ভার বন্ধ হয়ে গেছে — নিজে আবার "
+                            "চালু করছি বাবু…")
+                    else:
+                        _set_server_status(
+                            "সার্ভার বন্ধ হয়ে গেছে — নিজে আবার "
+                            "চালু করছি বাবু…", "restarting")
+        except Exception as e:
+            _log(f"supervisor loop-এ ভুল — পাহারা চলবে: {e!r}")
+        _apply_server_banner_async()
+        _quit_event.wait(2.0)
+    _log("supervisor শেষ।")
+
+
+# ------------------------------------------- --sokhi-server mode
+def _stdio_for_server_child() -> None:
+    """Windowed exe-তে sys.stdout/stderr None থাকতে পারে — বাবা
+    process fd 1/2 sokhi-server.log-এ জুড়ে দিয়েছে, সেখানেই ফেরত
+    জোড়া দিই (না পারলে সরাসরি log ফাইল)।"""
+    for fd, name in ((1, "stdout"), (2, "stderr")):
+        if getattr(sys, name) is None:
+            stream = None
+            try:
+                stream = os.fdopen(fd, "w", encoding="utf-8",
+                                   errors="replace", closefd=False,
+                                   buffering=1)
+            except Exception:
+                stream = None
+            if stream is None:
+                try:
+                    DATA_DIR.mkdir(parents=True, exist_ok=True)
+                    stream = open(SERVER_LOG_FILE, "a",
+                                  encoding="utf-8", errors="replace",
+                                  buffering=1)
+                except Exception:
+                    stream = open(os.devnull, "w")
+            setattr(sys, name, stream)
+        try:
+            getattr(sys, name).reconfigure(encoding="utf-8",
+                                           errors="replace",
+                                           line_buffering=True)
+        except Exception:
+            pass
+
+
+def _run_server_child() -> int:
+    """--sokhi-server: শুধু sokhi.py runpy — tray/window/
+    single-instance কিছুই নয়। Env SOKHI_SERVER_CHILD=1 বসানো হয়
+    (spawn-এর সময়ও দেওয়া হয়) যাতে sokhi.py বুঝতে পারে সে UI-র
+    child, নিজে browser/watchdog খুলবে না। তবু পুরনো sokhi.py
+    শুরুতেই webbrowser.open() ডাকলে সেটা সার্ভার ওঠা পর্যন্ত চুপ
+    রাখি; পরে chat-এর 'YouTube খোলো' জাতীয় কমান্ডে আসলটা ফেরত।"""
+    os.environ["SOKHI_SERVER_CHILD"] = "1"
+    _stdio_for_server_child()
+    try:
+        faulthandler.enable(file=sys.stderr)
+    except Exception:
+        pass
+    try:
+        os.chdir(APP_DIR)
+    except Exception:
+        pass
+    if not SOKHI_PY.exists():
+        print(f"sokhi.py পাওয়া যাচ্ছে না: {SOKHI_PY}", file=sys.stderr,
+              flush=True)
+        return 2
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] server child শুরু "
+          f"(pid={os.getpid()}, sokhi.py={SOKHI_PY})", flush=True)
+    sys.argv = [str(SOKHI_PY)]
+
+    def _swallow(*a, **k):
+        return True
+
+    webbrowser.open = _swallow
+
+    def _restore_browser_open() -> None:
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            if server_up(0.5):
+                break
+            time.sleep(0.5)
+        webbrowser.open = _orig_browser_open
+
+    threading.Thread(target=_restore_browser_open, daemon=True,
+                     name="sokhi-server-browser-restore").start()
+    try:
+        runpy.run_path(str(SOKHI_PY), run_name="__main__")
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 0
+        print(f"server child exit: {code}", flush=True)
+        return code
+    except BaseException:
+        traceback.print_exc()
+        return 1
+    return 0
 
 
 # ----------------------------------------------------------------- window
 def _splash_logo_html() -> str:
     """sokhi.png (APP_DIR বা frozen হলে sys._MEIPASS) পেলে base64 <img>,
-    নইলে CSS orb।"""
+    নইলে CSS orb। বড় ছবি (>300KB) হলে orb — splash হালকা থাকুক।"""
     try:
         candidates = [PNG_FILE]
         meipass = getattr(sys, "_MEIPASS", None)
@@ -1401,7 +1968,7 @@ def _splash_logo_html() -> str:
             candidates.insert(0, Path(meipass) / "sokhi.png")
         for cand in candidates:
             try:
-                if cand.exists():
+                if cand.exists() and cand.stat().st_size <= 300 * 1024:
                     b64 = base64.b64encode(cand.read_bytes()).decode("ascii")
                     return (f'<img src="data:image/png;base64,{b64}" '
                             'alt="Sokhi" style="width:110px;height:110px;'
@@ -1436,10 +2003,22 @@ def _build_splash_html() -> str:
 <p class="small" id="step">Sokhi চালু হচ্ছে…</p></body></html>"""
 
 
-try:
-    SPLASH_HTML = _build_splash_html()
-except Exception:
-    SPLASH_HTML = """<!doctype html>
+# v2.11: splash HTML import-এর সময় বানানো নয় (logo base64 পড়া
+# ভারী কাজ) — জানালা খোলার সময় একবার বানিয়ে cache। Server
+# child/mux/watchdog process-এ এই খরচ একদমই পড়ে না।
+_splash_html_cache = [None]
+
+
+def _get_splash_html() -> str:
+    if _splash_html_cache[0] is None:
+        try:
+            _splash_html_cache[0] = _build_splash_html()
+        except Exception:
+            _splash_html_cache[0] = _SPLASH_FALLBACK_HTML
+    return _splash_html_cache[0]
+
+
+_SPLASH_FALLBACK_HTML = """<!doctype html>
 <html lang="bn"><head><meta charset="utf-8">
 <title>Sokhi</title>
 <style>
@@ -1473,25 +2052,31 @@ def _splash_step(window, text: str) -> None:
 
 
 def _load_when_ready(window) -> None:
+    """সার্ভার সুস্থ হলেই splash থেকে আসল পেজে যাও। মাঝখানের
+    অবস্থা (জাগছে/আটকে গেছে/restart) supervisor-এর status-ই
+    splash step-এ দেখায়; সার্ভার সেরে উঠতে দেরি হলেও এখানে
+    হাল ছাড়া হয় না — সুস্থ হলেই পেজ খুলবে। পেজ লোডের পর
+    সার্ভার আটকালে banner supervisor-ই বসায়/সরায়।"""
     _t0 = time.time()
-    _splash_step(window, "সার্ভার জাগছে…")
-    for _ in range(360):  # সর্বোচ্চ ~90 সেকেন্ড
-        if _server_error:
-            _splash_step(window, "সমস্যা হয়েছে — data/sokhi-app.log দেখো")
-            return
-        if server_up(0.5):
+    _apply_server_banner_async()
+    while not _quit_event.is_set():
+        if _health_check(1.0)[0]:
             break
-        _el = int(time.time() - _t0)
-        if _el >= 3:
-            _splash_step(window,
-                         f"সার্ভার জাগছে… ({_el} সেকেন্ড) একটু অপেক্ষা করো বাবু")
-        time.sleep(1.0)
+        _quit_event.wait(1.0)
+    if _quit_event.is_set():
+        return
     _splash_step(window, "পেজ খুলছি…")
     try:
         window.load_url(URL)
     except Exception as e:
         _log(f"উইন্ডোতে পেজ লোড ব্যর্থ: {e!r}")
     _log(f"জানালায় পেজ লোড: {time.time() - _t0:.1f}s")
+    # Navigation শেষ হলে বর্তমান অবস্থা আবার বসাও (banner থাকলে
+    # থাকুক, সুস্থ হলে ✓ দেখিয়ে সরে যাক)।
+    for delay in (1.0, 3.0):
+        if _quit_event.wait(delay):
+            return
+        _apply_server_banner_async()
 
 
 
@@ -1506,7 +2091,10 @@ def _load_when_ready(window) -> None:
 # সবই try/except — ব্যর্থ হলে app ভাঙবে না, log-এ নোট থাকবে।
 
 def _webview2_storage() -> str:
-    path = DATA_DIR / "webview2"
+    # v2.11: আগের চালুতে profile lock-এ জানালা আটকে থাকলে flag থাকে,
+    # তখন বিকল্প profile — পুরোনো profile মোছা হয় না, শুধু পাশ কাটানো।
+    alt = (DATA_DIR / "webview2-use-alt.flag").exists()
+    path = DATA_DIR / ("webview2-alt" if alt else "webview2")
     try:
         path.mkdir(parents=True, exist_ok=True)
     except Exception:
@@ -1605,7 +2193,7 @@ def _open_pywebview() -> bool:
     _set_autoplay_arg()  # v2.10: env BEFORE any window is created
     try:
         window = webview.create_window(
-            APP_NAME, html=SPLASH_HTML, js_api=_api, width=1280,
+            APP_NAME, html=_get_splash_html(), js_api=_api, width=1280,
             height=860, min_size=(900, 600))
         _main_window = window
         # Close/Minimize = বন্ধ নয়, tray-তে hide (quit শুধু tray থেকে)
@@ -1649,6 +2237,18 @@ def _open_pywebview() -> bool:
                      "সমর্থিত নয় এই সংস্করণে)")
             except TypeError:
                 webview.start()
+        except Exception as e:
+            # WebView2 profile lock / Defender প্রথম scan জাতীয় বাধা:
+            # পরের চালুতে বিকল্প profile, এবার browser app মোডে জানালা
+            # খুলুক — "not responding" হয়ে ঝুলে থাকা নয়।
+            _log(f"WebView2 জানালা আটকে গেছে ({e!r}) — পরের চালুতে "
+                 "বিকল্প profile ব্যবহার হবে, এবার browser মোডে খুলছি।")
+            try:
+                (DATA_DIR / "webview2-use-alt.flag").write_text(
+                    time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+            except Exception:
+                pass
+            return False
         # উইন্ডো (লুকানো হলেও) চলা পর্যন্ত এখানেই থাকে
         return True
     except Exception as e:
@@ -1679,28 +2279,28 @@ def _find_app_browser() -> str | None:
     return None
 
 
-def _keep_alive_until_server_dies(thread: threading.Thread | None) -> None:
-    """Browser-fallback মোডে সার্ভার আমাদের process-এই থাকে — launcher
-    বেঁচে না থাকলে Sokhi-ও বন্ধ। তাই সার্ভার-thread শেষ না হওয়া
-    পর্যন্ত (বা tray থেকে quit flag এলে) অপেক্ষা। (pywebview মোডে
-    এই পথ লাগে না।)"""
+def _keep_alive(supervisor_thread: threading.Thread | None) -> None:
+    """Browser-fallback মোডে launcher বেঁচে না থাকলে supervisor-ও
+    নেই, server child অনাথ হয়ে যাবে। তাই keep-alive এখন
+    supervisor/quit ভিত্তিক: quit (tray/quit flag/Ctrl+C) না এলে
+    আর supervisor চললে অপেক্ষা — child সাময়িক মরে restart
+    হলেও launcher থাকে। (pywebview মোডে এই পথ লাগে না।)"""
     try:
         while not _quit_event.is_set():
-            if thread is not None and not thread.is_alive():
+            if (supervisor_thread is not None
+                    and not supervisor_thread.is_alive()):
                 break
-            time.sleep(1.0)
+            _quit_event.wait(1.0)
     except KeyboardInterrupt:
-        pass
+        _quit_event.set()
 
 
-def open_window(server_thread: threading.Thread | None,
-                we_started_server: bool) -> bool:
+def open_window(supervisor_thread: threading.Thread | None) -> bool:
     # ১) নিজের আসল উইন্ডো (pywebview)
     if _open_pywebview():
         return True
-    # Fallback মোডেও tray চলতে থাকে (আগেই চালু হয়েছে) — keep-alive
-    # loop _quit_event দেখে, tray থেকে "সম্পূর্ণ বন্ধ করো" দিলেই থামে।
-    keep_alive = we_started_server or _tray_icon is not None
+    # Fallback মোডেও tray/supervisor চলতে থাকে — keep-alive
+    # _quit_event দেখে, tray থেকে "সম্পূর্ণ বন্ধ করো" দিলেই থামে।
     # ২) Edge/Chrome --app মোড (ট্যাব/অ্যাড্রেস বার ছাড়া)
     exe = _find_app_browser()
     if exe:
@@ -1708,8 +2308,7 @@ def open_window(server_thread: threading.Thread | None,
             subprocess.Popen([exe, f"--app={URL}",
                               "--window-size=1280,860"])
             _log(f"browser --app মোডে খোলা হলো: {exe}")
-            if keep_alive:
-                _keep_alive_until_server_dies(server_thread)
+            _keep_alive(supervisor_thread)
             return True
         except Exception as e:
             _log(f"--app মোড ব্যর্থ: {e!r}")
@@ -1717,8 +2316,7 @@ def open_window(server_thread: threading.Thread | None,
     try:
         if _orig_browser_open(URL):
             _log("সাধারণ browser-এ খোলা হলো")
-            if keep_alive:
-                _keep_alive_until_server_dies(server_thread)
+            _keep_alive(supervisor_thread)
             return True
     except Exception as e:
         _log(f"browser খোলা ব্যর্থ: {e!r}")
@@ -1733,12 +2331,24 @@ def main() -> int:
         _log("Sokhi আগেই চলছে — দ্বিতীয় জানালা নয়, চলমানটাই সামনে "
              "আনছি।")
         _request_show_main()
+        # পুরোনো instance আটকে থাকলে চুপচাপ exit নয় — স্পষ্ট বার্তা।
+        time.sleep(3)
+        if not _health_check(1.5)[0]:
+            msg = ("আগের Sokhi আটকে আছে বাবু — tray আইকনে right-click "
+                   "করে Quit করো, না হলে Task Manager থেকে Sokhi "
+                   "End task করে আবার চালাও।")
+            _log(msg)
+            if _IS_WINDOWS:
+                try:
+                    ctypes.windll.user32.MessageBoxW(  # type: ignore
+                        None, msg, "Sokhi", 0x40)
+                except Exception:
+                    pass
         return 0
     _boot_log("single-instance acquired")
     # --explain <path>: mux-এর বাইরে, main-এর একদম শুরুতে ধরা হয়;
     # আসল কাজটা সার্ভার ওঠার পর (_do_explain)।
     explain_path = _parse_explain_arg()
-    _boot_t0 = time.time()
     try:
         _load_settings()
     except Exception as e:
@@ -1749,31 +2359,15 @@ def main() -> int:
              "Sokhi.exe অবশ্যই sokhi.py-র পাশের ফোল্ডারেই থাকতে হবে।")
         return 2
 
-    # v2.6 startup: সার্ভার thread আগে ছাড়ো, জানালা (splash) সঙ্গে
-    # সঙ্গে খোলো — সার্ভারের জন্য অপেক্ষা করে বসে থাকা নয়। tray/
-    # hotkey/health জাতীয় background সেবা আলাদা thread-এ, boot
-    # আটকায় না।
-    server_thread = None
-    we_started = False
-    if server_up(0.25):
-        _log("সার্ভার আগেই চলছে — দ্বিতীয় কপি নয়, শুধু উইন্ডো খুলছি।")
-    else:
-        server_thread = threading.Thread(target=_run_server_thread,
-                                         name="sokhi-server", daemon=True)
-        server_thread.start()
-        we_started = True
-
-        def _restore_browser_open():
-            if wait_for_server():
-                webbrowser.open = _orig_browser_open
-                _log(f"সার্ভার চালু: {URL} "
-                     f"({time.time() - _boot_t0:.1f}s)")
-            else:
-                _log(f"সার্ভার উঠল না। ত্রুটি: "
-                     f"{_server_error or 'অজানা'} — বিস্তারিত: {LOG_FILE}")
-
-        threading.Thread(target=_restore_browser_open, daemon=True,
-                         name="sokhi-boot-watch").start()
+    # v2.11 startup: supervisor আগে ছাড়ো (সে-ই দরকার হলে server
+    # child spawn করে, external সার্ভার থাকলে শুধু নজর রাখে),
+    # জানালা (splash) সঙ্গে সঙ্গে খোলো — সার্ভারের জন্য অপেক্ষা করে
+    # বসে থাকা নয়, UI process-এ ভারী কাজও নয়। tray/hotkey/health
+    # জাতীয় background সেবা আগের মতোই stagger-এ, boot আটকায় না।
+    supervisor_thread = threading.Thread(
+        target=_supervisor_loop, name="sokhi-supervisor", daemon=True)
+    supervisor_thread.start()
+    _boot_log("supervisor started")
 
     def _bg_services():
         time.sleep(0.5)  # জানালা আগে; ভেতরের plan নিজেই stagger করে
@@ -1786,21 +2380,39 @@ def main() -> int:
                      name="sokhi-bg-services").start()
 
     if explain_path:
-        try:
-            if wait_for_server():
-                webbrowser.open = _orig_browser_open
-                _do_explain(explain_path)
-        except Exception as e:
-            _log(f"--explain সামলাতে ভুল: {e!r}")
+        def _explain_when_ready():
+            try:
+                if wait_for_server():
+                    _do_explain(explain_path)
+                else:
+                    _log("--explain: সার্ভার সুস্থ হলো না, পাঠানো হলো না।")
+            except Exception as e:
+                _log(f"--explain সামলাতে ভুল: {e!r}")
+
+        threading.Thread(target=_explain_when_ready, daemon=True,
+                         name="sokhi-explain").start()
 
     _boot_log("opening window")
-    ok = open_window(server_thread, we_started)
+    try:
+        ok = open_window(supervisor_thread)
+    except KeyboardInterrupt:
+        ok = True
     if not ok:
-        _log("কোনো উইন্ডোই খোলা গেল না — সার্ভার চালু রেখে অপেক্ষা করছি; "
-             f"browser-এ {URL} খুললেই Sokhi পাবে।")
-        if we_started:
-            _keep_alive_until_server_dies(server_thread)
+        _log("কোনো উইন্ডোই খোলা গেল না — supervisor চালু রেখে "
+             f"অপেক্ষা করছি; browser-এ {URL} খুললেই Sokhi পাবে। "
+             "বন্ধ করতে tray মেনু থেকে 'সম্পূর্ণ বন্ধ করো'।")
+        _keep_alive(supervisor_thread)
+        _quit_event.set()
+        _stop_server_child("উইন্ডো খোলা যায়নি, quit")
         return 4
+    # জানালা শেষ / fallback keep-alive শেষ (quit) — child অনাথ
+    # রেখে যাওয়া নয়; external সার্ভার হলে _stop কিছুই করে না।
+    # Tray quit sequence চললে সে child থামানো পর্যন্ত অপেক্ষা করো,
+    # নইলে main আগেই ফিরে os._exit করে orphan রেখে যেতে পারে।
+    if _quit_started.is_set():
+        _quit_child_stopped.wait(10)
+    _quit_event.set()
+    _stop_server_child("উইন্ডো বন্ধ")
     _log("উইন্ডো বন্ধ — Sokhi বন্ধ হচ্ছে।")
     return 0
 
@@ -1810,13 +2422,24 @@ if __name__ == "__main__":
         _stdio_to_log()
         sys.exit(_light_watchdog_main(int(sys.argv[2]),
                                       int(sys.argv[3])))
+    # mux আগে: server child-এর ভেতর থেকে আসা "-m/-c" ডাকগুলো
+    # env SOKHI_SERVER_CHILD উত্তরাধিকার পেলেও Python-এর মতোই চলবে।
     if _mux_if_needed():
         sys.exit(0)  # mux ভেতরেই exit করেছে; এখানে পৌঁছানোর কথা নয়
+    if len(sys.argv) >= 2 and sys.argv[1] == "--sokhi-server":
+        # Server child: tray/window/single-instance কিছুই নয়।
+        sys.exit(_run_server_child())
     code = 0
     try:
         code = main()
+    except KeyboardInterrupt:
+        code = 130
     except Exception as e:
         _log(f"অপ্রত্যাশিত ভুল: {e!r}")
         code = 1
-    # daemon server-thread যেন ঝুলে না থাকে — process এখানেই শেষ
+    # Server child অনাথ রেখে process শেষ নয় (external হলে no-op)।
+    if _quit_started.is_set():
+        _quit_child_stopped.wait(10)
+    _quit_event.set()
+    _stop_server_child("launcher শেষ")
     os._exit(code)
