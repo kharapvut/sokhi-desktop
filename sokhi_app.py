@@ -130,7 +130,7 @@ CONFIG_FILE = DATA_DIR / "config.json"
 VERSION_FILE = DATA_DIR / "version.json"
 SAFE_MODE_FLAG = DATA_DIR / "safe-mode.flag"      # v2.12 safe mode
 LAUNCHER_DIAG_FILE = DATA_DIR / "launcher-diag.json"  # v2.12 diagnostic
-LAUNCHER_VERSION = "2.13"
+LAUNCHER_VERSION = "2.14"
 
 
 def _detect_safe_mode() -> tuple:
@@ -219,12 +219,14 @@ _splash_push_lock = threading.Lock()
 
 # WebView2 watchdog-এর milestone (v2.12 safe path)
 _gui_loop_running = threading.Event()
-_page_loaded = threading.Event()
+_page_loaded = threading.Event()  # load_url নির্দেশ দেওয়া হয়েছে
+_page_loaded_real = threading.Event()  # v2.14: navigation সত্যিই শেষ
+_page_load_issued_at = [0.0]
 _webview_watchdog_cancel = threading.Event()
 _browser_fallback_opened = threading.Event()
 _webview_failed = [False]     # start ব্যর্থ/timeout হয়েছে কি না
 _health_ok_at = [0.0]         # প্রথম health সফল হওয়ার সময়
-_WEBVIEW_TIMEOUT_S = 20.0     # জানালা সাড়া না দিলে browser fallback
+_WEBVIEW_TIMEOUT_S = 12.0     # জানালা সাড়া না দিলে browser fallback
 _WEBVIEW_WATCH_S = 300.0      # watchdog শুধু চালুর প্রথম ৫ মিনিট
 
 _diag_extra = {}
@@ -614,6 +616,10 @@ def _heartbeat_pump() -> None:
 def _ui_ping_loop(window) -> None:
     """evaluate_js round-trip = UI thread alive. If the UI hangs this
     thread blocks inside evaluate_js and the heartbeat goes stale."""
+    # v2.14: পেজ সত্যিই লোড হওয়ার আগে evaluate_js ping নয় —
+    # লোডের মাঝে UI queue-তে চাপ পড়ে জানালা সাদা/আটকে যেত।
+    while not _quit_event.is_set() and not _page_loaded_real.is_set():
+        _quit_event.wait(1.0)
     _heartbeat["armed"] = True
     _heartbeat_pump()
     while not _quit_event.is_set():
@@ -622,7 +628,7 @@ def _ui_ping_loop(window) -> None:
         except Exception:
             return
         _heartbeat_pump()
-        _quit_event.wait(2.0)
+        _quit_event.wait(5.0)
 
 
 def _heartbeat_watcher() -> None:
@@ -1109,6 +1115,12 @@ class Api:
     def show_main(self):
         show_main()
 
+    def open_browser(self):
+        # v2.14: splash-এর বোতাম — জানালা আটকালে browser-এ খোলো।
+        threading.Thread(
+            target=lambda: _open_browser_fallback("splash বোতাম"),
+            name="sokhi-open-browser", daemon=True).start()
+
     def toggle_fullscreen(self):
         global _is_fullscreen
         try:
@@ -1583,17 +1595,35 @@ def _start_background_services() -> None:
     def _thread(name, fn):
         return lambda: threading.Thread(target=fn, name=name,
                                         daemon=True).start()
-    plan = [
-        (0, "toast watcher", _thread("sokhi-toast", _toast_watcher_loop)),
-        (0, "tray", _start_tray),
-        (0, "hotkey", _thread("sokhi-hotkey", _hotkey_loop)),
-        (0, "show-flag", _thread("sokhi-showflag", _show_flag_watcher)),
-        (0, "heartbeat", _thread("sokhi-heartbeat", _heartbeat_watcher)),
-        (15, "clipboard", _thread("sokhi-clipboard", _clipboard_loop)),
-        (30, "update check", _thread("sokhi-update", _update_check_once)),
-        (60, "PC health", _thread("sokhi-health", _health_loop)),
-        (60, "eye break", _thread("sokhi-eye", _eye_break_loop)),
-    ]
+    # v2.14: tray/hotkey/toast পেজ লোডের সঙ্গে একই সেকেন্ডে নয় —
+    # _bg_services পেজ লোডের পর ডাকে, তার ওপর এখানেও stagger।
+    # Safe mode-এ শুধু heartbeat/show-flag/toast, বাকি সব বন্ধ।
+    if _SAFE_MODE:
+        plan = [
+            (0, "heartbeat", _thread("sokhi-heartbeat",
+                                     _heartbeat_watcher)),
+            (2, "show-flag", _thread("sokhi-showflag",
+                                     _show_flag_watcher)),
+            (5, "toast watcher", _thread("sokhi-toast",
+                                         _toast_watcher_loop)),
+        ]
+    else:
+        plan = [
+            (0, "heartbeat", _thread("sokhi-heartbeat",
+                                     _heartbeat_watcher)),
+            (3, "toast watcher", _thread("sokhi-toast",
+                                         _toast_watcher_loop)),
+            (6, "tray", _start_tray),
+            (9, "hotkey", _thread("sokhi-hotkey", _hotkey_loop)),
+            (9, "show-flag", _thread("sokhi-showflag",
+                                     _show_flag_watcher)),
+            (20, "clipboard", _thread("sokhi-clipboard",
+                                      _clipboard_loop)),
+            (35, "update check", _thread("sokhi-update",
+                                         _update_check_once)),
+            (60, "PC health", _thread("sokhi-health", _health_loop)),
+            (60, "eye break", _thread("sokhi-eye", _eye_break_loop)),
+        ]
 
     def _run_plan():
         t0 = time.time()
@@ -2284,7 +2314,7 @@ def _splash_logo_html() -> str:
 
 
 def _build_splash_html() -> str:
-    logo = _splash_logo_html()
+    logo = '<div class="orb"></div>'  # v2.14: base64 ছবি নয়, হালকা splash
     # v2.12: জানালা খোলার আগের ধাপগুলোও checklist-এ দেখাও
     try:
         with _boot_steps_lock:
@@ -2316,7 +2346,7 @@ def _build_splash_html() -> str:
 <p>তোমার নিজের AI সঙ্গী — সম্পূর্ণ ফ্রি, তোমার PC-তেই</p>
 <p class="safe" id="safe-mode">Safe mode চালু আছে বাবু</p>
 <p class="small" id="step">{current}</p>
-<ul id="steps">{steps_html}</ul></body></html>"""
+<ul id="steps">{steps_html}</ul><button onclick="window.pywebview&&window.pywebview.api&&window.pywebview.api.open_browser()" style="margin-top:10px;padding:10px 22px;border:0;border-radius:999px;background:#38bdf8;color:#082f49;font:600 15px sans-serif;cursor:pointer">জানালা আটকালে browser-এ খোলো</button></body></html>"""
 
 
 # v2.11: splash HTML import-এর সময় বানানো নয় (logo base64 পড়া
@@ -2394,6 +2424,7 @@ def _load_when_ready(window) -> None:
     _boot_step("page", "Sokhi-র পেজ খুলছি…")
     _splash_step(window, "পেজ খুলছি…")
     try:
+        _page_load_issued_at[0] = time.time()
         window.load_url(URL)
         _page_loaded.set()
         _boot_step("page", "পেজ খোলার নির্দেশ দেওয়া হয়েছে ✓",
@@ -2427,7 +2458,10 @@ def _webview2_storage() -> str:
     # v2.11: আগের চালুতে profile lock-এ জানালা আটকে থাকলে flag থাকে,
     # তখন বিকল্প profile — পুরোনো profile মোছা হয় না, শুধু পাশ কাটানো।
     alt = (DATA_DIR / "webview2-use-alt.flag").exists()
-    path = DATA_DIR / ("webview2-alt" if alt else "webview2")
+    # v2.14: safe/normal আলাদা profile — একই folder দুই process
+    # ধরলে দ্বিতীয় জানালা সাদা হয়ে ঝুলে থাকে।
+    base = "webview2-safe" if _SAFE_MODE else "webview2"
+    path = DATA_DIR / (base + "-alt" if alt else base)
     try:
         path.mkdir(parents=True, exist_ok=True)
     except Exception:
@@ -2439,7 +2473,8 @@ def _set_autoplay_arg() -> None:
     try:
         key = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
         cur = os.environ.get(key, "")
-        flag = "--autoplay-policy=no-user-gesture-required"
+        flag = ("--autoplay-policy=no-user-gesture-required "
+                "--disable-gpu")  # v2.14: সাদা জানালা/GPU hang এড়াতে
         if flag not in cur:
             os.environ[key] = (cur + " " + flag).strip()
     except Exception as e:
@@ -2583,6 +2618,15 @@ def _webview_watchdog() -> None:
                     _open_browser_fallback(
                         "সার্ভার ঠিক আছে কিন্তু জানালায় পেজ খুলছে না")
                     return
+            elif (_page_load_issued_at[0]
+                    and not _page_loaded_real.is_set()
+                    and now - _page_load_issued_at[0]
+                    > _WEBVIEW_TIMEOUT_S):
+                # v2.14: load_url ডাকা মানেই পেজ আসা নয় — navigation
+                # শেষ না হলে browser fallback, সাদা জানালায় ঝোলা নয়।
+                _open_browser_fallback(
+                    "পেজ লোড শেষ হচ্ছে না, জানালা সাদা")
+                return
             elif _heartbeat["armed"]:
                 stall = now - _heartbeat["ts"]
                 if stall > _WEBVIEW_TIMEOUT_S:
@@ -2629,6 +2673,15 @@ def _open_pywebview() -> bool:
             window.events.minimized += _on_main_minimized
         except Exception as e:
             _log(f"minimized event বাঁধা গেল না: {e!r}")
+        def _on_loaded(*a, **k):
+            _page_loaded_real.set()
+            _boot_step("page", "পেজ সত্যিই খুলেছে ✓", done=True)
+            _log("পেজ navigation শেষ (loaded event) ✓")
+        try:
+            window.events.loaded += _on_loaded
+        except Exception as e:
+            _log(f"loaded event বাঁধা গেল না: {e!r}")
+            _page_loaded_real.set()  # watchdog ভুল fallback না দিক
         threading.Thread(target=_load_when_ready, args=(window,),
                          daemon=True).start()
         threading.Thread(target=_mic_permission_watcher, args=(window,),
@@ -2643,11 +2696,26 @@ def _open_pywebview() -> bool:
             _heartbeat_pump()
             threading.Thread(target=_ui_ping_loop, args=(window,),
                              name="sokhi-ui-ping", daemon=True).start()
-            try:
-                if _setting("mini_on"):
-                    _create_mini_window()
-            except Exception as e:
-                _log(f"mini window বানানো গেল না — main চলবে: {e!r}")
+            # v2.14: mini (দ্বিতীয় WebView2) পেজ লোডের ২০ সেকেন্ড
+            # পরে, safe mode-এ একদম নয় — boot-এ UI চাপ নয়।
+            def _mini_later():
+                if _SAFE_MODE:
+                    return
+                for _ in range(60):
+                    if _quit_event.is_set():
+                        return
+                    if _page_loaded_real.is_set():
+                        break
+                    _quit_event.wait(1.0)
+                if _quit_event.wait(20):
+                    return
+                try:
+                    if _setting("mini_on"):
+                        _create_mini_window()
+                except Exception as e:
+                    _log(f"mini window বানানো গেল না — main চলবে: {e!r}")
+            threading.Thread(target=_mini_later, name="sokhi-mini-later",
+                             daemon=True).start()
             _boot_log("gui loop running, mini window ready")
         try:
             # v2.10: force EdgeChromium (no silent MSHTML fallback),
@@ -2836,7 +2904,13 @@ def main() -> int:
     _boot_step("server", "সার্ভার চালু করছি (supervisor পাহারায়)…")
 
     def _bg_services():
-        time.sleep(0.5)  # জানালা আগে; ভেতরের plan নিজেই stagger করে
+        # v2.14: পেজ সত্যিই লোড হওয়ার পর background সেবা —
+        # সর্বোচ্চ ২৫ সেকেন্ড অপেক্ষা, তারপর যাই হোক চালু।
+        for _ in range(25):
+            if _quit_event.is_set() or _page_loaded_real.is_set():
+                break
+            _quit_event.wait(1.0)
+        _quit_event.wait(2)
         try:
             _start_background_services()
         except Exception as e:
