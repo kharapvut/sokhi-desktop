@@ -72,6 +72,28 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+def _pyinstaller_hidden_imports():
+    """v2.13: sokhi.py runpy দিয়ে চলে বলে PyInstaller ওর import
+    দেখতে পায় না — html.parser missing হয়ে server মরছিল। এখানে
+    sokhi.py-র সব stdlib/third-party import লিখে রাখা হলো যাতে
+    frozen exe-তে সব bundle হয়। এই function ডাকা হয় না।"""
+    import base64, collections, copy, csv, ctypes, datetime, gzip
+    import hashlib, hmac, html, html.entities
+    import html.parser
+    import http.client, http.server, importlib.util, io, ipaddress
+    import json, math, os, pathlib, platform, random, re, secrets
+    import shutil, socket, struct, subprocess, sys, threading, time
+    import unicodedata, urllib.error, urllib.parse, urllib.request
+    import wave, webbrowser, xml.etree.ElementTree, zlib
+    try:
+        import winreg  # Windows-only
+    except Exception:
+        pass
+    try:
+        import PIL, PIL.Image, segno, edge_tts, edge_tts.__main__
+    except Exception:
+        pass
+
 # v2.6 startup: edge_tts এখানে import নয় (frozen exe-তে ভারী) —
 # build-sokhi-exe.bat-এ --hidden-import edge_tts আছে, bundle-এ
 # ঠিকই ঢুকবে; দরকার হলে sokhi.py নিজে খুঁজে নেয়।
@@ -108,7 +130,7 @@ CONFIG_FILE = DATA_DIR / "config.json"
 VERSION_FILE = DATA_DIR / "version.json"
 SAFE_MODE_FLAG = DATA_DIR / "safe-mode.flag"      # v2.12 safe mode
 LAUNCHER_DIAG_FILE = DATA_DIR / "launcher-diag.json"  # v2.12 diagnostic
-LAUNCHER_VERSION = "2.12"
+LAUNCHER_VERSION = "2.13"
 
 
 def _detect_safe_mode() -> tuple:
@@ -1746,7 +1768,7 @@ def _apply_server_banner() -> None:
             "e.style.cssText='position:fixed;top:14px;left:50%%;"
             "transform:translateX(-50%%);z-index:2147483647;"
             "background:rgba(13,19,48,.94);color:#e8ecff;"
-            "padding:10px 18px;border-radius:999px;"
+            "padding:10px 18px;border-radius:18px;line-height:1.5;"
             "font:600 14px \"Hind Siliguri\",\"Nirmala UI\",sans-serif;"
             "box-shadow:0 8px 30px rgba(0,0,0,.35);"
             "pointer-events:none;max-width:92vw;text-align:center';"
@@ -1881,6 +1903,33 @@ def _quit_flag_active() -> bool:
         return False
 
 
+def _server_child_error_text() -> str:
+    """Server child মরলে log-এর শেষ থেকে স্পষ্ট Bangla কারণ।
+    Import error হলে module-এর নাম + করণীয় — চুপচাপ ঝুলবে না।"""
+    try:
+        tail = SERVER_LOG_FILE.read_bytes()[-20000:].decode(
+            "utf-8", errors="replace")
+    except Exception:
+        return ""
+    import re as _re
+    m = None
+    for m in _re.finditer(r"No module named '([^']+)'", tail):
+        pass
+    if m:
+        return ("সার্ভার চালু হয়নি বাবু — ভেতরের অংশ '%s' পাওয়া "
+                "যায়নি। করণীয়: Sokhi-Update-One-Click.bat চালাও, "
+                "build চাইলে Y দাও, তারপর Desktop আইকন থেকে চালাও।"
+                % m.group(1))
+    if "Traceback" in tail:
+        lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+        last = lines[-1][:160] if lines else ""
+        if last:
+            return ("সার্ভার চালু হয়নি বাবু — কারণ: %s। করণীয়: "
+                    "updater চালিয়ে build-এ Y দাও, তবু হলে "
+                    "data/sokhi-server.log পাঠাও।" % last)
+    return ""
+
+
 # ------------------------------------------- supervisor
 def _supervisor_loop() -> None:
     """Server পাহারা: প্রতি ~২ সেকেন্ডে child poll + health।
@@ -1912,8 +1961,8 @@ def _supervisor_loop() -> None:
             next_spawn_at = stamps[0] + 3600  # ঘণ্টা ঘুরলে আবার চেষ্টা
             _log("supervisor: ঘণ্টায় ৫ বার restart সীমা শেষ — "
                  "আপাতত থামছি, log দেখো (data/sokhi-server.log)।")
-            _set_server_status(exhausted_text, "failed")
-            show_toast("Sokhi সার্ভার", exhausted_text)
+            _set_server_status(text if "করণীয়" in text else exhausted_text, "failed")
+            show_toast("Sokhi সার্ভার", text if "করণীয়" in text else exhausted_text)
             return
         streak += 1
         delay = min(30.0, float(2 ** streak))  # 2,4,8,16,30…
@@ -1989,8 +2038,12 @@ def _supervisor_loop() -> None:
                             "পুরোনো Sokhi আটকে থাকতে পারে বাবু — tray থেকে Quit করে আবার চালাও…",
                             "stuck")
                     else:
+                        _err = _server_child_error_text()
+                        if _err:
+                            _log("server child error: " + _err)
+                            show_toast("Sokhi সার্ভার", _err)
                         _schedule_restart(
-                            "সার্ভার বন্ধ হয়ে গেছে — নিজে আবার "
+                            _err or "সার্ভার বন্ধ হয়ে গেছে — নিজে আবার "
                             "চালু করছি বাবু…")
                 else:
                     healthy, _busy = _health_check()
@@ -2192,6 +2245,14 @@ def _run_server_child() -> int:
         code = e.code if isinstance(e.code, int) else 0
         print(f"server child exit: {code}", flush=True)
         return code
+    except ModuleNotFoundError as e:
+        print("সার্ভার চালু হয়নি বাবু — ভেতরের অংশ '%s' পাওয়া "
+              "যায়নি। করণীয়: Sokhi-Update-One-Click.bat চালাও, "
+              "build চাইলে Y দাও, তারপর Desktop আইকন থেকে চালাও।"
+              % (getattr(e, "name", "") or e), file=sys.stderr,
+              flush=True)
+        traceback.print_exc()
+        return 1
     except BaseException:
         traceback.print_exc()
         return 1
