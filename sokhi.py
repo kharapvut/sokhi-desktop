@@ -28024,6 +28024,954 @@ button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-vis
  }catch(e5){}
 })();
 </script>
+
+<!-- v2.4.0: Muse-style clean layout + animated character + live call -->
+<!-- ============================================================
+  Desktop Sokhi v2.4.0 — layout overlay fragment (Muse-style clean)
+  INTEGRATION: paste this whole fragment at the END of the page in
+  app/sokhi.py, right before </body> (after the v2.3.0 overlay),
+  so its CSS wins at equal specificity. No other change needed:
+  every old id / onclick / function stays untouched.
+  - JS only: builds the ☰ drawer, MOVES existing elements into it
+    (#leftcol whole, .nodes, .quick, #examform), moves the <h1>
+    into the small header, moves #examchip + #v240char (if the
+    character worker's element exists) to the top of the chat
+    column, and toggles the drawer. All wrapped in try/catch:
+    if anything fails, body never gets .v240-on and the old
+    3-column layout simply stays as it was.
+  - #v240char (character worker): expected to be a normal in-flow
+    element (not position:fixed). Put the character snippet BEFORE
+    this fragment, or anywhere in the DOM — this script also
+    re-checks once after 900ms and moves it above the chat tabs.
+  - Version label: <span id="v240ver"> is created by the JS with
+    text "v2.4"; integrator may set its textContent to the exact
+    APP_VERSION after paste-in.
+  ============================================================ -->
+<style>
+/* ===== v2.4.0 layout: light, calm, one centred chat column ===== */
+
+/* --- 5. light soft background; theme accent kept, surfaces lightened --- */
+:root{
+ --v240-col:760px;                 /* chat + composer column width */
+ --v240-shadow:0 1px 2px rgba(28,39,51,.05),0 10px 32px rgba(28,39,51,.09);
+ --v240-ease:cubic-bezier(.22,.8,.32,1);
+}
+body,body[data-theme="blue"]{
+ --bg:#f7f9fb;--panel:#ffffff;--panel2:#eef3f7;--line:#dde6ee;
+ --txt:#1c2733;--muted:#5b6d7f;--deep:#256f96;
+}
+body[data-theme="purple"]{
+ --bg:#f8f7fc;--panel:#ffffff;--panel2:#f0edf8;--line:#e1dbf0;
+ --txt:#262038;--muted:#655d7d;--deep:#6b4fa3;
+}
+body[data-theme="gold"]{
+ --bg:#fbf9f3;--panel:#ffffff;--panel2:#f5efdd;--line:#e7dec6;
+ --txt:#2e2a1c;--muted:#746a52;--deep:#8a6d1a;
+}
+body[data-theme="pink"]{
+ --bg:#fdf7fa;--panel:#ffffff;--panel2:#f9ecf2;--line:#efdae5;
+ --txt:#33222c;--muted:#7d6472;--deep:#9c4a76;
+}
+body[data-theme="soft"]{
+ --bg:#f5f8f6;--panel:#ffffff;--panel2:#eaf1ec;--line:#d8e4db;
+ --txt:#21302a;--muted:#5c7064;--deep:#4f7f70;
+}
+body{background:var(--bg);color:var(--txt);font-size:16px;line-height:1.6}
+/* kill the v2.3 gradient aura: one barely-there tint at the top */
+body::before{background:radial-gradient(900px 420px at 50% -12%,rgba(58,166,214,.07) 0%,transparent 65%)}
+@supports (background:color-mix(in srgb,red 50%,blue)){
+ body::before{background:radial-gradient(900px 420px at 50% -12%,color-mix(in srgb,var(--accent) 9%,transparent) 0%,transparent 65%)}
+}
+::selection{background:var(--panel2);color:var(--txt)}
+*{scrollbar-color:rgba(28,39,51,.25) transparent}
+*::-webkit-scrollbar-thumb{background:rgba(28,39,51,.22)}
+*::-webkit-scrollbar-thumb:hover{background:rgba(28,39,51,.36)}
+
+/* light surfaces for everything that hardcoded dark colours */
+input,button,select,textarea{background:var(--panel);color:var(--txt);border:1px solid var(--line)}
+button:hover{border-color:var(--accent);background:var(--panel2)}
+.card,.agentcard,#pinbox{background:var(--panel);border:1px solid var(--line);
+ border-radius:16px;box-shadow:0 1px 3px rgba(28,39,51,.05);
+ -webkit-backdrop-filter:none;backdrop-filter:none}
+.card:hover{transform:none;border-color:var(--line)}
+#modal{background:rgba(28,39,51,.45)}
+#modal .panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;box-shadow:var(--v240-shadow)}
+#teachbar{background:var(--panel);border:1px solid var(--line);border-radius:999px;
+ max-width:var(--v240-col);margin:0 auto 8px;width:calc(100% - 24px)}
+.mdcode{background:#16202e;border-color:#16202e;color:#e6edf5}
+.msg-body code{background:var(--panel2);color:var(--txt)}
+.mdcode pre code{background:transparent;color:#e6edf5}
+.chartbox{background:var(--panel2);border-color:var(--line);color:var(--txt)}
+.msg-body a{color:var(--accent2)}
+
+/* --- 4. small header: SOKHI + version + gear; tagline gone --- */
+.tagline{display:none!important}
+header{flex:none;text-align:center;padding:12px 64px 2px;position:relative;z-index:1}
+.v240-brand{display:flex;align-items:baseline;justify-content:center;gap:8px}
+.v240-brand h1{margin:0;font-size:16px;font-weight:700;letter-spacing:.22em;color:var(--txt);
+ background:none;-webkit-text-fill-color:currentColor}
+#v240ver{font-size:12px;color:var(--muted);letter-spacing:.04em}
+#status{font-size:12.5px;color:var(--muted);max-width:var(--v240-col);margin:1px auto 0;
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#gear,#fsbtn,#v240menubtn{position:fixed;top:10px;width:38px;height:38px;border-radius:50%;
+ font-size:16px;padding:0;z-index:59;background:var(--panel);color:var(--txt);
+ border:1px solid var(--line);box-shadow:0 1px 4px rgba(28,39,51,.08);
+ display:flex;align-items:center;justify-content:center;cursor:pointer}
+#gear{right:10px}
+#fsbtn{right:56px}
+#v240menubtn{left:10px;display:none}            /* shown once layout is on */
+body.v240-on #v240menubtn{display:flex}
+#gear:hover,#fsbtn:hover,#v240menubtn:hover{border-color:var(--accent);background:var(--panel2)}
+
+/* --- 1+2. one centred column; side columns leave the stage --- */
+body.v240-on #layout{display:block;height:100%;max-width:none;width:100%;
+ margin:0 auto;padding:2px 16px 6px}
+body.v240-on #centercol{display:none!important}  /* orb/nodes/quick/examform moved out */
+body.v240-on #orb{display:none!important}        /* character replaces the orb */
+body.v240-on #rightcol{height:100%;width:100%;max-width:var(--v240-col);
+ margin:0 auto;display:flex;flex-direction:column;min-height:0}
+body.focus #layout{max-width:none}               /* focus mode: same single column */
+body.focus #v240drawer #leftcol{display:flex!important}
+
+/* character slot: top-centre of the chat column, in flow */
+#v240char{flex:none;width:100%;max-width:var(--v240-col);margin:2px auto 2px;
+ display:flex;align-items:center;justify-content:center;position:relative}
+#v240char:empty{display:none}
+#v240char canvas,#v240char svg,#v240char img{max-height:190px;max-width:min(320px,80vw);
+ width:auto;height:auto;display:block}
+
+/* exam timer stays visible above the chat while a mock test runs */
+body.v240-on #examchip{margin:6px auto 2px;flex:none}
+
+/* tabs: quiet centred pill above the chat */
+.tabs{justify-content:center;background:transparent;border:none;box-shadow:none;
+ -webkit-backdrop-filter:none;backdrop-filter:none;padding:0;margin:6px 0 2px;gap:2px;flex:none}
+.tabs button{font-size:13px;padding:6px 14px;border-radius:999px;border:1px solid transparent;
+ background:transparent;color:var(--muted)}
+.tabs button:hover{background:var(--panel2);color:var(--txt);transform:none}
+.tabs button.on{background:var(--panel2);color:var(--txt);border-color:var(--line);
+ font-weight:600;box-shadow:none}
+
+/* --- 2. chat stream: Sokhi plain text + avatar, me in a soft bubble --- */
+#chat{gap:24px;padding:20px 6px 28px;scroll-behavior:smooth}
+.msg{font-size:calc(16.5px * var(--fs,1));line-height:1.65;box-shadow:none}
+.msg.sokhi{align-self:flex-start;max-width:100%;background:transparent;border:none;
+ border-radius:0;padding:0 12px 0 0;display:flex;gap:12px;align-items:flex-start;
+ -webkit-backdrop-filter:none;backdrop-filter:none}
+.msg.sokhi .avatar{flex:0 0 auto;width:28px;height:28px;border-radius:50%;margin-top:3px;
+ font-size:14px;box-shadow:none}
+.msg.me{align-self:flex-end;max-width:78%;background:var(--panel2);color:var(--txt);
+ border:1px solid var(--line);border-radius:20px;padding:10px 16px}
+@supports (background:color-mix(in srgb,red 50%,blue)){
+ .msg.me{background:color-mix(in srgb,var(--accent) 13%,#ffffff);
+  border-color:color-mix(in srgb,var(--accent) 22%,#ffffff)}
+}
+.msg.me .avatar{display:none}
+.msg.me .msg-main{align-items:flex-end}
+.msg-meta{font-size:11.5px;color:var(--muted);opacity:.8}
+.ts{color:var(--muted);opacity:.8}
+.msg-actions button{background:transparent;border-color:var(--line);color:var(--muted)}
+.msg-actions button:hover{background:var(--panel2);color:var(--txt)}
+.msg-actions button.rated{background:var(--accent);color:#04101f;border-color:var(--accent)}
+.thinkdots span{background:var(--accent)}
+
+/* --- 3. round composer, centred, soft shadow --- */
+#bar{flex:none;width:calc(100% - 24px);max-width:var(--v240-col);margin:0 auto 16px;
+ padding:8px 10px;gap:6px;align-items:flex-end;flex-wrap:wrap;
+ background:var(--panel);border:1px solid var(--line);border-radius:28px;
+ box-shadow:var(--v240-shadow);
+ -webkit-backdrop-filter:none;backdrop-filter:none;position:relative;z-index:40}
+#bar:focus-within{border-color:var(--accent);
+ box-shadow:var(--v240-shadow),0 0 0 3px rgba(58,166,214,.16)}
+@supports (background:color-mix(in srgb,red 50%,blue)){
+ #bar:focus-within{box-shadow:var(--v240-shadow),0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
+}
+#suggest{flex:0 0 100%;justify-content:flex-start;padding:2px 4px 4px}
+.chip{background:var(--panel2);border:1px solid var(--line);color:var(--txt);
+ border-radius:999px;padding:6px 13px}
+.chip:hover{background:var(--panel);border-color:var(--accent);transform:none}
+#bar textarea#text{flex:1;min-width:0;min-height:42px;max-height:132px;resize:none;
+ background:transparent;border:none;box-shadow:none;outline:none;
+ font-size:16.5px;line-height:1.55;padding:9px 8px;color:var(--txt)}
+#bar textarea#text:focus{outline:none;border:none}
+#bar textarea#text::placeholder{color:var(--muted)}
+#bar>button{min-width:40px;min-height:40px;padding:8px 12px;border-radius:999px;
+ border:1px solid transparent;background:transparent;color:var(--txt);font-size:15px}
+#bar>button:hover{background:var(--panel2);border-color:transparent;transform:none;filter:none}
+/* send = 4th button in #bar (mic, live, stop, send) — same hook v2.3 used */
+#bar>button:nth-of-type(4){background:var(--accent2);color:#ffffff;font-weight:700;
+ padding:8px 20px;border-color:transparent}
+#bar>button:nth-of-type(4):hover{background:var(--accent);color:#04101f}
+#livebtn.on{background:#8c1d33;border-color:#8c1d33;color:#ffffff;box-shadow:none}
+#stopbtn{background:#8c1d33;border-color:#8c1d33;color:#ffffff}
+#scrollbtn{position:fixed;right:18px;bottom:104px;z-index:45;border-radius:999px;
+ padding:8px 14px;font-size:13px;background:var(--panel);color:var(--txt);
+ border:1px solid var(--line);box-shadow:var(--v240-shadow)}
+
+/* --- 1. slide-in drawer (left), holds everything moved out --- */
+#v240scrim{position:fixed;inset:0;background:rgba(28,39,51,.38);z-index:57;
+ opacity:0;pointer-events:none;transition:opacity .28s var(--v240-ease)}
+#v240scrim.open{opacity:1;pointer-events:auto}
+#v240drawer{position:fixed;top:0;left:0;height:100dvh;width:min(340px,88vw);z-index:58;
+ background:var(--panel);border-right:1px solid var(--line);
+ box-shadow:16px 0 44px rgba(28,39,51,.16);
+ transform:translateX(-106%);transition:transform .32s var(--v240-ease);
+ display:flex;flex-direction:column;overflow:hidden}
+#v240drawer.open{transform:translateX(0)}
+.v240-drawer-head{flex:none;display:flex;align-items:center;gap:8px;
+ padding:14px 16px 10px;border-bottom:1px solid var(--line)}
+.v240-drawer-head .v240-drawer-title{font-size:15px;font-weight:700;letter-spacing:.18em}
+#v240drawerclose{margin-left:auto;width:34px;height:34px;border-radius:50%;padding:0;
+ background:transparent;border:1px solid var(--line);color:var(--txt);font-size:15px;cursor:pointer}
+#v240drawerclose:hover{background:var(--panel2)}
+#v240drawerbody{flex:1;min-height:0;overflow-y:auto;padding:14px 16px 24px}
+.v240-secttl{font-size:11px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;
+ color:var(--muted);margin:18px 0 8px}
+.v240-secttl:first-child{margin-top:0}
+#v240drawer #leftcol{display:flex;flex-direction:column;overflow:visible;padding:0;max-height:none}
+#v240drawer .card{margin-bottom:12px;padding:14px 16px}
+#v240drawer .nodes{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-start;margin:0}
+#v240drawer .quick{display:flex;flex-wrap:wrap;gap:8px;margin:0}
+#v240drawer .nodes button,#v240drawer .quick button{font-size:13px;padding:7px 13px;
+ border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--txt)}
+#v240drawer .nodes button:hover,#v240drawer .quick button:hover{
+ background:var(--panel);border-color:var(--accent);transform:none}
+#v240drawer #examform{margin-top:0}
+#v240drawer #weather,#v240drawer #news,#v240drawer #hubsteps,#v240drawer #board{max-height:none}
+
+/* --- 6. small screens: still one column, drawer overlays --- */
+@media(max-width:720px){
+ header{padding:10px 56px 2px}
+ #status{font-size:12px}
+ body.v240-on #layout{padding:2px 12px 4px}
+ #chat{gap:20px;padding:16px 2px 24px}
+ .msg.me{max-width:88%}
+ .msg.sokhi{gap:9px;padding-right:2px}
+ .msg.sokhi .avatar{width:25px;height:25px;font-size:12.5px}
+ #v240char canvas,#v240char svg,#v240char img{max-height:140px}
+ .tabs{flex-wrap:nowrap;overflow-x:auto;justify-content:flex-start;padding-bottom:2px}
+ .tabs button{flex:none}
+ #bar{width:calc(100% - 16px);border-radius:24px;margin-bottom:10px;padding:7px 8px}
+ #bar>button{min-width:38px;min-height:38px;padding:7px 10px}
+ #bar>button:nth-of-type(4){padding:7px 16px}
+ #v240drawer{width:min(320px,90vw)}
+ #scrollbtn{bottom:96px;right:12px}
+}
+@media(prefers-reduced-motion:reduce){
+ #v240drawer,#v240scrim{transition:none}
+ #chat{scroll-behavior:auto}
+}
+</style>
+<script>
+/* v2.4.0 layout JS: drawer build + element moves + toggle ONLY.
+   Never touches existing functions/state; every step guarded so a
+   failure leaves the old layout working. */
+(function(){
+ "use strict";
+ try{
+  if(window.__v240Layout)return;
+  window.__v240Layout=true;
+
+  function moveChar(){
+   try{
+    var ch=document.getElementById("v240char");
+    var right=document.getElementById("rightcol");
+    if(!ch||!right||ch.parentNode===right)return;
+    var tabs=right.querySelector(".tabs");
+    if(tabs)right.insertBefore(ch,tabs);else right.insertBefore(ch,right.firstChild);
+   }catch(e){}
+  }
+
+  function init(){
+   try{
+    if(document.getElementById("v240drawer"))return;
+    var body=document.body;
+    var right=document.getElementById("rightcol");
+    if(!body||!right)return;               /* unexpected DOM: change nothing */
+
+    /* --- build scrim + drawer + ☰ button --- */
+    var scrim=document.createElement("div");
+    scrim.id="v240scrim";
+    var drawer=document.createElement("aside");
+    drawer.id="v240drawer";
+    drawer.setAttribute("aria-label","Sokhi প্যানেল");
+    drawer.innerHTML=
+     '<div class="v240-drawer-head"><span class="v240-drawer-title">SOKHI</span>'+
+     '<button id="v240drawerclose" type="button" title="বন্ধ করো" aria-label="বন্ধ করো">✕</button></div>'+
+     '<div id="v240drawerbody"></div>';
+    var menuBtn=document.createElement("button");
+    menuBtn.id="v240menubtn";
+    menuBtn.type="button";
+    menuBtn.textContent="☰";
+    menuBtn.title="প্যানেল খোলো";
+    menuBtn.setAttribute("aria-label","প্যানেল খোলো");
+    menuBtn.setAttribute("aria-expanded","false");
+    body.appendChild(scrim);
+    body.appendChild(drawer);
+    body.appendChild(menuBtn);
+    var drawerBody=drawer.querySelector("#v240drawerbody");
+
+    function sect(title){
+     var d=document.createElement("div");
+     d.className="v240-secttl";
+     d.textContent=title;
+     drawerBody.appendChild(d);
+    }
+
+    /* --- move existing elements into the drawer (ids/handlers intact) --- */
+    var left=document.getElementById("leftcol");
+    if(left){sect("প্যানেল");drawerBody.appendChild(left);}
+    var center=document.getElementById("centercol");
+    var nodes=center?center.querySelector(".nodes"):document.querySelector(".nodes");
+    var quick=center?center.querySelector(".quick"):document.querySelector(".quick");
+    var exam=document.getElementById("examform");
+    if(nodes||quick){sect("শর্টকাট");}
+    if(nodes)drawerBody.appendChild(nodes);
+    if(quick)drawerBody.appendChild(quick);
+    if(exam){sect("মক টেস্ট");drawerBody.appendChild(exam);}
+
+    /* --- small header: existing <h1> + version slot --- */
+    try{
+     var header=document.querySelector("header");
+     var h1=center?center.querySelector("h1"):document.querySelector("h1");
+     if(header){
+      var brand=document.createElement("div");
+      brand.className="v240-brand";
+      if(h1){brand.appendChild(h1);}
+      else{
+       var name=document.createElement("h1");
+       name.textContent="SOKHI";
+       brand.appendChild(name);
+      }
+      var ver=document.createElement("span");
+      ver.id="v240ver";
+      ver.textContent="v2.4";
+      brand.appendChild(ver);
+      header.insertBefore(brand,header.firstChild);
+     }
+    }catch(e1){}
+
+    /* --- character first, then exam timer, both above the chat --- */
+    moveChar();
+    try{
+     var chip=document.getElementById("examchip");
+     var tabs=right.querySelector(".tabs");
+     if(chip&&chip.parentNode!==right){
+      if(tabs)right.insertBefore(chip,tabs);else right.appendChild(chip);
+     }
+    }catch(e2){}
+
+    /* --- drawer toggle --- */
+    function setOpen(open){
+     try{
+      drawer.classList.toggle("open",!!open);
+      scrim.classList.toggle("open",!!open);
+      menuBtn.setAttribute("aria-expanded",open?"true":"false");
+      menuBtn.title=open?"প্যানেল বন্ধ করো":"প্যানেল খোলো";
+     }catch(e3){}
+    }
+    function isOpen(){return drawer.classList.contains("open");}
+    menuBtn.addEventListener("click",function(){setOpen(!isOpen());});
+    scrim.addEventListener("click",function(){setOpen(false);});
+    var closeBtn=drawer.querySelector("#v240drawerclose");
+    if(closeBtn)closeBtn.addEventListener("click",function(){setOpen(false);});
+    document.addEventListener("keydown",function(ev){
+     try{if(ev&&ev.key==="Escape"&&isOpen())setOpen(false);}catch(e4){}
+    });
+    /* a shortcut that sends a chat closes the drawer so the reply is
+       visible — except মক টেস্ট (opens the form inside the drawer)
+       and Settings (modal opens above the drawer). */
+    drawerBody.addEventListener("click",function(ev){
+     try{
+      var t=ev.target;
+      var btn=t&&t.closest?t.closest(".quick button,.nodes button"):null;
+      if(!btn)return;
+      var oc=btn.getAttribute("onclick")||"";
+      if(oc.indexOf("toggleExamForm")>=0||oc.indexOf("openSettings")>=0)return;
+      setOpen(false);
+     }catch(e5){}
+    });
+
+    /* layout switches on only after every move succeeded */
+    body.classList.add("v240-on");
+   }catch(e6){}
+  }
+
+  if(document.readyState==="loading"){
+   document.addEventListener("DOMContentLoaded",init,{once:true});
+  }else{init();}
+  /* character element may be inserted after this fragment runs */
+  setTimeout(moveChar,900);
+ }catch(e7){}
+})();
+</script>
+<!-- ============================================================
+     Desktop Sokhi v2.4 — character.html (snippet, not a full page)
+     Integration: paste this whole block into app/sokhi.py's page
+     just before </body> (after #orb / the main script that defines
+     speakingNow, liveOn, stopSpeak(), toggleLive()).
+     It only READS window.speakingNow / window.liveOn (try/catch)
+     and CALLS toggleLive() / stopSpeak() from its own buttons.
+     Optional: hide the old #orb in CSS once this is in place.
+     Exposes: window.v240char = { openCall, closeCall, setSize }
+     ============================================================ -->
+<style>
+  #v240char{
+    position:relative; width:260px; margin:0 auto; text-align:center;
+    font-family:"Hind Siliguri","Noto Sans Bengali",system-ui,sans-serif;
+    user-select:none; -webkit-user-select:none;
+  }
+  #v240char canvas#v240canvas{
+    display:block; width:260px; height:300px; margin:0 auto;
+    transition:width .35s ease,height .35s ease;
+  }
+  #v240char.v240-small{ width:150px; }
+  #v240char.v240-small canvas#v240canvas{ width:150px; height:173px; }
+  #v240char .v240-row{
+    display:flex; gap:8px; justify-content:center; align-items:center;
+    margin-top:6px; flex-wrap:wrap;
+  }
+  #v240char button, #v240call button{
+    font-family:inherit; cursor:pointer; border:none; border-radius:999px;
+    padding:8px 16px; font-size:14px; font-weight:600; color:#fff;
+    background:linear-gradient(135deg,#ff7aa8,#ff4f87);
+    box-shadow:0 3px 10px rgba(255,79,135,.35);
+    transition:transform .15s ease,box-shadow .15s ease,background .2s ease;
+  }
+  #v240char button:hover, #v240call button:hover{ transform:translateY(-1px); }
+  #v240char button:active, #v240call button:active{ transform:translateY(0) scale(.97); }
+  #v240char button.v240-ghost{
+    background:rgba(255,122,168,.14); color:#d6336c; box-shadow:none;
+    padding:8px 12px; font-size:13px;
+  }
+  /* ---------- live call overlay ---------- */
+  #v240call{
+    position:fixed; inset:0; z-index:9999; display:none;
+    flex-direction:column; align-items:center; justify-content:center;
+    gap:10px; padding:24px 16px; box-sizing:border-box; text-align:center;
+    background:radial-gradient(120% 90% at 50% 0%,#3a1f33 0%,#1d1220 55%,#120a14 100%);
+    color:#ffeef4;
+    font-family:"Hind Siliguri","Noto Sans Bengali",system-ui,sans-serif;
+  }
+  #v240call.v240-open{ display:flex; }
+  #v240call canvas#v240callcanvas{ display:block; width:min(340px,86vw); height:auto; }
+  #v240call canvas#v240wave{ display:block; width:min(340px,86vw); height:48px; }
+  #v240call #v240status{
+    font-size:20px; font-weight:600; min-height:28px; letter-spacing:.2px;
+  }
+  #v240call #v240callname{ font-size:15px; opacity:.75; margin-top:-4px; }
+  #v240call .v240-callrow{
+    display:flex; gap:12px; justify-content:center; flex-wrap:wrap; margin-top:8px;
+  }
+  #v240call button{ padding:12px 20px; font-size:15px; }
+  #v240call button.v240-mic{ background:linear-gradient(135deg,#2fbf71,#1e9e5a);
+    box-shadow:0 3px 12px rgba(47,191,113,.4); }
+  #v240call button.v240-mic.v240-off{ background:linear-gradient(135deg,#8a8a93,#5c5c66);
+    box-shadow:none; }
+  #v240call button.v240-stop{ background:linear-gradient(135deg,#ffb35c,#ff8a3d);
+    box-shadow:0 3px 12px rgba(255,138,61,.4); }
+  #v240call button.v240-end{ background:linear-gradient(135deg,#ff5a5a,#e03131);
+    box-shadow:0 3px 12px rgba(224,49,49,.45); }
+  @media (prefers-reduced-motion: reduce){
+    #v240char canvas#v240canvas{ transition:none; }
+    #v240char button, #v240call button{ transition:none; }
+  }
+</style>
+
+<div id="v240char" aria-label="সখী">
+  <canvas id="v240canvas" width="260" height="300"></canvas>
+  <div class="v240-row">
+    <button id="v240callbtn" type="button">📞 লাইভ কল</button>
+    <button id="v240sizebtn" type="button" class="v240-ghost" aria-label="ছোট / বড়">ছোট করো</button>
+  </div>
+</div>
+
+<div id="v240call" role="dialog" aria-modal="true" aria-label="লাইভ কল">
+  <canvas id="v240callcanvas" width="340" height="392"></canvas>
+  <div id="v240status">শুনছি গো…</div>
+  <div id="v240callname">সখী 💗</div>
+  <canvas id="v240wave" width="340" height="48"></canvas>
+  <div class="v240-callrow">
+    <button id="v240micbtn" type="button" class="v240-mic">🎙️ মাইক চালু</button>
+    <button id="v240stopbtn" type="button" class="v240-stop">🤫 কথা থামাও</button>
+    <button id="v240endbtn" type="button" class="v240-end">📴 কল শেষ</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ---------- helpers: read host-page state safely ---------- */
+  function hostBool(name) {
+    try { return !!eval(name); } catch (e) { try { return !!window[name]; } catch (e2) { return false; } }
+  }
+  function hostCall(name) {
+    try { if (typeof window[name] === "function") window[name](); } catch (e) {}
+  }
+  function isThinking() {
+    try {
+      var el = null; try { el = eval("thinkingEl"); } catch (e0) { el = window.thinkingEl; }
+      if (!el) return false;
+      if (el === true) return true;
+      if (typeof el === "object") {
+        var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+        if ("offsetParent" in el && el.offsetParent === null &&
+            !(cs && cs.position === "fixed")) return false;
+        return true;
+      }
+      return !!el;
+    } catch (e) { return false; }
+  }
+  /* state machine: speaking > listening > thinking > idle */
+  function currentState() {
+    if (hostBool("speakingNow")) return "speaking";
+    if (hostBool("liveOn")) return "listening";
+    if (isThinking()) return "thinking";
+    return "idle";
+  }
+
+  var reduced = false;
+  try {
+    reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch (e) {}
+
+  /* ---------- DOM ---------- */
+  var wrap    = document.getElementById("v240char");
+  var canvas  = document.getElementById("v240canvas");
+  var callEl  = document.getElementById("v240call");
+  var callCv  = document.getElementById("v240callcanvas");
+  var waveCv  = document.getElementById("v240wave");
+  var statusEl= document.getElementById("v240status");
+  var micBtn  = document.getElementById("v240micbtn");
+  var sizeBtn = document.getElementById("v240sizebtn");
+  if (!wrap || !canvas || !callEl || !callCv) return;
+  var ctx = canvas.getContext("2d");
+  var cctx = callCv.getContext("2d");
+  var wctx = waveCv ? waveCv.getContext("2d") : null;
+
+  /* ---------- size toggle (remembered) ---------- */
+  function setSize(small) {
+    wrap.classList.toggle("v240-small", !!small);
+    if (sizeBtn) sizeBtn.textContent = small ? "বড় করো" : "ছোট করো";
+    try { localStorage.setItem("v240charSize", small ? "small" : "big"); } catch (e) {}
+  }
+  var startSmall = false;
+  try { startSmall = localStorage.getItem("v240charSize") === "small"; } catch (e) {}
+  setSize(startSmall);
+  if (sizeBtn) sizeBtn.addEventListener("click", function () {
+    setSize(!wrap.classList.contains("v240-small"));
+  });
+
+  /* ---------- call overlay ---------- */
+  var callOpen = false;
+  function openCall() {
+    callOpen = true;
+    callEl.classList.add("v240-open");
+    if (!hostBool("liveOn")) hostCall("toggleLive"); /* start listening */
+  }
+  function closeCall() {
+    callOpen = false;
+    callEl.classList.remove("v240-open");
+    if (hostBool("liveOn")) hostCall("toggleLive");  /* live বন্ধ */
+    hostCall("stopSpeak");
+  }
+  document.getElementById("v240callbtn").addEventListener("click", openCall);
+  document.getElementById("v240endbtn").addEventListener("click", closeCall);
+  document.getElementById("v240stopbtn").addEventListener("click", function () {
+    hostCall("stopSpeak");
+  });
+  if (micBtn) micBtn.addEventListener("click", function () { hostCall("toggleLive"); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && callOpen) closeCall();
+  });
+
+  /* ---------- animation state (shared by both canvases) ---------- */
+  var anim = {
+    t: 0,                 /* seconds, accumulated with capped dt */
+    mouth: 0,             /* 0..1, lerped — never jumps */
+    blinkStart: -1,       /* t when current blink began, -1 = open */
+    nextBlink: 1.6,       /* first blink soon after load */
+    expr: null,           /* null | "pout" | "wink" */
+    exprUntil: 0,
+    nextExpr: 7 + Math.random() * 6,
+    bars: []              /* waveform bar heights, lerped */
+  };
+  var BARS = 28;
+  for (var i = 0; i < BARS; i++) anim.bars.push(0.05);
+
+  function updateAnim(dt, state) {
+    anim.t += dt;
+    var t = anim.t;
+
+    /* mouth: rhythmic target while speaking, smooth lerp toward it */
+    var target = 0;
+    if (state === "speaking") {
+      var wave = Math.abs(Math.sin(t * 8.5)) * 0.65 +
+                 Math.abs(Math.sin(t * 13.7 + 1.3)) * 0.35;
+      target = 0.18 + wave * 0.82;
+      if (reduced) target = 0.45;
+    }
+    var k = Math.min(1, dt * 16);
+    anim.mouth += (target - anim.mouth) * k;
+    if (anim.mouth < 0.001) anim.mouth = 0;
+
+    /* blink: ~240ms, random every 2.4–5s */
+    if (anim.blinkStart < 0 && t >= anim.nextBlink) anim.blinkStart = t;
+    if (anim.blinkStart >= 0 && t - anim.blinkStart >= 0.24) {
+      anim.blinkStart = -1;
+      anim.nextBlink = t + 2.4 + Math.random() * 2.6;
+    }
+
+    /* occasional expression (অভিমান / চোখ টিপ) for a few seconds,
+       only when calm — never while speaking/listening/thinking */
+    if (!anim.expr && state === "idle" && t >= anim.nextExpr) {
+      anim.expr = Math.random() < 0.5 ? "pout" : "wink";
+      anim.exprUntil = t + 2.6 + Math.random() * 1.2;
+    }
+    if (anim.expr && (t >= anim.exprUntil || state !== "idle")) {
+      anim.expr = null;
+      anim.nextExpr = t + 9 + Math.random() * 8;
+    }
+
+    /* waveform bars */
+    for (var j = 0; j < BARS; j++) {
+      var bt = 0.05, ph = j / BARS;
+      if (state === "listening") {
+        bt = reduced ? 0.35
+          : 0.22 + 0.55 * Math.abs(Math.sin(t * 3.2 + ph * 6.28)) *
+                   (0.55 + 0.45 * Math.sin(t * 1.7 + ph * 3.0));
+      } else if (state === "speaking") {
+        bt = reduced ? 0.5
+          : 0.25 + 0.75 * Math.abs(Math.sin(t * 9.0 + ph * 9.0)) *
+                   (0.5 + 0.5 * Math.abs(Math.sin(t * 4.3 + ph * 2.0)));
+      } else if (state === "thinking") {
+        bt = 0.10 + 0.14 * (0.5 + 0.5 * Math.sin(t * 1.6 - ph * 12.56));
+      }
+      anim.bars[j] += (bt - anim.bars[j]) * Math.min(1, dt * 14);
+    }
+  }
+
+  function eyeOpenAmount() {
+    if (anim.blinkStart < 0) return 1;
+    var p = (anim.t - anim.blinkStart) / 0.24;      /* 0..1 over 240ms */
+    return Math.max(0.04, 1 - Math.sin(Math.min(1, p) * Math.PI));
+  }
+
+  /* ---------- the character (drawn from scratch on canvas) ---------- */
+  function drawCharacter(c, W, H, state) {
+    var u = W / 260;                       /* design unit */
+    var t = anim.t;
+    var bob = reduced ? 0 : Math.sin(t * 1.9) * 2.2 * u;   /* breathing */
+    var sway = reduced ? 0 : Math.sin(t * 0.9) * 1.2 * u;
+    var cx = W / 2 + sway;
+    var cy = 128 * u + bob;                /* face centre */
+    var fr = 72 * u;                       /* face radius */
+    var open = eyeOpenAmount();
+    var pout = anim.expr === "pout";
+    var wink = anim.expr === "wink";
+
+    c.clearRect(0, 0, W, H);
+    c.save();
+    c.lineCap = "round"; c.lineJoin = "round";
+
+    /* soft ground shadow (shrinks as she breathes up) */
+    c.fillStyle = "rgba(90,40,60,0.16)";
+    c.beginPath();
+    c.ellipse(W / 2, H - 14 * u, (62 - bob / u) * u, 9 * u, 0, 0, Math.PI * 2);
+    c.fill();
+
+    /* listening rings beside the ears */
+    if (state === "listening") {
+      for (var s = -1; s <= 1; s += 2) {
+        for (var r = 0; r < 3; r++) {
+          var ph = reduced ? 0.5 : ((t * 0.9 + r / 3) % 1);
+          c.strokeStyle = "rgba(47,191,113," + (0.55 * (1 - ph)).toFixed(3) + ")";
+          c.lineWidth = 3 * u;
+          c.beginPath();
+          var ex = cx + s * (fr + 6 * u), ey = cy + 6 * u;
+          var a0 = s > 0 ? -0.9 : Math.PI - 0.9, a1 = s > 0 ? 0.9 : Math.PI + 0.9;
+          c.arc(ex, ey, (8 + ph * 26) * u, a0, a1);
+          c.stroke();
+        }
+      }
+    }
+
+    /* back hair */
+    c.fillStyle = "#54302b";
+    c.beginPath();
+    c.ellipse(cx, cy + 26 * u, fr + 20 * u, fr + 44 * u, 0, 0, Math.PI * 2);
+    c.fill();
+    c.fillStyle = "#63382f";
+    c.beginPath();
+    c.ellipse(cx, cy + 18 * u, fr + 15 * u, fr + 38 * u, 0, 0, Math.PI * 2);
+    c.fill();
+
+    /* body / dress */
+    var dressTop = cy + fr + 6 * u;
+    c.fillStyle = "#ff8fab";
+    c.beginPath();
+    c.moveTo(cx - 58 * u, H - 18 * u);
+    c.quadraticCurveTo(cx - 52 * u, dressTop, cx - 26 * u, dressTop - 4 * u);
+    c.lineTo(cx + 26 * u, dressTop - 4 * u);
+    c.quadraticCurveTo(cx + 52 * u, dressTop, cx + 58 * u, H - 18 * u);
+    c.closePath(); c.fill();
+    c.fillStyle = "#ffd6e2";               /* collar */
+    c.beginPath();
+    c.ellipse(cx, dressTop + 2 * u, 27 * u, 11 * u, 0, 0, Math.PI);
+    c.fill();
+    c.fillStyle = "#fff";                  /* little buttons */
+    [26, 46].forEach(function (dy) {
+      c.beginPath(); c.arc(cx, dressTop + dy * u, 3.4 * u, 0, Math.PI * 2); c.fill();
+    });
+
+    /* neck + face */
+    c.fillStyle = "#f7c9a8";
+    c.fillRect(cx - 13 * u, cy + fr - 18 * u, 26 * u, 26 * u);
+    var skin = c.createRadialGradient(cx - 20 * u, cy - 26 * u, 12 * u,
+                                      cx, cy, fr + 14 * u);
+    skin.addColorStop(0, "#fff0e2");
+    skin.addColorStop(1, "#ffd9bd");
+    c.fillStyle = skin;
+    c.beginPath();
+    c.ellipse(cx, cy, fr, fr * 0.96, 0, 0, Math.PI * 2);
+    c.fill();
+
+    /* ears */
+    c.fillStyle = "#ffd9bd";
+    [-1, 1].forEach(function (s) {
+      c.beginPath();
+      c.ellipse(cx + s * (fr - 2 * u), cy + 8 * u, 10 * u, 14 * u, 0, 0, Math.PI * 2);
+      c.fill();
+    });
+
+    /* fringe + side locks */
+    c.fillStyle = "#5d342c";
+    c.beginPath();
+    c.moveTo(cx - fr - 4 * u, cy - 6 * u);
+    c.quadraticCurveTo(cx - fr - 6 * u, cy - fr - 16 * u, cx, cy - fr - 14 * u);
+    c.quadraticCurveTo(cx + fr + 6 * u, cy - fr - 16 * u, cx + fr + 4 * u, cy - 6 * u);
+    c.quadraticCurveTo(cx + fr * 0.55, cy - fr * 0.52, cx + fr * 0.30, cy - fr * 0.60);
+    c.quadraticCurveTo(cx + fr * 0.12, cy - fr * 0.42, cx, cy - fr * 0.58);
+    c.quadraticCurveTo(cx - fr * 0.14, cy - fr * 0.44, cx - fr * 0.32, cy - fr * 0.60);
+    c.quadraticCurveTo(cx - fr * 0.58, cy - fr * 0.50, cx - fr - 4 * u, cy - 6 * u);
+    c.closePath(); c.fill();
+    [-1, 1].forEach(function (s) {          /* side locks */
+      c.beginPath();
+      c.ellipse(cx + s * (fr + 3 * u), cy + 34 * u, 13 * u, 46 * u,
+                s * 0.10, 0, Math.PI * 2);
+      c.fill();
+    });
+    /* hair shine */
+    c.strokeStyle = "rgba(255,205,170,0.5)";
+    c.lineWidth = 4 * u;
+    c.beginPath();
+    c.arc(cx, cy - 8 * u, fr + 2 * u, Math.PI * 1.18, Math.PI * 1.52);
+    c.stroke();
+
+    /* bow */
+    var bx = cx + 46 * u, by = cy - fr - 2 * u;
+    c.fillStyle = "#ff4f87";
+    [-1, 1].forEach(function (s) {
+      c.beginPath();
+      c.ellipse(bx + s * 13 * u, by, 14 * u, 9 * u, s * 0.5, 0, Math.PI * 2);
+      c.fill();
+    });
+    c.fillStyle = "#d6336c";
+    c.beginPath(); c.arc(bx, by, 6 * u, 0, Math.PI * 2); c.fill();
+
+    /* blush */
+    [-1, 1].forEach(function (s) {
+      var g = c.createRadialGradient(cx + s * 44 * u, cy + 26 * u, 2 * u,
+                                     cx + s * 44 * u, cy + 26 * u, 17 * u);
+      var a = pout ? 0.55 : 0.38;
+      g.addColorStop(0, "rgba(255,110,150," + a + ")");
+      g.addColorStop(1, "rgba(255,110,150,0)");
+      c.fillStyle = g;
+      c.beginPath();
+      c.ellipse(cx + s * 44 * u, cy + 26 * u, 17 * u, 11 * u, 0, 0, Math.PI * 2);
+      c.fill();
+    });
+
+    /* brows — raised while thinking, angled in অভিমান */
+    c.strokeStyle = "#6b4038";
+    c.lineWidth = 4 * u;
+    [-1, 1].forEach(function (s) {
+      var lift = state === "thinking" ? -7 * u : 0;
+      var tilt = pout ? s * 5 * u : 0;
+      c.beginPath();
+      c.moveTo(cx + s * 16 * u, cy - 30 * u + lift + tilt);
+      c.quadraticCurveTo(cx + s * 30 * u, cy - 38 * u + lift,
+                         cx + s * 44 * u, cy - 31 * u + lift - tilt * 0.4);
+      c.stroke();
+    });
+
+    /* eyes — blink is its own layer (open amount scales the eye) */
+    [-1, 1].forEach(function (s) {
+      var ex = cx + s * 30 * u, ey = cy - 8 * u;
+      var eo = (wink && s > 0) ? 0.05 : open;      /* চোখ টিপ: right eye */
+      if (pout) eo = Math.min(eo, 0.55);           /* অভিমান: half-lidded */
+      if (eo < 0.18) {                              /* closed: happy curve */
+        c.strokeStyle = "#4a2a24";
+        c.lineWidth = 4 * u;
+        c.beginPath();
+        c.arc(ex, ey - 3 * u, 11 * u, Math.PI * 0.15, Math.PI * 0.85);
+        c.stroke();
+        return;
+      }
+      var eh = 15 * u * eo;
+      c.fillStyle = "#ffffff";
+      c.beginPath(); c.ellipse(ex, ey, 12.5 * u, eh, 0, 0, Math.PI * 2); c.fill();
+      var look = state === "thinking" ? -3.5 * u : 0;   /* glance up thinking */
+      var iris = c.createRadialGradient(ex, ey + look - 2 * u, 1 * u,
+                                        ex, ey + look, 9 * u);
+      iris.addColorStop(0, "#8a5638");
+      iris.addColorStop(1, "#3d2119");
+      c.fillStyle = iris;
+      c.beginPath();
+      c.ellipse(ex, ey + look, 8 * u, Math.min(10 * u, eh), 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = "#20120e";
+      c.beginPath();
+      c.ellipse(ex, ey + look, 4 * u, Math.min(5.5 * u, eh), 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = "rgba(255,255,255,0.95)";       /* sparkle */
+      c.beginPath(); c.arc(ex - 3 * u, ey + look - 4 * u, 2.6 * u, 0, Math.PI * 2); c.fill();
+      c.beginPath(); c.arc(ex + 3.4 * u, ey + look + 3.4 * u, 1.5 * u, 0, Math.PI * 2); c.fill();
+      c.strokeStyle = "#4a2a24";                    /* lash line */
+      c.lineWidth = 3.6 * u;
+      c.beginPath();
+      c.ellipse(ex, ey, 12.5 * u, eh, 0, Math.PI * 1.08, Math.PI * 1.92);
+      c.stroke();
+      c.beginPath();                                /* outer lash flick */
+      c.moveTo(ex + s * 12 * u, ey - eh * 0.55);
+      c.lineTo(ex + s * 16.5 * u, ey - eh * 0.95);
+      c.stroke();
+    });
+
+    /* nose */
+    c.strokeStyle = "rgba(196,120,90,0.8)";
+    c.lineWidth = 2.6 * u;
+    c.beginPath();
+    c.arc(cx + 1.5 * u, cy + 13 * u, 4 * u, Math.PI * 0.2, Math.PI * 0.95);
+    c.stroke();
+
+    /* mouth — smile by default, opens smoothly while speaking */
+    var my = cy + 36 * u, m = anim.mouth;
+    if (m > 0.07) {
+      var mw = (10 + m * 7) * u, mh = (3 + m * 13) * u;
+      c.fillStyle = "#8e2f3c";
+      c.beginPath(); c.ellipse(cx, my + mh * 0.35, mw, mh, 0, 0, Math.PI * 2); c.fill();
+      c.fillStyle = "#ff8fa3";                      /* tongue */
+      c.beginPath();
+      c.ellipse(cx, my + mh * 0.85, mw * 0.62, mh * 0.42, 0, 0, Math.PI);
+      c.fill();
+      c.fillStyle = "#ffffff";                      /* teeth hint */
+      c.beginPath();
+      c.ellipse(cx, my - mh * 0.42, mw * 0.8, mh * 0.30, 0, 0, Math.PI);
+      c.fill();
+    } else if (pout) {
+      c.strokeStyle = "#c24a63";
+      c.lineWidth = 4 * u;
+      c.beginPath();
+      c.arc(cx, my + 9 * u, 9 * u, Math.PI * 1.18, Math.PI * 1.82);  /* downturned */
+      c.stroke();
+    } else {
+      var smile = state === "listening" ? 13 * u : 15 * u;
+      c.strokeStyle = "#c24a63";
+      c.lineWidth = 4.2 * u;
+      c.beginPath();
+      c.arc(cx, my - 5 * u, smile, Math.PI * 0.18, Math.PI * 0.82);
+      c.stroke();
+      c.fillStyle = "rgba(255,140,170,0.55)";       /* lower lip shine */
+      c.beginPath();
+      c.ellipse(cx, my + 8.5 * u, 6 * u, 2.6 * u, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    /* thinking dots above the head */
+    if (state === "thinking") {
+      for (var d = 0; d < 3; d++) {
+        var pulse = reduced ? 0.6
+          : 0.5 + 0.5 * Math.sin(t * 3.4 - d * 1.1);
+        var dx = cx + (34 + d * 20) * u, dy = cy - fr - (26 + d * 9) * u;
+        c.fillStyle = "rgba(255,183,213," + (0.35 + pulse * 0.6).toFixed(3) + ")";
+        c.beginPath();
+        c.arc(dx, dy, (4.5 + pulse * 3) * u, 0, Math.PI * 2);
+        c.fill();
+      }
+    }
+
+    c.restore();
+  }
+
+  /* ---------- waveform (call overlay) ---------- */
+  var WAVE_COLORS = {
+    listening: "#2fbf71", speaking: "#ff6fa5",
+    thinking: "#ffb7d5", idle: "rgba(255,238,244,0.45)"
+  };
+  function drawWave(state) {
+    if (!wctx || !waveCv) return;
+    var W = waveCv.width, H = waveCv.height;
+    wctx.clearRect(0, 0, W, H);
+    wctx.fillStyle = WAVE_COLORS[state] || WAVE_COLORS.idle;
+    var bw = W / BARS;
+    for (var j = 0; j < BARS; j++) {
+      var h = Math.max(3, anim.bars[j] * (H - 6));
+      var x = j * bw + bw * 0.22, w = bw * 0.56;
+      var y = (H - h) / 2, r = Math.min(w / 2, 4);
+      wctx.beginPath();
+      if (wctx.roundRect) wctx.roundRect(x, y, w, h, r);
+      else wctx.rect(x, y, w, h);
+      wctx.fill();
+    }
+  }
+
+  /* ---------- status text + mic button sync ---------- */
+  var STATUS = {
+    listening: "শুনছি গো…", speaking: "বলছি…",
+    thinking: "ভাবছি…", idle: "আছি গো 💗"
+  };
+  var lastStatus = "", lastMic = null;
+  function syncCallUi(state) {
+    if (statusEl && STATUS[state] !== lastStatus) {
+      lastStatus = STATUS[state];
+      statusEl.textContent = lastStatus;
+    }
+    var live = hostBool("liveOn");
+    if (micBtn && live !== lastMic) {
+      lastMic = live;
+      micBtn.textContent = live ? "🎙️ মাইক চালু" : "🔇 মাইক বন্ধ";
+      micBtn.classList.toggle("v240-off", !live);
+    }
+  }
+
+  /* ---------- one RAF loop for everything ---------- */
+  var lastTs = 0;
+  function frame(ts) {
+    requestAnimationFrame(frame);
+    if (document.hidden) { lastTs = ts; return; }   /* no drawing hidden */
+    var dt = lastTs ? (ts - lastTs) / 1000 : 0.016;
+    lastTs = ts;
+    if (dt > 0.05) dt = 0.05;                        /* delta-time cap */
+    if (dt <= 0) return;
+
+    var state = currentState();
+    updateAnim(dt, state);
+
+    drawCharacter(ctx, canvas.width, canvas.height, state);
+    if (callOpen) {
+      drawCharacter(cctx, callCv.width, callCv.height, state);
+      drawWave(state);
+      syncCallUi(state);
+    }
+  }
+  requestAnimationFrame(frame);
+
+  window.v240char = { openCall: openCall, closeCall: closeCall, setSize: setSize };
+})();
+</script>
 </body></html>"""
 
 
@@ -28641,7 +29589,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 
 
 def main():
