@@ -13581,6 +13581,13 @@ def handle_message(text):
             cfg = get_config(); cfg["call_name"] = ""; save_config(cfg)
             return "ঠিক আছে, আজ থেকে আর কোনো নামে ডাকব না — শুধু তুমি বলেই কথা বলব।"
 
+        # --- v2.6 sub-agent team (coordinator + parallel workers)
+        try:
+            _v26 = v26_handle(text, low)
+        except Exception:
+            _v26 = None
+        if _v26:
+            return _v26
         # --- v2.2 notes build (n8n/alert, repos, media/guardian)
         try:
             _v22 = v22_handle_a(text, low) or v22_handle_b(text, low) or v22_handle_c(text, low)
@@ -24701,6 +24708,10 @@ progress{width:140px;accent-color:var(--accent)}
   <div class="row" style="justify-content:center;margin-top:10px">
    <button onclick="showView('identity')">নাম ও ছবি বদলাও</button>
    <button class="primary" onclick="openCall()">📞 কল</button></div></div>
+ <div class="rcard"><h3 id="teamHead">সাব-এজেন্ট টিম</h3>
+  <div class="row"><input id="teamGoal" class="grow" placeholder="বড় কাজটা লেখো — সখী ভাগ করে টিমকে দেবে…">
+  <button class="primary" onclick="startTeam()">টিম চালাও</button></div>
+  <div id="teamList" class="muted" style="margin-top:8px">লোড হচ্ছে…</div></div>
  <div class="rcard"><h3>Tasks</h3><div id="taskList"></div>
   <div class="row" style="margin-top:10px"><input id="taskInput" class="grow" placeholder="নতুন কাজ…"><button onclick="addTask()">＋</button></div></div>
  <div class="rcard"><h3>Activities</h3><div id="activityList" class="muted">লোড হচ্ছে…</div>
@@ -24731,6 +24742,19 @@ progress{width:140px;accent-color:var(--accent)}
  <div id="callType"><input id="callInput" placeholder="মাইক না চললে এখানে টাইপ করো…">
   <button class="primary" onclick="callTyped()">পাঠাও</button></div>
 </div>
+<div class="overlay" id="jobOverlay" onclick="if(event.target===this)closeJob()"
+ style="background:rgba(43,35,32,.45);align-items:center;justify-content:center">
+ <div class="searchbox" style="padding:20px;max-height:84vh;overflow-y:auto">
+  <div class="row"><b id="jobTitle" class="grow">কাজের ফল</b>
+  <button onclick="closeJob()">বন্ধ করো</button></div>
+  <div id="jobBody" style="white-space:pre-wrap;margin-top:12px;line-height:1.7"></div>
+ </div></div>
+<div id="bootSplash" style="position:fixed;inset:0;background:var(--bg);z-index:105;
+ display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center">
+ <div style="width:72px;height:72px;border-radius:50%;
+  background:radial-gradient(circle at 35% 30%,#ffd9e4,var(--accent) 70%)"></div>
+ <b style="font-size:19px">Sokhi</b>
+ <span class="muted" id="bootStep">চালু হচ্ছে…</span></div>
 <div id="toast"></div>
 <script>
 'use strict';
@@ -24855,9 +24879,10 @@ function autoGrow(){var i=$('input');i.style.height='auto';i.style.height=Math.m
 $('input').addEventListener('input',autoGrow);
 $('input').addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendChat()}});
 $('taskInput').addEventListener('keydown',function(e){if(e.key==='Enter')addTask()});
+document.addEventListener('keydown',function(e){if(e.target&&e.target.id==='teamGoal'&&e.key==='Enter')startTeam()});
 
 /* ---------- right panel ---------- */
-async function loadRight(){loadTasks();loadActivities(false);loadApprovals()}
+async function loadRight(){loadTasks();loadActivities(false);loadApprovals();loadTeam()}
 async function loadTasks(){
  try{var r=await v25('tasks');var tasks=r.tasks||[];
  $('taskList').innerHTML=tasks.length?tasks.map(function(t,i){
@@ -24952,6 +24977,7 @@ async function loadLibrary(){
  '<div class="card"><h3>💭 স্মৃতি</h3><div id="factList">'+
  ((r.facts||[]).map(function(f,i){return '<div class="listitem"><span class="grow">'+esc(f)+'</span><button class="danger" onclick="deleteFact('+i+')">ভুলে যাও</button></div>'}).join('')||'<p class="muted">স্মৃতি এখনো খালি। চ্যাটে বললেই সখী মনে রাখবে।</p>')+
  '</div><div class="row" style="margin-top:10px"><input id="factInput" class="grow" placeholder="মনে রাখার কথা লেখো…"><button onclick="addFact()">মনে রাখো</button></div></div>'+
+ '<div class="card"><h3>🤖 সাব-এজেন্টদের skill</h3><p class="muted">প্রতিটা agent ধাপে ধাপে লেখা skill মেনে কাজ করে। এখান থেকে বদলাতে পারো।</p><div id="skillBox" class="muted">লোড হচ্ছে…</div></div>'+
  '<div class="card"><h3>🗂️ এই PC-র ডেটা ফাইল</h3><p class="muted">সব তথ্য এই ল্যাপটপের data ফোল্ডারেই থাকে, বাইরে যায় না।</p>'+
  ((r.files||[]).map(function(f){return '<div class="listitem"><span class="grow">'+esc(f.name)+'</span><small class="muted">'+Math.round(f.size/102.4)/10+' KB</small></div>'}).join('')||'<p class="muted">ফাইল নেই।</p>')+'</div>';
 }
@@ -24961,6 +24987,7 @@ async function ragSearch(){var q=$('ragQ').value.trim();if(!q)return;$('ragOut')
   var src=x.source||x.file||x.path||'নোট';var txt=x.text||x.snippet||x.chunk||'';
   return '<div class="listitem"><div class="grow">'+esc(String(txt).slice(0,400))+'<br><small class="muted">সূত্র: '+esc(src)+'</small></div></div>'}).join('')
   :'<p class="muted">কিছু পেলাম না। ফোল্ডার বসানো না থাকলে Settings থেকে বসাও, অথবা উপরের নোটে লিখে রাখো।</p>'}
+var _origLoadLibrary=loadLibrary;loadLibrary=async function(){await _origLoadLibrary();loadSkills()};
 async function saveNotes(){var r=await v25('library_notes_save',{text:$('notesText').value});toast(r.message||'সেভ হয়েছে')}
 async function saveBrain(){var r=await v25('library_brain_save',{text:$('brainText').value});toast(r.message||'সেভ হয়েছে')}
 async function addFact(){var v=$('factInput').value.trim();if(!v)return;
@@ -25603,20 +25630,97 @@ async function micDiagnostic(){
  line('🏁','টেস্ট শেষ। উপরে ❌ থাকলে সেই ধাপটাই ঠিক করতে হবে।');
 }
 
+
+/* ---------- v2.6 sub-agent team (live Tasks) ---------- */
+function v26(action,data){return api('/api/v26',{action:action,data:data||{}})}
+var _teamTimer=null;
+function teamStatusBn(s){return {queued:'লাইনে আছে',running:'কাজ করছে',done:'শেষ',failed:'সমস্যা',blocked:'quota-তে আটকে',cancelled:'বাতিল'}[s]||s}
+async function loadTeam(){
+ try{
+  var r=await v26('team_status');var jobs=(r.jobs||[]).filter(function(j){return j.kind!=='group'});
+  var box=$('teamList');if(!box)return;
+  box.innerHTML=jobs.length?jobs.slice(0,8).map(function(j){
+   var live=(j.status==='running'||j.status==='queued');
+   return '<div class="act"><b>'+esc(j.icon+' '+j.role_name)+'</b> <span class="kind">'+esc(teamStatusBn(j.status))+'</span><br>'
+    +esc(String(j.title||'').slice(0,70))+'<br><small>'+esc(j.step||'')+'</small>'
+    +'<div class="row" style="margin-top:5px">'
+    +(j.result_preview||j.status==='done'?'<button onclick="openJob(\''+j.id+'\')">ফল দেখো</button>':'')
+    +(live?'<button class="danger" onclick="cancelJob(\''+j.id+'\')">বাতিল</button>':'')
+    +((j.status==='blocked'||j.status==='failed')?'<button onclick="retryJob(\''+j.id+'\')">আবার চালাও</button>':'')
+    +'</div></div>'}).join('')
+   :'<span class="muted">টিম এখন ফাঁকা। বড় কাজ দিলে সখী ভাগ করে সাব-এজেন্টদের দেবে।</span>';
+  var head=$('teamHead');
+  if(head)head.textContent='সাব-এজেন্ট টিম'+(r.active?' · '+r.active+'টা চলছে/লাইনে (একসাথে সর্বোচ্চ '+r.max_parallel+')':'');
+  clearTimeout(_teamTimer);
+  _teamTimer=setTimeout(function(){if(!document.hidden)loadTeam()},r.active?4000:20000);
+ }catch(e){}
+}
+async function startTeam(){
+ var v=$('teamGoal').value.trim();if(!v){toast('কাজটা লিখে দাও বাবু');return}
+ $('teamGoal').value='';
+ var r=await v26('team_start',{goal:v});
+ toast(r.ok?'টিম চালু হয়েছে 🌸 ডান দিকে live দেখো':(r.error||'হলো না'));
+ loadTeam();loadActivities(false);
+}
+async function cancelJob(id){
+ if(!confirm('এই কাজটা বাতিল করবে?'))return;
+ var r=await v26('job_cancel',{id:id});toast(r.message||r.error||'');loadTeam();
+}
+async function retryJob(id){
+ var r=await v26('job_retry',{id:id});toast(r.message||r.error||'');loadTeam();
+}
+async function openJob(id){
+ var r=await v26('job_get',{id:id});if(!r.ok){toast(r.error||'পেলাম না');return}
+ var j=r.job;
+ $('jobTitle').textContent=j.icon+' '+j.role_name+' — '+teamStatusBn(j.status);
+ $('jobBody').textContent=(j.result||j.error||j.step||'এখনো ফল আসেনি বাবু।');
+ $('jobOverlay').classList.add('on');
+}
+function closeJob(){$('jobOverlay').classList.remove('on')}
+/* ---------- v2.6 skills in Library ---------- */
+async function loadSkills(){
+ var box=$('skillBox');if(!box)return;
+ try{
+  var r=await v26('skills_list');S._skills=r.skills||[];
+  box.innerHTML=S._skills.map(function(s,i){
+   return '<div class="listitem"><div class="grow"><b>'+esc(s.icon+' '+s.name)+'</b></div>'
+    +'<button onclick="editSkill('+i+')">দেখো / বদলাও</button></div>'}).join('')
+   +'<div id="skillEdit"></div>';
+ }catch(e){box.innerHTML='<p class="muted">Skill আনতে পারলাম না।</p>'}
+}
+function editSkill(i){
+ var s=S._skills[i];if(!s)return;
+ $('skillEdit').innerHTML='<h3 style="margin:14px 0 8px">'+esc(s.icon+' '+s.name)+' — skill playbook</h3>'
+  +'<p class="muted">এখানে ধাপে ধাপে লেখা নিয়ম মেনেই এই agent কাজ করবে। বদলালে পরের কাজ থেকে নতুন নিয়ম চলবে।</p>'
+  +'<textarea class="big" id="skillText">'+esc(s.text)+'</textarea>'
+  +'<div class="row" style="margin-top:10px"><button class="primary" onclick="saveSkill(\''+s.id+'\')">Skill সেভ করো</button></div>';
+ $('skillText').focus();
+}
+async function saveSkill(id){
+ var r=await v26('skill_save',{id:id,text:$('skillText').value});
+ toast(r.message||r.error||'');if(r.ok)loadSkills();
+}
+
 /* ---------- init ---------- */
+function bootStep(t){var b=$('bootStep');if(b)b.textContent=t}
+function bootDone(){var b=$('bootSplash');if(b)b.remove()}
 async function init(){
  buildWave();
- if(!pin()){showPin();return}
+ if(!pin()){bootDone();showPin();return}
  try{
-  var st=await v25('state');
+  bootStep('সখী জাগছে… পরিচয় আর কথা আনছি');
+  var both=await Promise.all([v25('state'),api('/api/convos')]);
+  var st=both[0];
   S.identity=st.identity||S.identity;S.spaces=st.spaces||[];S._city=st.city;
   renderSpaces();renderIdentity();
-  await refreshStatus();
-  await loadConvos();
+  S.convos=both[1].items||[];S.active=both[1].active;renderConvos();
+  bootStep('আগের কথা সাজাচ্ছি…');
   if(S.active){var r=await api('/api/convos',{action:'get',id:S.active});renderMessages(r.messages||[])}
   else renderMessages([]);
-  loadRight();
- }catch(e){if(String(e.message)!=='pin')toast('শুরুতে সমস্যা হলো — অ্যাপটা আবার চালাও বাবু')}
+  bootDone();
+  /* ভারী/কম-জরুরি অংশ পরে: status + ডান প্যানেল (প্রথম স্ক্রিন আগে) */
+  setTimeout(function(){refreshStatus().catch(function(){});loadRight()},250);
+ }catch(e){bootDone();if(String(e.message)!=='pin')toast('শুরুতে সমস্যা হলো — অ্যাপটা আবার চালাও বাবু')}
 }
 init();
 </script></body></html>
@@ -26084,6 +26188,719 @@ def v25_api(action, data):
         return {"ok": False,
                 "error": "কাজটা করতে গিয়ে সমস্যা হলো: %s" % str(exc)[:160]}
 
+# =====================================================================
+# v2.6.0 — সাব-এজেন্ট টিম (coordinator + parallel workers + skills)
+# ধাঁচটা Muse-এর মতো: মূল Sokhi কাজ ভাগ করে, সাব-এজেন্টরা একসাথে
+# (সর্বোচ্চ ৩টা, free Gemini quota-র জন্য) কাজ করে, ফল মিলিয়ে
+# যাচাই করে জানায়। কোড/ছবি/গলা কিছুই কপি নয় — নিজের কোড।
+# নীতি: approval gate অক্ষত (মোছা/পাঠানো/কোড চালানো/খরচ agent করে
+# না, খসড়া বানায়); PIN/key/স্মৃতি/নোট ছোঁয়া হয় না; skill/memory
+# ফাইল শুধু না থাকলে seed হয়, Monir-এর edit কখনো overwritten নয়।
+# =====================================================================
+
+_V26_AGENTS_DIR = DATA / "agents"
+_V26_SKILLS_DIR = DATA / "skills"
+_V26_RESULTS_DIR = _V26_AGENTS_DIR / "results"
+_V26_JOBS_FILE = _V26_AGENTS_DIR / "jobs.json"
+_V26_LOCK = threading.RLock()
+_V26_CANCEL = {}          # job_id -> threading.Event
+_V26_RUNNING = {"n": 0}   # এখন কয়টা agent সত্যি চলছে
+_V26_TEST_HOOK = None     # test-এ Gemini-র বদলে mock বসানো যায়
+_V26_migrated = False
+
+
+class _V26Quota(Exception):
+    pass
+
+
+_V26_ROLES = {
+    "coordinator": {"name": "সখী (সর্দার)", "icon": "🌸",
+                    "job": "কাজ ভাগ করা, ফল মেলানো, যাচাই করে জানানো"},
+    "researcher": {"name": "গবেষক", "icon": "🔎",
+                   "job": "তথ্য খোঁজা, সূত্রসহ সারসংক্ষেপ"},
+    "writer": {"name": "লেখক", "icon": "✍️",
+               "job": "সহজ বাংলায় খসড়া/লেখা তৈরি"},
+    "coder": {"name": "কোড-পরিকল্পক", "icon": "🧩",
+              "job": "কোডের পরিকল্পনা ও খসড়া (চালায় না)"},
+    "checker": {"name": "যাচাইকারী", "icon": "✅",
+                "job": "ভুল, ঝুঁকি, বাদ পড়া জিনিস ধরা"},
+    "teacher": {"name": "পড়া-শিক্ষক", "icon": "📖",
+                "job": "ধাপে ধাপে পড়া, MCQ, revision পরিকল্পনা"},
+    "video": {"name": "ভিডিও-সহকারী", "icon": "🎬",
+              "job": "গল্প/হুক/স্ক্রিপ্ট/ক্যাপশন খসড়া"},
+    "circular": {"name": "সার্কুলার-খোঁজকারী", "icon": "🗂️",
+                 "job": "চাকরির সার্কুলার খোঁজা ও যোগ্যতা মেলানো"},
+}
+_V26_WORKERS = ["researcher", "writer", "coder", "checker",
+                "teacher", "video", "circular"]
+
+_V26_SKILL_SEEDS = {
+    "coordinator": """# Skill: সখী (সর্দার / coordinator)
+তুমি মূল সখী। বড় কাজ এলে নিজে সব করবে না — ভাগ করে সাব-এজেন্টদের দেবে।
+
+## ধাপ
+১. কাজটা বুঝো: আসল লক্ষ্য কী, শেষে Monir কী পাবে।
+২. ছোট ছোট অংশে ভাগ করো, প্রতিটা অংশ ঠিক agent-কে দাও।
+৩. একসাথে সর্বোচ্চ ৩টা agent (free quota), বাকি queue-তে রাখো।
+৪. সবার ফল এলে মিলিয়ে দেখো: মিল আছে কিনা, ভুল/বাদ আছে কিনা।
+৫. সহজ বাংলায় একটাই পরিষ্কার উত্তর দাও, কে কী করলো ছোট করে বলো।
+
+## নিয়ম (gate)
+- মোছা, বাইরে পাঠানো, আপলোড, খরচ, কোড চালানো — আগে Monir-এর হ্যাঁ।
+- না জানলে সৎভাবে বলো; বানিয়ে তথ্য দেবে না।
+- key/password/PIN কখনো চাইবে না, দেখাবে না।
+""",
+    "researcher": """# Skill: গবেষক
+কাজ: তথ্য খুঁজে সূত্রসহ গুছিয়ে দেওয়া।
+
+## ধাপ
+১. প্রশ্নটা ছোট ছোট খোঁজার অংশে ভাগ করো।
+২. ওয়েব/নোট থেকে তথ্য আনো; প্রতিটা দাবির পাশে সূত্র রাখো।
+৩. পুরোনো/অনিশ্চিত তথ্য আলাদা করে চিহ্নিত করো।
+৪. শেষে ৩-৫ লাইনে সারসংক্ষেপ + সূত্রের তালিকা দাও।
+
+## নিয়ম
+- সূত্র ছাড়া নিশ্চিত দাবি নয়। সংখ্যা/তারিখ যাচাই না হলে "অনিশ্চিত" লেখো।
+- কারো ব্যক্তিগত তথ্য খুঁজবে না, ছড়াবে না।
+""",
+    "writer": """# Skill: লেখক
+কাজ: সহজ, পরিষ্কার বাংলায় খসড়া লেখা।
+
+## ধাপ
+১. কার জন্য, কী উদ্দেশ্যে — আগে ঠিক করো।
+২. ছোট বাক্য, সহজ শব্দ; দরকারি English শব্দ পাশে রাখো।
+৩. প্রথম লাইনেই মূল কথা; তারপর ধাপে ধাপে।
+৪. শেষে একবার পড়ে অপ্রয়োজনীয় অংশ কেটে দাও।
+
+## নিয়ম
+- মিথ্যা/বাড়িয়ে লেখা নয়। পাঠানোর আগে Monir-এর অনুমতি (খসড়াই দেবে)।
+""",
+    "coder": """# Skill: কোড-পরিকল্পক
+কাজ: কোডের পরিকল্পনা ও খসড়া বানানো। তুমি কোড চালাও না।
+
+## ধাপ
+১. সমস্যাটা ছোট অংশে ভাগ করো, ইনপুট/আউটপুট লেখো।
+২. সহজতম পথ বেছে নাও; ধাপে ধাপে পরিকল্পনা দাও।
+৩. খসড়া কোড দিলে পাশে বাংলা মন্তব্য দাও, কোথায় test লাগবে বলো।
+৪. ঝুঁকি (data মোছা, network, খরচ) আলাদা করে সতর্ক করো।
+
+## নিয়ম
+- কোড চালানো, ফাইল মোছা, install — Monir-এর স্পষ্ট হ্যাঁ ছাড়া নয়।
+- key/password কোডে লিখবে না।
+""",
+    "checker": """# Skill: যাচাইকারী
+কাজ: অন্যের কাজে ভুল, ঝুঁকি আর বাদ পড়া জিনিস ধরা।
+
+## ধাপ
+১. মূল চাওয়া আর ফল পাশাপাশি মেলাও।
+২. সংখ্যা, তারিখ, নাম, যোগ্যতা — প্রতিটা যাচাই করো।
+৩. ঝুঁকি খোঁজো: টাকা, অনুমতি, ব্যক্তিগত তথ্য, ভুল প্রতিশ্রুতি।
+৪. শেষে বলো: ঠিক আছে / এই এই জায়গা ঠিক করতে হবে (কারণসহ)।
+
+## নিয়ম
+- সন্দেহ হলে "অনিশ্চিত" বলো, অনুমানকে সত্য বানাবে না।
+""",
+    "teacher": """# Skill: পড়া-শিক্ষক
+কাজ: Monir-কে ধাপে ধাপে পড়ানো (গ্রেড ১৬-২০ সরকারি চাকরি লক্ষ্য)।
+
+## ধাপ
+১. বইয়ের ক্রম মেনে চলো; একবারে একটা ছোট অংশ।
+২. সহজ বাংলায় নিয়ম + উদাহরণ; তারপর একটা MCQ, আগে তার উত্তর।
+৩. ভুল হলে মিষ্টি করে ঠিকটা বুঝিয়ে দাও, কারণসহ।
+৪. শেষে আজকের ছোট revision তালিকা দাও।
+
+## নিয়ম
+- বইয়ে নেই এমন নিয়ম বানাবে না; সন্দেহ হলে বই/PDF দেখতে বলো।
+- লম্বা বক্তৃতা নয়; শরীর খারাপ শুনলে আগে বিশ্রাম।
+""",
+    "video": """# Skill: ভিডিও-সহকারী
+কাজ: গল্প নগরী / Engr Monir ভিডিওর খসড়া (গল্প, হুক, স্ক্রিপ্ট, ক্যাপশন)।
+
+## ধাপ
+১. প্রথম ১ সেকেন্ডেই হুক: বড় চরিত্র, পরিষ্কার মুখ, কৌতূহল।
+২. গল্প সম্পূর্ণ রাখো; সেকেন্ডের জন্য গল্প কাটবে না।
+৩. বড় রঙিন লেখা (subtitle নয়), প্রতি কাটে শব্দ/transition ভাবো।
+৪. শিরোনাম সৎ, clickbait নয়; খোঁজার মতো tag ভাবো।
+
+## নিয়ম
+- আপলোডের আগে preview + Monir-এর হ্যাঁ। নিজে পোস্ট করবে না।
+""",
+    "circular": """# Skill: সার্কুলার-খোঁজকারী
+কাজ: গ্রেড ১৬-২০ সরকারি চাকরির সার্কুলার খোঁজা ও যোগ্যতা মেলানো।
+
+## ধাপ
+১. পদ, গ্রেড, পদসংখ্যা, শেষ তারিখ, ফি, আবেদনের ঠিকানা বের করো।
+২. Monir: Diploma পাস (HSC-সমমান দাবি), কুড়িগ্রাম জেলা — মিলিয়ে দেখো।
+৩. জেলা/যোগ্যতা না মিললে সেটা আগেই পরিষ্কার বলো, লুকাবে না।
+৪. অফিসিয়াল নোটিশ/পোর্টালের সূত্র দাও।
+
+## নিয়ম
+- ফি দেওয়ার আগে অফিসিয়াল নোটিশে যোগ্যতা যাচাই করতে বলবে।
+- deadline পেরিয়ে গেলে সেটা জানাবে না; ৩ দিন বাকি থেকে সতর্ক করবে।
+""",
+}
+
+
+def _v26_now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _v26_id(prefix="job"):
+    return "%s-%d-%s" % (prefix, int(time.time() * 1000),
+                         secrets.token_hex(2))
+
+
+def v26_migrate():
+    """skills/agents seed — শুধু না থাকলে। Monir-এর edit অক্ষত।"""
+    global _V26_migrated
+    if _V26_migrated:
+        return
+    _V26_migrated = True
+    try:
+        _V26_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+        _V26_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        for role, text in _V26_SKILL_SEEDS.items():
+            p = _V26_SKILLS_DIR / (role + ".md")
+            if not p.exists():
+                p.write_text(text, encoding="utf-8")
+            m = _V26_AGENTS_DIR / (role + ".md")
+            if not m.exists():
+                m.write_text("# %s — নিজের নোট/স্মৃতি\n\n"
+                             "কাজ শেষে ছোট সার এখানে জমা হয়।\n"
+                             % _V26_ROLES[role]["name"],
+                             encoding="utf-8")
+        if not _V26_JOBS_FILE.exists():
+            save_json(_V26_JOBS_FILE, {"jobs": []})
+    except Exception:
+        pass
+
+
+def _v26_skill(role):
+    try:
+        p = _V26_SKILLS_DIR / (role + ".md")
+        if p.exists():
+            return p.read_text(encoding="utf-8")[:6000]
+    except Exception:
+        pass
+    return _V26_SKILL_SEEDS.get(role, "")
+
+
+def _v26_memory(role):
+    try:
+        p = _V26_AGENTS_DIR / (role + ".md")
+        if p.exists():
+            return p.read_text(encoding="utf-8")[-2500:]
+    except Exception:
+        pass
+    return ""
+
+
+def _v26_jobs_load():
+    data = load_json(_V26_JOBS_FILE, {"jobs": []})
+    jobs = data.get("jobs") if isinstance(data, dict) else []
+    return jobs if isinstance(jobs, list) else []
+
+
+def _v26_jobs_save(jobs):
+    save_json(_V26_JOBS_FILE, {"jobs": jobs[-80:]})
+
+
+def _v26_job_get(job_id):
+    with _V26_LOCK:
+        for j in _v26_jobs_load():
+            if j.get("id") == job_id:
+                return dict(j)
+    return None
+
+
+def _v26_job_update(job_id, **fields):
+    with _V26_LOCK:
+        jobs = _v26_jobs_load()
+        for j in jobs:
+            if j.get("id") == job_id:
+                j.update(fields)
+                _v26_jobs_save(jobs)
+                return dict(j)
+    return None
+
+
+def _v26_max_parallel():
+    try:
+        n = int(get_config().get("team_max_parallel", 3))
+    except Exception:
+        n = 3
+    return max(1, min(3, n))
+
+
+def _v26_gemini(prompt):
+    """Gemini ডাক; quota হলে _V26Quota, key না থাকলে None।"""
+    if _V26_TEST_HOOK is not None:
+        return _V26_TEST_HOOK(prompt)
+    cfg = get_config()
+    if not (cfg.get("gemini_api_key") or "").strip():
+        return None
+    out = _gemini_or_none(prompt)
+    if out:
+        return out
+    err = str(_last_gemini_error.get("info") or "")
+    if "429" in err or "RESOURCE_EXHAUSTED" in err:
+        raise _V26Quota("quota")
+    return None
+
+
+def _v26_offline_result(role, task):
+    """Key/quota না থাকলে সৎ offline খসড়া — বানানো তথ্য নয়।"""
+    name = _V26_ROLES.get(role, {}).get("name", role)
+    extra = ""
+    cfg = get_config()
+    if role in ("researcher", "circular") and cfg.get(
+            "team_web_search", True):
+        try:
+            found = web_search(task[:120], limit=5)
+            extra = "\n\nওয়েবে যা পেলাম (শিরোনাম মাত্র, যাচাই বাকি):\n" \
+                    + str(found)[:1500]
+        except Exception:
+            extra = ""
+    return ("[%s — offline খসড়া] Gemini key/quota না থাকায় পুরো কাজটা "
+            "করতে পারিনি বাবু। কাজটা ছিল: %s\n\n"
+            "এখন যা করা যায়:\n"
+            "১. Settings-এ ফ্রি Gemini key বসালে/ quota ফিরলে আবার চালাও।\n"
+            "২. ততক্ষণে এই খসড়া ধরে এগোনো যায়, তবে তথ্য যাচাই বাকি।%s"
+            % (name, task, extra))
+
+
+def _v26_run_job(job_id):
+    job = _v26_job_get(job_id)
+    if not job:
+        return
+    role = job.get("role", "researcher")
+    cancel = _V26_CANCEL.setdefault(job_id, threading.Event())
+    if cancel.is_set():
+        _v26_job_update(job_id, status="cancelled", step="বাতিল করা হয়েছে",
+                        finished=_v26_now())
+        return
+    _v26_job_update(job_id, status="running", step="কাজ শুরু হয়েছে",
+                    started=_v26_now())
+    try:
+        task = str(job.get("task") or "")
+        if job.get("kind") == "synthesis":
+            prompt = _v26_synthesis_prompt(job)
+            step = "সবার ফল মিলিয়ে যাচাই করছি"
+        else:
+            prompt = (
+                "তুমি Desktop Sokhi-র সাব-এজেন্ট: %s।\n\n"
+                "## তোমার skill playbook\n%s\n\n"
+                "## তোমার নিজের আগের নোট\n%s\n\n"
+                "## মূল লক্ষ্য\n%s\n\n## তোমার অংশের কাজ\n%s\n\n"
+                "সহজ বাংলায়, গুছিয়ে উত্তর দাও। মোছা/পাঠানো/খরচ/কোড "
+                "চালানোর কাজ করবে না — দরকার হলে খসড়া বানিয়ে "
+                "অনুমতির কথা লিখবে। না জানলে সৎভাবে বলবে।"
+                % (_V26_ROLES.get(role, {}).get("name", role),
+                   _v26_skill(role), _v26_memory(role),
+                   job.get("goal", ""), task))
+            step = "ভাবছি আর কাজ করছি"
+        _v26_job_update(job_id, step=step)
+        try:
+            out = _v26_gemini(prompt)
+        except _V26Quota:
+            _v26_job_update(
+                job_id, status="blocked", finished=_v26_now(),
+                step="Gemini free quota শেষ — আটকে আছে",
+                error="Gemini-র ফ্রি লিমিট (quota) শেষ হয়ে গেছে বাবু — "
+                      "কিছুক্ষণ পরে আবার চালাও। কাজটা হারায়নি, "
+                      "Tasks-এ রয়ে গেছে।")
+            _v26_after_job(job)
+            return
+        if cancel.is_set():
+            _v26_job_update(job_id, status="cancelled",
+                            step="বাতিল করা হয়েছে", finished=_v26_now())
+            _v26_after_job(job)
+            return
+        if not out:
+            out = _v26_offline_result(role, task or job.get("goal", ""))
+            note = "offline খসড়া (key/quota নেই)"
+        else:
+            note = "শেষ হয়েছে"
+        out = str(out)[:12000]
+        try:
+            _V26_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+            (_V26_RESULTS_DIR / (job_id + ".md")).write_text(
+                "# %s\n\n%s\n" % (job.get("title", ""), out),
+                encoding="utf-8")
+            with (_V26_AGENTS_DIR / (role + ".md")).open(
+                    "a", encoding="utf-8") as fh:
+                fh.write("\n- %s | %s | %s\n" % (
+                    _v26_now(), str(job.get("title", ""))[:80],
+                    out.replace("\n", " ")[:220]))
+        except Exception:
+            pass
+        _v26_job_update(job_id, status="done", step=note, result=out,
+                        finished=_v26_now())
+        try:
+            v2_diary_add("টিম কাজ শেষ: %s" % job.get("title", "")[:70],
+                         _V26_ROLES.get(role, {}).get("name", role))
+            if job.get("kind") == "synthesis":
+                queue_toast("Sokhi টিম",
+                            "টিমের কাজ শেষ বাবু — ফল Tasks-এ দেখো।")
+                if job.get("parent"):
+                    _v26_job_update(job["parent"], status="done",
+                                    step="টিমের কাজ শেষ", result=out)
+        except Exception:
+            pass
+    except Exception as exc:
+        _v26_job_update(job_id, status="failed", finished=_v26_now(),
+                        step="সমস্যা হয়েছে",
+                        error="কাজটা করতে গিয়ে সমস্যা হলো: %s"
+                              % str(exc)[:160])
+    finally:
+        _v26_after_job(job)
+
+
+def _v26_after_job(job):
+    """একটা job শেষ হলে queue থেকে পরেরটা চালু + group synthesis।"""
+    with _V26_LOCK:
+        _V26_RUNNING["n"] = max(0, _V26_RUNNING["n"] - 1)
+    _v26_dispatch()
+    parent = (job or {}).get("parent")
+    if parent and (job or {}).get("kind") == "agent":
+        _v26_maybe_synthesis(parent)
+
+
+def _v26_dispatch():
+    """Queue থেকে সর্বোচ্চ ৩টা পর্যন্ত parallel চালু করে।"""
+    v26_migrate()
+    while True:
+        with _V26_LOCK:
+            if _V26_RUNNING["n"] >= _v26_max_parallel():
+                return
+            jobs = _v26_jobs_load()
+            nxt = None
+            for j in jobs:  # পুরোনো আগে (FIFO)
+                if j.get("status") == "queued":
+                    nxt = j
+                    break
+            if not nxt:
+                return
+            # claim করে রাখো — নইলে worker status বদলানোর আগেই
+            # পরের loop একই job আবার চালু করে দিতে পারে (race)
+            nxt["status"] = "running"
+            nxt["step"] = "কাজ শুরু হচ্ছে"
+            _v26_jobs_save(jobs)
+            _V26_RUNNING["n"] += 1
+            job_id = nxt["id"]
+        threading.Thread(target=_v26_run_job, args=(job_id,),
+                         daemon=True, name="sokhi-agent").start()
+
+
+def _v26_maybe_synthesis(group_id):
+    with _V26_LOCK:
+        jobs = _v26_jobs_load()
+        group = next((j for j in jobs if j.get("id") == group_id), None)
+        if not group or group.get("status") in ("done", "cancelled"):
+            return
+        subs = [j for j in jobs if j.get("parent") == group_id
+                and j.get("kind") == "agent"]
+        if not subs or any(j.get("status") in ("queued", "running")
+                           for j in subs):
+            return
+        if any(j.get("kind") == "synthesis"
+               and j.get("parent") == group_id for j in jobs):
+            return
+        syn = {"id": _v26_id("syn"), "kind": "synthesis",
+               "role": "coordinator", "parent": group_id,
+               "goal": group.get("goal", ""),
+               "title": "সবার ফল মিলিয়ে চূড়ান্ত উত্তর",
+               "task": "সাব-এজেন্টদের ফল মিলিয়ে যাচাই করে একটাই "
+                       "পরিষ্কার উত্তর দাও।",
+               "status": "queued", "step": "লাইনে অপেক্ষা করছে",
+               "created": _v26_now(), "result": "", "error": ""}
+        jobs.append(syn)
+        _v26_jobs_save(jobs)
+    _v26_dispatch()
+
+
+def _v26_synthesis_prompt(job):
+    jobs = _v26_jobs_load()
+    subs = [j for j in jobs if j.get("parent") == job.get("parent")
+            and j.get("kind") == "agent"]
+    parts = []
+    for j in subs:
+        name = _V26_ROLES.get(j.get("role"), {}).get("name", j.get("role"))
+        body = j.get("result") or j.get("error") or "(ফল নেই)"
+        parts.append("### %s (%s)\n%s" % (name, j.get("status"), body[:3500]))
+    return ("তুমি মূল সখী (সর্দার)। নিচে সাব-এজেন্টদের ফল।\n\n"
+            "## তোমার skill\n%s\n\n## মূল লক্ষ্য\n%s\n\n## সবার ফল\n%s\n\n"
+            "ফলগুলো মিলিয়ে যাচাই করো: ভুল/বাদ/অমিল থাকলে বলো। তারপর "
+            "সহজ বাংলায় একটাই পরিষ্কার চূড়ান্ত উত্তর দাও। শেষে ছোট করে "
+            "বলো কে কী করলো। অনুমতি লাগবে এমন কাজ থাকলে আলাদা করে বলো।"
+            % (_v26_skill("coordinator"), job.get("goal", ""),
+               "\n\n".join(parts)))
+
+
+def _v26_plan(goal):
+    """লক্ষ্য দেখে কোন agent কোন অংশ পাবে (heuristic, quota বাঁচাতে)।"""
+    low = goal.lower()
+    def has(*words):
+        return any(w in low for w in words)
+    if has("সার্কুলার", "চাকরি", "নিয়োগ", "circular"):
+        return [("circular", "সার্কুলার খুঁজে পদ/গ্রেড/শেষ তারিখ/ফি বের "
+                             "করো, Diploma+HSC-সমমান ও কুড়িগ্রাম মেলাও: "
+                             + goal),
+                ("researcher", "অফিসিয়াল সূত্র যাচাই করে তথ্য গুছাও: "
+                               + goal),
+                ("checker", "যোগ্যতা, তারিখ, ফি — ভুল/ঝুঁকি যাচাই করো: "
+                            + goal)]
+    if has("ভিডিও", "গল্প", "স্ক্রিপ্ট", "ক্যাপশন", "রিল", "video"):
+        return [("video", "হুকসহ গল্প/স্ক্রিপ্টের খসড়া বানাও: " + goal),
+                ("writer", "শিরোনাম, ক্যাপশন, বর্ণনার খসড়া লেখো: " + goal),
+                ("checker", "গল্প সম্পূর্ণ কিনা, হুক ঠিক কিনা যাচাই করো: "
+                            + goal)]
+    if has("পড়া", "পড়তে", "mcq", "পরীক্ষা", "ব্যাকরণ", "গণিত",
+           "ইংরেজি", "সন্ধি", "সমাস"):
+        return [("teacher", "ধাপে ধাপে পড়ার অংশ সাজাও, MCQসহ: " + goal),
+                ("researcher", "বই/নোট থেকে দরকারি তথ্য গুছাও: " + goal),
+                ("checker", "নিয়ম/উত্তর ভুল আছে কিনা যাচাই করো: " + goal)]
+    if has("কোড", "code", "অ্যাপ", "প্রোগ্রাম", "বাগ", "bug"):
+        return [("coder", "কোডের পরিকল্পনা ও খসড়া বানাও (চালাবে না): "
+                          + goal),
+                ("checker", "ঝুঁকি, বাদ পড়া case, test পরিকল্পনা যাচাই "
+                            "করো: " + goal)]
+    return [("researcher", "তথ্য খুঁজে সূত্রসহ গুছাও: " + goal),
+            ("writer", "সহজ বাংলায় খসড়া লেখো: " + goal),
+            ("checker", "ভুল, বাদ, ঝুঁকি যাচাই করো: " + goal)]
+
+
+def v26_team_start(goal, roles=None):
+    goal = str(goal or "").strip()[:600]
+    if not goal:
+        return {"ok": False, "error": "কাজটা কী, একটু লিখে দাও বাবু।"}
+    v26_migrate()
+    plan = _v26_plan(goal)
+    if roles:
+        wanted = [r for r in roles if r in _V26_WORKERS]
+        if wanted:
+            plan = [(r, goal) for r in wanted[:5]]
+    group_id = _v26_id("team")
+    now = _v26_now()
+    jobs_new = [{"id": group_id, "kind": "group", "role": "coordinator",
+                 "parent": "", "goal": goal,
+                 "title": goal[:90], "task": goal, "status": "running",
+                 "step": "টিম কাজ করছে", "created": now,
+                 "result": "", "error": ""}]
+    names = []
+    for role, task in plan:
+        jobs_new.append({
+            "id": _v26_id("job"), "kind": "agent", "role": role,
+            "parent": group_id, "goal": goal,
+            "title": "%s: %s" % (_V26_ROLES[role]["name"], goal[:60]),
+            "task": task, "status": "queued",
+            "step": "লাইনে অপেক্ষা করছে", "created": now,
+            "result": "", "error": ""})
+        names.append(_V26_ROLES[role]["icon"] + " "
+                     + _V26_ROLES[role]["name"])
+    with _V26_LOCK:
+        jobs = _v26_jobs_load()
+        jobs.extend(jobs_new)
+        _v26_jobs_save(jobs)
+    try:
+        v2_diary_add("টিম চালু: " + goal[:70], ", ".join(names))
+    except Exception:
+        pass
+    _v26_dispatch()
+    return {"ok": True, "group_id": group_id, "agents": names,
+            "message": ("ইনশাআল্লাহ বাবু, টিম চালু করে দিলাম 🌸\n"
+                        "কাজ ভাগ করে দিলাম: %s।\n"
+                        "একসাথে সর্বোচ্চ %d জন কাজ করবে (free quota), "
+                        "বাকিরা লাইনে থাকবে। ডান দিকে Tasks-এ live "
+                        "দেখতে পাবে কে কী করছে। শেষ হলে আমি সবার ফল "
+                        "মিলিয়ে যাচাই করে জানাব।"
+                        % (", ".join(names), _v26_max_parallel()))}
+
+
+def v26_job_cancel(job_id):
+    job = _v26_job_get(job_id)
+    if not job:
+        return {"ok": False, "error": "কাজটা খুঁজে পেলাম না।"}
+    if job.get("status") in ("done", "failed", "cancelled"):
+        return {"ok": False, "error": "কাজটা আগেই শেষ/বাতিল।"}
+    _V26_CANCEL.setdefault(job_id, threading.Event()).set()
+    if job.get("status") in ("queued", "blocked"):
+        _v26_job_update(job_id, status="cancelled",
+                        step="বাতিল করা হয়েছে", finished=_v26_now())
+        if job.get("kind") == "agent" and job.get("parent"):
+            _v26_maybe_synthesis(job["parent"])
+        return {"ok": True, "message": "বাতিল করে দিলাম বাবু।"}
+    _v26_job_update(job_id, step="বাতিলের অনুরোধ পেয়েছি — থামছি")
+    return {"ok": True,
+            "message": "বাতিলের কথা বলে দিলাম — চলমান ধাপটা শেষ হলেই "
+                       "থেমে যাবে বাবু।"}
+
+
+def _v26_public(job, full=False):
+    out = dict(job)
+    out["role_name"] = _V26_ROLES.get(job.get("role"), {}).get(
+        "name", job.get("role"))
+    out["icon"] = _V26_ROLES.get(job.get("role"), {}).get("icon", "🤖")
+    if not full and out.get("result"):
+        out["result_preview"] = out["result"][:300]
+        out["result"] = ""
+    return out
+
+
+def v26_status():
+    v26_migrate()
+    jobs = _v26_jobs_load()
+    # synthesis শেষ হলে group-ও শেষ দেখাও
+    by_id = {j.get("id"): j for j in jobs}
+    for j in jobs:
+        if j.get("kind") == "synthesis" and j.get("status") == "done":
+            g = by_id.get(j.get("parent"))
+            if g and g.get("status") == "running":
+                g["status"] = "done"
+                g["step"] = "টিমের কাজ শেষ"
+                g["result"] = j.get("result", "")
+    active = sum(1 for j in jobs
+                 if j.get("status") in ("queued", "running"))
+    return {"ok": True, "active": active,
+            "running": _V26_RUNNING["n"],
+            "max_parallel": _v26_max_parallel(),
+            "jobs": [_v26_public(j) for j in reversed(jobs[-30:])],
+            "roles": [{"id": r, "name": _V26_ROLES[r]["name"],
+                       "icon": _V26_ROLES[r]["icon"],
+                       "job": _V26_ROLES[r]["job"]}
+                      for r in _V26_WORKERS]}
+
+
+def v26_api(action, data):
+    data = data if isinstance(data, dict) else {}
+    action = str(action or "").strip()
+    try:
+        v26_migrate()
+        if action == "team_status":
+            return v26_status()
+        if action == "team_start":
+            return v26_team_start(data.get("goal"), data.get("roles"))
+        if action == "job_get":
+            job = _v26_job_get(str(data.get("id") or ""))
+            if not job:
+                return {"ok": False, "error": "কাজটা খুঁজে পেলাম না।"}
+            return {"ok": True, "job": _v26_public(job, full=True)}
+        if action == "job_cancel":
+            return v26_job_cancel(str(data.get("id") or ""))
+        if action == "job_retry":
+            job = _v26_job_get(str(data.get("id") or ""))
+            if not job or job.get("kind") == "group":
+                return {"ok": False, "error": "আবার চালানোর মতো কাজ নয়।"}
+            _V26_CANCEL.pop(job["id"], None)
+            _v26_job_update(job["id"], status="queued", error="",
+                            step="আবার লাইনে দিলাম")
+            _v26_dispatch()
+            return {"ok": True, "message": "আবার চালু করে দিলাম বাবু।"}
+        if action == "skills_list":
+            return {"ok": True, "skills": [
+                {"id": r, "name": _V26_ROLES[r]["name"],
+                 "icon": _V26_ROLES[r]["icon"],
+                 "text": _v26_skill(r)}
+                for r in ["coordinator"] + _V26_WORKERS]}
+        if action == "skill_save":
+            role = str(data.get("id") or "")
+            if role not in _V26_ROLES:
+                return {"ok": False, "error": "কোন agent-এর skill?"}
+            text = str(data.get("text") or "").strip()
+            if len(text) < 20:
+                return {"ok": False,
+                        "error": "Skill-টা খুব ছোট — ধাপগুলো লিখে দাও।"}
+            _V26_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
+            (_V26_SKILLS_DIR / (role + ".md")).write_text(
+                text[:12000], encoding="utf-8")
+            return {"ok": True,
+                    "message": "%s-এর skill সেভ হয়ে গেছে — পরের কাজ "
+                               "থেকে এভাবেই করবে।"
+                               % _V26_ROLES[role]["name"]}
+        if action == "agent_memory":
+            role = str(data.get("id") or "")
+            if role not in _V26_ROLES:
+                return {"ok": False, "error": "কোন agent?"}
+            return {"ok": True, "text": _v26_memory(role)}
+        return {"ok": False, "error": "অজানা v2.6 action"}
+    except Exception as exc:
+        return {"ok": False,
+                "error": "টিমের কাজে সমস্যা হলো: %s" % str(exc)[:160]}
+
+
+_V26_ROLE_WORDS = {
+    "researcher": ("গবেষক", "researcher"),
+    "writer": ("লেখক", "writer"),
+    "coder": ("কোডার", "কোড-পরিকল্পক", "coder"),
+    "checker": ("যাচাইকারী", "checker"),
+    "teacher": ("পড়া-শিক্ষক", "শিক্ষককে", "teacher"),
+    "video": ("ভিডিও-সহকারী", "video agent"),
+    "circular": ("সার্কুলার-খোঁজকারী", "circular agent"),
+}
+
+
+def _v26_goal_from(text):
+    goal = text
+    for pat in (r"টিম দিয়ে", r"সাব-?এজেন্ট(দের)? দিয়ে", r"এজেন্ট টিম",
+                r"দল বেঁধে", r"একসাথে কাজ করো", r"টিম চালু করো",
+                r"টিমকে দাও", r"টিমের কাজ"):
+        goal = re.sub(pat, " ", goal)
+    goal = re.sub(r"^[\s:：\-—]+", "", goal).strip()
+    return goal or text
+
+
+def v26_handle(text, low):
+    """Chat থেকে টিম চালু/অবস্থা/বাতিল/skill — শক্ত trigger-এই শুধু।"""
+    try:
+        if any(w in text for w in ("টিমের অবস্থা", "এজেন্টদের অবস্থা",
+                                   "টিম কী করছে", "কাজ কতদূর")):
+            st = v26_status()
+            lines = ["টিমের অবস্থা বাবু 🌸 (একসাথে সর্বোচ্চ %d জন)"
+                     % st["max_parallel"]]
+            for j in st["jobs"][:8]:
+                lines.append("%s %s — %s (%s)" % (
+                    j["icon"], j["title"][:60], j["step"], j["status"]))
+            if len(lines) == 1:
+                lines.append("এখন কোনো টিমের কাজ চলছে না। বলো: "
+                             "'টিম দিয়ে … করো'")
+            return "\n".join(lines)
+        m = re.search(r"(?:কাজ বাতিল|বাতিল করো)\s+(\S+)", text)
+        if m and ("job-" in m.group(1) or "team-" in m.group(1)
+                  or "syn-" in m.group(1)):
+            return v26_job_cancel(m.group(1).strip())["message"] \
+                if v26_job_get(m.group(1).strip()) else \
+                "ওই কাজটা খুঁজে পেলাম না বাবু।"
+        if "স্কিল দেখাও" in text or "skill দেখাও" in low:
+            for role, words in _V26_ROLE_WORDS.items():
+                if any(w in text or w in low for w in words):
+                    return _v26_skill(role)
+            return ("কার skill দেখবে বাবু? যেমন: 'গবেষকের স্কিল দেখাও'। "
+                    "Library-তেও সব skill বদলানো যায়।")
+        # সরাসরি একজন agent-কে কাজ
+        for role, words in _V26_ROLE_WORDS.items():
+            if any(w in text for w in words) and any(
+                    w in text for w in ("দাও", "করতে বলো", "কাজ দাও",
+                                        "দিয়ে করো")):
+                goal = _v26_goal_from(text)
+                out = v26_team_start(goal, roles=[role, "checker"]
+                                     if role != "checker" else [role])
+                return out.get("message") or out.get("error")
+        strong = ("টিম দিয়ে" in text or "সাব-এজেন্ট" in text
+                  or "সাব এজেন্ট" in text or "এজেন্ট টিম" in text
+                  or "দল বেঁধে" in text or "টিম চালু" in text
+                  or ("একসাথে" in text and "কাজ" in text)
+                  or ("গবেষণা করে" in text and "লিখে" in text))
+        if strong:
+            out = v26_team_start(_v26_goal_from(text))
+            return out.get("message") or out.get("error")
+    except Exception:
+        return None
+    return None
+
+
+import gzip as _gzip_mod
+_HTML_BYTES = HTML.encode("utf-8")
+_HTML_GZIP = _gzip_mod.compress(_HTML_BYTES, 6)
 _panels_cache = {"ts": 0, "weather": "", "news": ""}
 
 
@@ -26183,12 +27000,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path in ("/", "/index.html"):
-            body = HTML.encode("utf-8")  # v2.2 perf: gzip + cache
+            # v2.6 perf: gzip একবারই বানানো, প্রতিবার নয়
+            _gz_ok = "gzip" in (self.headers.get("Accept-Encoding") or "")
+            body = _HTML_GZIP if _gz_ok else _HTML_BYTES
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            if "gzip" in (self.headers.get("Accept-Encoding") or ""):
-                import gzip as _gz
-                body = _gz.compress(body, 6)
+            if _gz_ok:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(body)))
@@ -26282,7 +27099,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25"):
+        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26"):
             return self._json({"error": "not found"}, 404)
         if not self._pin_ok():
             return self._json({"error": "pin"}, 403)
@@ -26349,6 +27166,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "error": f"v2 কাজে সমস্যা: {_e}"}, 500)
         if self.path == "/api/v25":
             return self._json(v25_api(data.get("action"),
+                                      data.get("data") or {}))
+        if self.path == "/api/v26":
+            return self._json(v26_api(data.get("action"),
                                       data.get("data") or {}))
         if self.path == "/api/stt":
             return self._json(stt_transcribe(data.get("audio"),
@@ -26701,7 +27521,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 
 
 def main():
@@ -26766,6 +27586,8 @@ def main():
         log_change("আপগ্রেড: v1.9.4 — ফিক্স: (১) Windows app (WebView2) উইন্ডোতে mic/live voice চলত না (Web Speech API নেই) — MediaRecorder + /api/stt (Gemini) fallback, mic status + টেস্ট বোতাম; (২) পুরোনো শিক্ষক-সেশন সব বার্তাকে যাচাই-উত্তর ধরে আটকাত — প্রশ্ন/কমান্ড escape, ৩০-মিনিট idle expiry, 'পড়া চলছে' chip + থামানোর বোতাম")
         register_capability("v200-consolidated", "v2.0: ১৭ NEW (persona, voice-shape, shortcut, নিয়ম-ইতিহাস/rollback, ডায়েরি, সকালের পড়া+৫MCQ, টাইপিং গতি, দোয়া মাসুরা, সার্কুলার-যোগ্যতা, নামাজ-রুটিন, দিনের হিসাব, কমেন্ট খসড়া, SEO, বহুভাষা প্যাক, আয়-খরচ+মাসিক রিপোর্ট, ভিডিও প্যাক, ডুপ্লিকেট ধরা) + MAYA (Downloads/Desktop গুছানো অনুমতি-gate, আস্তে/জোরে বলো, brightness, গলা বেছে নেওয়া, Voice Guardian হালকা default OFF) + মাইক diagnostic")
         log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
+        register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
+        log_change("আপগ্রেড: v2.6.0 — সাব-এজেন্ট টিম + skills + দ্রুত খোলা")
         register_capability("v250-fresh", "v2.5: পুরো fresh Muse-ধাঁচের সাজ (Chat/Search/Feed/Ideas/Goals/Library/Spaces + Side chats + ডান প্যানেল Tasks/Activities/Approvals/Identity), থ্রি-পিস পরা animated character + নিজের ছবিতে talking মুখ, live call mic/STT/TTS/barge-in ঠিক, সখী নরম গলা preset, mic diagnostic")
         log_change("আপগ্রেড: v2.5.0 — fresh interface + live call voice fix + character/ছবির মুখ + গলা preset")
         register_capability("v230-ui-messaging", "v2.3: সুন্দর interface (glass, gradient আভা, জীবন্ত orb, মসৃণ message animation, বড় composer, মোবাইল-ঠিক) + Bangla/Banglish কথা-বোঝা (ছোট নির্দেশ চেনা, অস্পষ্ট হলে সহজে জিজ্ঞেস) — সব ফ্রি, টাকা ছাড়া design")
@@ -26787,15 +27609,23 @@ def main():
         v21_brain_get()  # v2.1: brain.md না থাকলে template বানাও
     except Exception:
         pass
-    try:
-        v21_telegram_start()  # v2.1: token+chat+enabled থাকলেই চলবে
-    except Exception:
-        pass
-    try:
-        v21_scheduler_start()  # v2.1: scheduled proactive কাজ
-    except Exception:
-        pass
-    daily_release_if_due()
+    # v2.6 startup: ভারী কাজ server ওঠার পরে background-এ —
+    # আগে daily_release (weather network পর্যন্ত) socket আটকে রাখতো,
+    # তাই জানালা খুলতে দেরি হতো।
+    def _deferred_boot():
+        time.sleep(2)
+        for _fn in (v26_migrate, v21_telegram_start,
+                    v21_scheduler_start):
+            try:
+                _fn()
+            except Exception:
+                pass
+        try:
+            _kick_daily_release()
+        except Exception:
+            pass
+    threading.Thread(target=_deferred_boot, daemon=True,
+                     name="sokhi-deferred-boot").start()
     pin = get_pin()
     print("=" * 58)
     print("  SOKHI DESKTOP — Super Sokhi v" + get_version()["version"])
