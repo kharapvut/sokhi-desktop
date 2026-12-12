@@ -14,6 +14,8 @@ echo   2. This file must be in the SAME folder as
 echo      Sokhi.exe and sokhi.py
 echo   3. Your data folder, PIN and key will NOT be touched.
 echo   4. If anything fails, NOTHING will be changed.
+echo   5. Keep the _internal folder next to Sokhi.exe - do not delete it.
+echo      If an old Sokhi is stuck, end it in Task Manager first.
 echo.
 pause
 cd /d "%~dp0"
@@ -76,6 +78,8 @@ if errorlevel 2 goto DONE
 if exist "build-sokhi-exe.bat" call "build-sokhi-exe.bat"
 :DONE
 echo.
+if not exist "_internal" echo NOTE: _internal folder not found - run build-sokhi-exe.bat to rebuild Sokhi.exe.
 echo Finished. Now open Sokhi from the Desktop icon.
+echo First open may be slow while Windows Defender scans - give it a minute.
 pause
 endlocal
