@@ -333,6 +333,33 @@ def get_config():
     cfg.setdefault("mini_presence_always", False)
     cfg.setdefault("watchdog_enabled", True)
     cfg.setdefault("scout_enabled", True)
+    # --- v2.9 advanced settings defaults
+    cfg.setdefault("ui_language", "বাংলা")
+    cfg.setdefault("ui_theme", "light")
+    cfg.setdefault("ui_font_size", 15)
+    cfg.setdefault("start_page", "chat")
+    cfg.setdefault("tray_enabled", True)
+    cfg.setdefault("autostart_enabled", False)
+    cfg.setdefault("model_temperature", 0.4)
+    cfg.setdefault("reply_length", "normal")
+    cfg.setdefault("memory_enabled", True)
+    cfg.setdefault("voice_pitch_pct", 5)
+    cfg.setdefault("mic_device_id", "")
+    cfg.setdefault("voice_mode", "handsfree")
+    cfg.setdefault("notify_task_done", True)
+    cfg.setdefault("notify_approval", True)
+    cfg.setdefault("notify_scheduled", True)
+    cfg.setdefault("notify_sound", True)
+    cfg.setdefault("dnd_start", "")
+    cfg.setdefault("dnd_end", "")
+    cfg.setdefault("perm_send", True)
+    cfg.setdefault("perm_delete", True)
+    cfg.setdefault("perm_code", True)
+    cfg.setdefault("perm_money", True)
+    cfg.setdefault("shortcuts", {})
+    cfg.setdefault("watchdog_max_per_hour", 3)
+    cfg.setdefault("exp_compact_chat", False)
+    cfg.setdefault("exp_animations", True)
     if not (cfg.get("update_url") or "").strip():  # v2.2: ঠিকানা ফাঁকা থাকলে নিজে থেকে বসাও
         cfg["update_url"] = "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/manifest.json"
     if not CONFIG_FILE.exists():
@@ -962,14 +989,15 @@ def ask_gemini(user_text, mem, quality=False, image=None):
     if not key:
         _record(None, 0, False)
         return None
-    facts = "; ".join(mem.get("facts", [])[-10:])
+    _mem_on = cfg.get("memory_enabled", True) is not False
+    facts = "; ".join(mem.get("facts", [])[-10:]) if _mem_on else ""
     try:
         bump_fact_weights(list(mem.get("facts", [])[-10:]))
     except Exception:
         pass
-    likes = ", ".join(mem.get("likes", [])[-10:])
+    likes = ", ".join(mem.get("likes", [])[-10:]) if _mem_on else ""
     system = get_prompt() + f"\nমনে থাকা তথ্য: {facts}\nপছন্দ: {likes}"
-    _layered = layered_memory_block(mem)
+    _layered = layered_memory_block(mem) if _mem_on else ""
     if _layered:
         system += "\n" + _layered
     _name = (get_config().get("call_name") or "").strip()
@@ -1015,8 +1043,16 @@ def ask_gemini(user_text, mem, quality=False, image=None):
         "contents": _contents,
         # 700 tokens is plenty for everyday chat and returns sooner;
         # quality calls keep the full 1024 for long teacher-style answers.
-        "generationConfig": {"temperature": 0.4,
-                             "maxOutputTokens": 1024 if quality else 700},
+        "generationConfig": {
+            # v2.9: settings থেকে temperature ও উত্তরের দৈর্ঘ্য
+            "temperature": max(0.0, min(1.0, float(
+                cfg.get("model_temperature", 0.4)
+                if isinstance(cfg.get("model_temperature", 0.4),
+                              (int, float)) else 0.4))),
+            "maxOutputTokens": (
+                1400 if quality else
+                {"short": 350, "normal": 700,
+                 "long": 1200}.get(cfg.get("reply_length"), 700))},
     }
     configured = cfg.get("gemini_model", "gemini-3.8-flash")
     models = _gemini_order(cfg, quality)
@@ -13614,6 +13650,13 @@ def handle_message(text):
             cfg = get_config(); cfg["call_name"] = ""; save_config(cfg)
             return "ঠিক আছে, আজ থেকে আর কোনো নামে ডাকব না — শুধু তুমি বলেই কথা বলব।"
 
+        # --- v2.9 আইডিয়া ১-১২ (গল্প/খরচ/পড়া/নামাজ/পর্দা ইত্যাদি)
+        try:
+            _v29b = v29b_handle(text, low)
+        except Exception:
+            _v29b = None
+        if _v29b:
+            return _v29b
         # --- v2.8 Scout খোঁজা / ভয়েস যাচাই
         try:
             _v28 = v28_handle(text, low)
@@ -14747,6 +14790,163 @@ V2_TYPING_HTML = """<!DOCTYPE html>
   #result { margin-top: 16px; font-size: 18px; line-height: 1.8;
          background: #eef7ee; border: 1px solid #b9d8b9;
          border-radius: 12px; padding: 14px 16px; display: none; }
+
+/* --- v2.9 advanced settings + আইডিয়া ১-১২ --- */
+/* =====================================================================
+   Desktop Sokhi v2.9.0 — অ্যাডভান্স সেটিংসের style (css_v29.css)
+   মূল <style>-এর শেষে বসবে; বিদ্যমান CSS variable-ই ব্যবহার করে।
+   js_v29.js-এর ভেতরেও একই নিয়ম fallback হিসেবে আছে (এই ফাইল না
+   বসলেও UI চলবে) — --v29-css marker দেখে JS বুঝে নেয় ফাইল বসেছে।
+   ===================================================================== */
+:root{--v29-css:1;font-size:15px}
+body{font-size:1rem}
+input,textarea,select{font-size:1rem}
+.bubble{font-size:1.03rem}
+
+/* ---------- গাঢ় থিম (dark) ---------- */
+[data-theme="dark"]{
+ --bg:#1d171a;--panel:#2a2126;--panel2:#241c20;--line:#46363f;
+ --txt:#f3e9ec;--muted:#bda6af;--accent:#d16a8f;--accent2:#f0aec6;
+ --soft:#3d2733;--ok:#5fc493;--warn:#ff9d94;
+ --shadow:0 1px 2px rgba(0,0,0,.35),0 8px 24px rgba(0,0,0,.4);
+ color-scheme:dark;
+}
+@media (prefers-color-scheme:dark){
+ :root[data-theme-mode="system"]{
+  --bg:#1d171a;--panel:#2a2126;--panel2:#241c20;--line:#46363f;
+  --txt:#f3e9ec;--muted:#bda6af;--accent:#d16a8f;--accent2:#f0aec6;
+  --soft:#3d2733;--ok:#5fc493;--warn:#ff9d94;
+  --shadow:0 1px 2px rgba(0,0,0,.35),0 8px 24px rgba(0,0,0,.4);
+  color-scheme:dark;
+ }
+}
+/* বিদ্যমান CSS-এ সাদা হার্ডকোড করা জায়গাগুলো dark-এও পড়া যাবে */
+[data-theme="dark"] input,[data-theme="dark"] textarea,
+[data-theme="dark"] select{background:var(--panel2);color:var(--txt)}
+[data-theme="dark"] .searchbox{background:var(--panel);color:var(--txt)}
+[data-theme="dark"] #pinGate .box{background:var(--panel);color:var(--txt)}
+[data-theme="dark"] .appr{background:#3a2f1d;border-color:#6b5626;color:var(--txt)}
+[data-theme="dark"] #toast{background:#f3e9ec;color:#2b2320}
+[data-theme="dark"] #bootSplash{background:var(--bg)}
+[data-theme="dark"] .logo .face,[data-theme="dark"] .her .ava{color:#fff}
+
+/* ---------- সেটিংস পেজের কাঠামো ---------- */
+.v29-hidden{display:none!important}
+.v29-searchbar{position:sticky;top:-22px;z-index:5;background:var(--bg);
+ padding:10px 0 12px;margin:-6px 0 6px}
+.v29-searchbar .row{gap:8px}
+#v29Search{flex:1;padding:11px 14px;border-radius:12px;background:var(--panel);
+ box-shadow:var(--shadow)}
+.v29-savedbar{min-height:20px;color:var(--ok);font-size:13px;font-weight:600;
+ padding:2px 4px 0;opacity:0;transition:opacity .25s}
+.v29-savedbar.on{opacity:1}
+.v29-section{margin-bottom:26px}
+.v29-sechead{display:flex;align-items:center;gap:10px;margin:0 2px 10px}
+.v29-sechead h3{flex:1;margin:0;font-size:16px}
+.v29-sechead .v29-secdesc{display:block;color:var(--muted);font-size:12.5px;
+ font-weight:400;margin-top:1px}
+.v29-resetbtn{font-size:12.5px;padding:5px 10px;border-radius:999px;
+ color:var(--muted);background:transparent}
+.v29-resetbtn:hover{color:var(--accent2)}
+.v29-subhead{margin:16px 0 4px;font-size:13px;letter-spacing:.05em;
+ text-transform:uppercase;color:var(--muted)}
+.v29-subhead:first-child{margin-top:2px}
+.setrow{flex-wrap:wrap}
+.setrow label{min-width:180px}
+.setrow label small{line-height:1.5;margin-top:1px}
+.v29-check{width:20px;height:20px;accent-color:var(--accent);flex:none;
+ cursor:pointer}
+.v29-saved{color:var(--ok);font-size:12.5px;font-weight:600;min-width:0;
+ opacity:0;transition:opacity .25s;white-space:nowrap}
+.v29-saved.on{opacity:1}
+.v29-rangewrap{display:flex;align-items:center;gap:10px;flex:none}
+.v29-rangewrap input[type="range"]{width:170px;accent-color:var(--accent);
+ padding:0;border:none;background:transparent}
+.v29-val{min-width:52px;text-align:right;font-weight:600;
+ font-variant-numeric:tabular-nums}
+.v29-kbd{display:inline-block;min-width:96px;text-align:center;
+ padding:6px 12px;border:1px solid var(--line);border-bottom-width:3px;
+ border-radius:9px;background:var(--panel2);font-weight:700;font-size:13.5px;
+ cursor:pointer;color:var(--txt)}
+.v29-kbd:hover{border-color:var(--accent)}
+.v29-kbd.listening{border-color:var(--accent);background:var(--soft);
+ color:var(--accent2)}
+.v29-kbd.empty{color:var(--muted);font-weight:400}
+.v29-logbox{max-height:300px;overflow:auto;white-space:pre-wrap;
+ word-break:break-word;font-size:12.5px;line-height:1.65;
+ background:var(--panel2);border:1px solid var(--line);border-radius:10px;
+ padding:10px 12px;margin-top:10px;font-family:Consolas,'Courier New',monospace}
+.v29-memitem{display:flex;gap:10px;align-items:flex-start;padding:9px 0;
+ border-bottom:1px solid var(--line)}
+.v29-memitem:last-child{border-bottom:none}
+.v29-memitem .grow{word-break:break-word}
+.v29-dangerbox{border:1px solid var(--warn);border-radius:var(--radius);
+ padding:14px 16px;margin-top:14px;background:var(--panel2)}
+.v29-dangerbox h4{margin:0 0 6px;color:var(--warn);font-size:14.5px}
+.v29-banner{border:1px solid var(--line);background:var(--soft);
+ border-radius:var(--radius);padding:12px 16px;margin-bottom:16px;
+ font-size:14px;line-height:1.7}
+.v29-changelog{margin:6px 0 0;padding-left:20px;line-height:1.9;
+ font-size:14px;word-break:break-word}
+.v29-statusdot{display:inline-block;width:9px;height:9px;border-radius:50%;
+ background:#cbb;margin-right:6px;vertical-align:baseline}
+.v29-statusdot.on{background:var(--ok)}
+#v29NoResult{display:none;text-align:center;color:var(--muted);
+ padding:34px 10px;font-size:15px}
+
+/* ---------- পরীক্ষামূলক: compact chat ---------- */
+body.v29-compact #messages{padding:14px}
+body.v29-compact .msgrow{margin-bottom:8px}
+body.v29-compact .bubble{padding:7px 11px;border-radius:14px;line-height:1.5}
+body.v29-compact .card{padding:12px 14px;margin-bottom:10px}
+body.v29-compact .setrow{padding:8px 0}
+body.v29-compact .scroll{padding:14px}
+
+/* ---------- পরীক্ষামূলক: animation বন্ধ ---------- */
+body.v29-no-anim *,body.v29-no-anim *::before,body.v29-no-anim *::after{
+ animation:none!important;transition:none!important;
+ scroll-behavior:auto!important}
+
+/* push-to-talk মোডে কলের বোতামটা বড় করে চোখে পড়ুক */
+body.v29-ptt #v28Ptt{font-size:18px;padding:18px 34px;
+ border-width:3px}
+
+/* ছোট window-তে সেটিংস সারি ভেঙে নিচে নামুক, উপচে না পড়ুক */
+@media(max-width:640px){
+ .setrow label{min-width:140px}
+ .v29-rangewrap input[type="range"]{width:130px}
+ .setrow select,.setrow input[type="text"],.setrow input[type="time"]{
+  max-width:100%}
+}
+
+/* =====================================================================
+   Desktop Sokhi v2.9.0 — আইডিয়া ১–১২-এর style (css_v29b.css)
+   মূল <style>-এর শেষে বসবে (integrate.py); বিদ্যমান CSS variable-ই
+   ব্যবহার করে। js_v29b.js-এর ভেতরেও একই নিয়ম fallback হিসেবে
+   inject হয়, তাই এই ফাইল না বসলেও UI ভাঙবে না।
+   ===================================================================== */
+.v29b-head{margin:26px 0 4px;font-size:17px}
+.v29b-sub{margin:0 0 14px}
+.v29b-card h3{font-size:15px;letter-spacing:0;text-transform:none;color:var(--txt)}
+.v29b-card input,.v29b-card select,.v29b-card textarea{background:var(--panel2,#fff)}
+.v29b-out{margin-top:10px}
+.v29b-box{max-height:340px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;
+ font-size:14px;line-height:1.75;background:var(--panel2,#fdf6f8);
+ border:1px solid var(--line,#eee);border-radius:10px;padding:11px 13px;margin-top:8px}
+.v29b-box ul{margin:6px 0;padding-left:20px;white-space:normal}
+.v29b-box li{margin:3px 0}
+.v29b-kv{display:flex;gap:8px;justify-content:space-between;padding:5px 0;
+ border-bottom:1px dashed var(--line,#eee);white-space:normal}
+.v29b-kv:last-child{border-bottom:none}
+.v29b-kv b{text-align:right}
+.v29b-deadline{background:var(--soft,#f9e8ee);border:1px solid var(--accent,#c2527a);
+ border-radius:10px;padding:9px 12px;margin-top:8px;font-weight:700;white-space:normal}
+.v29b-opt{display:block;width:100%;text-align:left;margin:6px 0;white-space:normal}
+.v29b-thumb{max-width:220px;max-height:220px;border-radius:10px;
+ border:1px solid var(--line,#eee);margin-top:8px;display:block}
+.v29b-mini{font-size:13.5px;line-height:1.8}
+.v29b-quick{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+
 </style>
 </head>
 <body>
@@ -26730,6 +26930,3397 @@ def v28_handle(text, low):
             {"query": query, "keywords": keywords, "limit": 8}))
     return None
 
+# =====================================================================
+# v2.9.0 — Settings backend: সব সেটিং এক জায়গা থেকে পড়া/বসানো/রিসেট,
+#          স্মৃতি দেখা/মোছা, backup export/import, data wipe (snapshot
+#          সহ), PIN বদল, লগ দেখা (secret ঢাকা), diagnostic, cache
+#          মোছা, index rebuild, Windows autostart, key মোছা।
+# এই ফাইলটা sokhi.py-র ভেতরে HTML-এর ঠিক আগে বসানো হয়, তাই
+# sokhi.py-র বিদ্যমান global ব্যবহার করে: get_config(), save_config(),
+# DATA, BASE, BACKUPS, CONFIG_FILE, MEMORY_FILE, PIN_FILE, CHANGELOG,
+# TTS_CACHE, load_json(), save_json(), get_memory(), memory_api(),
+# backup_api(), get_pin(), log_change(), doctor_report(),
+# v21_rag_rebuild(), APP_VERSION, _V28_RESTART_MAX_PER_HOUR।
+# সব global globals().get দিয়ে নিরাপদে নেওয়া হয় — আলাদা test stub-এ
+# বা কোনো global না থাকলেও import-এ crash হবে না।
+# নিজের import সব stdlib, _v29 alias দিয়ে — নামের সংঘর্ষ এড়াতে।
+#
+# সৎ নীতি (আগের version-গুলোর মতোই):
+# - secret (key/token/password/PIN) কখনো উত্তরে বা লগে ফেরত যায় না —
+#   শুধু "বসানো আছে কিনা" boolean।
+# - ভুল মান এলে config একদম বদলায় না; error বাংলায়, আগের মানসহ।
+# - data wipe-এর আগে snapshot; snapshot না হলে সেই ফাইল মোছা হয় না।
+#   config.json (key সহ) আর PIN wipe-এ অক্ষত থাকে।
+# - autostart শুধু Windows-এ সত্যি কাজ করে; অন্য OS-এ সৎ error,
+#   তবে setting-টা config-এ সেভ হয়ে থাকে।
+# =====================================================================
+import copy as _v29_copy
+import datetime as _v29_datetime
+import json as _v29_json
+import os as _v29_os
+import platform as _v29_platform
+import re as _v29_re
+import shutil as _v29_shutil
+import sys as _v29_sys
+import time as _v29_time
+from pathlib import Path as _V29Path
+
+# ------------------------------------------------------------ schema
+# config key -> default মান। settings_get এই তালিকার সব key-র বর্তমান
+# মান দেয়; settings_reset বিভাগ ধরে এই default-এ ফেরত আনে।
+V29_DEFAULTS = {
+    # সাধারণ
+    "ui_language": "বাংলা",
+    "ui_theme": "light",
+    "ui_font_size": 15,
+    "start_page": "chat",
+    "tray_enabled": True,
+    "autostart_enabled": False,
+    # মডেল
+    "gemini_model": "gemini-3.8-flash",
+    "gemini_model_mode": "auto",
+    "model_temperature": 0.4,
+    "reply_length": "normal",
+    "reply_style": "স্বাভাবিক",
+    "reply_language": "বাংলা",
+    "memory_enabled": True,
+    "call_name": "",
+    "city": "Kurigram",
+    # ভয়েস
+    "tts_engine": "edge",
+    "tts_voice": "bn-BD-NabanitaNeural",
+    "gemini_voice": "Aoede",
+    "tts_preset": "সখী নরম",
+    "voice_rate": 0.95,
+    "voice_pitch_pct": 5,
+    "mic_device_id": "",
+    "voice_mode": "handsfree",
+    "wake_word": False,
+    "echo_guard": True,
+    # নোটিফিকেশন
+    "notify_task_done": True,
+    "notify_approval": True,
+    "notify_scheduled": True,
+    "notify_sound": True,
+    "dnd_start": "",
+    "dnd_end": "",
+    "quiet_start": "",
+    "quiet_end": "",
+    "morning_study": True,
+    # গোপনীয়তা (perm_* True মানে: কাজের আগে অনুমতি লাগবে)
+    "perm_send": True,
+    "perm_delete": True,
+    "perm_code": True,
+    "perm_money": True,
+    "guest_mode": False,
+    "voice_guardian": False,
+    # চ্যানেল (শুধু চালু/বন্ধ toggle; token সেটআপ বিদ্যমান পথে)
+    "telegram_enabled": False,
+    "whatsapp_enabled": False,
+    # শর্টকাট (খালি মান = ওই শর্টকাট বন্ধ)
+    "shortcuts": {
+        "toggle_rail": "",
+        "toggle_chats": "",
+        "toggle_right": "",
+        "search": "",
+        "settings": "",
+        "call": "",
+        "new_chat": "",
+    },
+    # অ্যাডভান্স
+    "watchdog_enabled": True,
+    "watchdog_max_per_hour": 3,
+    "scout_enabled": True,
+    "auto_self_upgrade": True,
+    "exp_compact_chat": False,
+    "exp_animations": True,
+    "bridge_enabled": False,
+    "computer_use_enabled": False,
+    "away_mode": True,
+}
+
+# বিভাগ -> ওই বিভাগের key তালিকা (reset-এ কাজে লাগে)।
+V29_SECTIONS = {
+    "general": ["ui_language", "ui_theme", "ui_font_size", "start_page",
+                "tray_enabled", "autostart_enabled"],
+    "model": ["gemini_model", "gemini_model_mode", "model_temperature",
+              "reply_length", "reply_style", "reply_language",
+              "memory_enabled", "call_name", "city"],
+    "voice": ["tts_engine", "tts_voice", "gemini_voice", "tts_preset",
+              "voice_rate", "voice_pitch_pct", "mic_device_id",
+              "voice_mode", "wake_word", "echo_guard"],
+    "notifications": ["notify_task_done", "notify_approval",
+                      "notify_scheduled", "notify_sound", "dnd_start",
+                      "dnd_end", "quiet_start", "quiet_end",
+                      "morning_study"],
+    "privacy": ["perm_send", "perm_delete", "perm_code", "perm_money",
+                "guest_mode", "voice_guardian"],
+    "channels": ["telegram_enabled", "whatsapp_enabled"],
+    "shortcuts": ["shortcuts"],
+    "advanced": ["watchdog_enabled", "watchdog_max_per_hour",
+                 "scout_enabled", "auto_self_upgrade",
+                 "exp_compact_chat", "exp_animations", "bridge_enabled",
+                 "computer_use_enabled", "away_mode"],
+}
+
+# reset-এ বাংলা বিভাগের নামও চলবে।
+_V29_SECTION_ALIASES = {
+    "সাধারণ": "general", "মডেল": "model", "ভয়েস": "voice",
+    "কণ্ঠ": "voice", "নোটিফিকেশন": "notifications",
+    "গোপনীয়তা": "privacy", "চ্যানেল": "channels",
+    "শর্টকাট": "shortcuts", "অ্যাডভান্স": "advanced",
+}
+
+_V29_ENUMS = {
+    "ui_language": ("বাংলা", "English"),
+    "ui_theme": ("light", "dark", "system"),
+    "start_page": ("chat", "feed", "ideas", "goals", "library",
+                   "identity", "settings", "channels"),
+    "reply_length": ("short", "normal", "long"),
+    "reply_style": ("সংক্ষেপ", "স্বাভাবিক", "বিস্তারিত"),
+    "reply_language": ("বাংলা", "Banglish", "English"),
+    "tts_engine": ("edge", "gemini", "browser"),
+    "tts_voice": ("bn-BD-NabanitaNeural", "bn-BD-PradeepNeural",
+                  "bn-IN-TanishaaNeural"),
+    "gemini_voice": ("Aoede", "Kore", "Leda", "Callirrhoe", "Puck"),
+    "tts_preset": ("সখী নরম", "মিষ্টি", "স্বাভাবিক", "প্রাণবন্ত"),
+    "voice_mode": ("handsfree", "ptt"),
+    "gemini_model_mode": ("auto", "custom"),
+}
+_V29_BOOLS = (
+    "tray_enabled", "autostart_enabled", "memory_enabled", "wake_word",
+    "echo_guard", "notify_task_done", "notify_approval",
+    "notify_scheduled", "notify_sound", "morning_study", "perm_send",
+    "perm_delete", "perm_code", "perm_money", "guest_mode",
+    "voice_guardian", "telegram_enabled", "whatsapp_enabled",
+    "watchdog_enabled", "scout_enabled", "auto_self_upgrade",
+    "exp_compact_chat", "exp_animations", "bridge_enabled",
+    "computer_use_enabled", "away_mode",
+)
+_V29_INTS = {          # key -> (সর্বনিম্ন, সর্বোচ্চ)
+    "ui_font_size": (13, 20),
+    "voice_pitch_pct": (-20, 20),
+    "watchdog_max_per_hour": (0, 10),
+}
+_V29_FLOATS = {        # key -> (সর্বনিম্ন, সর্বোচ্চ)
+    "model_temperature": (0.0, 1.0),
+    "voice_rate": (0.8, 1.2),
+}
+_V29_STRS = {          # key -> সর্বোচ্চ দৈর্ঘ্য
+    "call_name": 40,
+    "city": 60,
+    "mic_device_id": 200,
+}
+_V29_TIMES = ("dnd_start", "dnd_end", "quiet_start", "quiet_end")
+_V29_SHORTCUT_ACTIONS = ("toggle_rail", "toggle_chats", "toggle_right",
+                         "search", "settings", "call", "new_chat")
+
+# tts_preset বসালে বিদ্যমান নিয়মে tts_rate/tts_pitch হালনাগাদ হয়
+# (sokhi.py-র settings handler-এর একই preset তালিকা)।
+_V29_TTS_PRESETS = {
+    "সখী নরম": ("-6%", "+5%"),
+    "মিষ্টি": ("-3%", "+4%"),
+    "স্বাভাবিক": ("0%", "+1%"),
+    "প্রাণবন্ত": ("+5%", "+5%"),
+}
+
+_V29_SECRET_CFG_KEYS = (
+    "gemini_api_key", "youtube_api_key", "telegram_bot_token",
+    "whatsapp_token", "whatsapp_app_secret", "whatsapp_verify_token",
+    "n8n_bridge_token",
+)
+_V29_WATCHDOG_MAX = 3   # v29_apply_runtime config থেকে হালনাগাদ করে
+
+
+# ---------------------------------------------------------------- helpers
+def _v29_g(name, default=None):
+    """sokhi.py-র global নিরাপদে — না থাকলে default (test stub-এও চলে)।"""
+    try:
+        return globals().get(name, default)
+    except Exception:
+        return default
+
+
+def _v29_base():
+    base = _v29_g("BASE")
+    if base is not None:
+        try:
+            return _V29Path(str(base))
+        except Exception:
+            pass
+    try:
+        return _V29Path(__file__).resolve().parent
+    except Exception:
+        return _V29Path(".")
+
+
+def _v29_data():
+    data = _v29_g("DATA")
+    if data is not None:
+        try:
+            return _V29Path(str(data))
+        except Exception:
+            pass
+    return _v29_base() / "data"
+
+
+def _v29_path_global(name, fallback):
+    value = _v29_g(name)
+    if value is not None:
+        try:
+            return _V29Path(str(value))
+        except Exception:
+            pass
+    return fallback
+
+
+def _v29_cfg():
+    """পুরো config dict (secret সহ, শুধু ভেতরের কাজে — উত্তরে নয়)।"""
+    fn = _v29_g("get_config")
+    if callable(fn):
+        try:
+            cfg = fn()
+            if isinstance(cfg, dict):
+                return cfg
+        except Exception:
+            pass
+    # get_config না থাকলে ফাইল থেকে পড়ো, যাতে সেভে অন্য key না হারায়।
+    try:
+        path = _v29_path_global("CONFIG_FILE",
+                                _v29_data() / "config.json")
+        cfg = _v29_json.loads(path.read_text(encoding="utf-8"))
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v29_save_cfg(cfg):
+    fn = _v29_g("save_config")
+    if callable(fn):
+        fn(cfg)
+        return
+    path = _v29_path_global("CONFIG_FILE", _v29_data() / "config.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_v29_json.dumps(cfg, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+
+
+def _v29_sanitize(text):
+    """key/token জাতীয় কিছু লেখা থেকে ঢেকে দেয় — উত্তরে/লগে যাওয়ার আগে।"""
+    out = str(text or "")
+    try:
+        cfg = _v29_cfg()
+        for key in _V29_SECRET_CFG_KEYS:
+            value = str(cfg.get(key) or "").strip()
+            if len(value) >= 6 and value in out:
+                out = out.replace(value, "[গোপন]")
+    except Exception:
+        pass
+    out = _v29_re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[গোপন]", out)
+    out = _v29_re.sub(
+        r"(?i)(api[_-]?key|access[_-]?token|token|secret|password|"
+        r"authorization|pin)\s*[:=]\s*\S+", r"\1=[গোপন]", out)
+    out = _v29_re.sub(r"(?i)bearer\s+\S+", "Bearer [গোপন]", out)
+    out = _v29_re.sub(r"\b[0-9a-fA-F]{40,}\b", "[গোপন]", out)
+    return out
+
+
+def _v29_log(text):
+    fn = _v29_g("log_change")
+    if callable(fn):
+        try:
+            fn(_v29_sanitize(str(text))[:300])
+        except Exception:
+            pass
+
+
+def _v29_version():
+    return str(_v29_g("APP_VERSION") or "2.9.0")
+
+
+def _v29_bool_value(value):
+    """bool মান যাচাই: True/False, 1/0, 'true'/'false' চলবে; নইলে None।"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "হ্যাঁ", "yes", "on"):
+            return True
+        if low in ("false", "0", "না", "no", "off"):
+            return False
+    return None
+
+
+def _v29_validate(key, value):
+    """(True, পরিষ্কার মান) অথবা (False, বাংলা error)। কোনো I/O নয়।"""
+    if key in _V29_ENUMS:
+        if isinstance(value, str) and value in _V29_ENUMS[key]:
+            return True, value
+        return False, ("এই মানটা চলবে না গো — বেছে নিতে হবে: "
+                       + ", ".join(_V29_ENUMS[key]) + "।")
+    if key in _V29_BOOLS:
+        parsed = _v29_bool_value(value)
+        if parsed is None:
+            return False, "এটা চালু/বন্ধ (হ্যাঁ/না) হতে হবে গো।"
+        return True, parsed
+    if key in _V29_INTS:
+        lo, hi = _V29_INTS[key]
+        num = None
+        if isinstance(value, bool):
+            num = None
+        elif isinstance(value, int):
+            num = value
+        elif isinstance(value, float) and value == int(value):
+            num = int(value)
+        elif isinstance(value, str) and _v29_re.match(
+                r"^-?\d+$", value.strip()):
+            num = int(value.strip())
+        if num is None or not (lo <= num <= hi):
+            return False, ("মানটা %d থেকে %d-এর মধ্যে পূর্ণ সংখ্যা "
+                           "হতে হবে গো।" % (lo, hi))
+        return True, num
+    if key in _V29_FLOATS:
+        lo, hi = _V29_FLOATS[key]
+        try:
+            if isinstance(value, bool):
+                raise ValueError
+            num = float(value)
+        except Exception:
+            return False, ("মানটা সংখ্যা হতে হবে গো (%s থেকে %s-এর "
+                           "মধ্যে)।" % (lo, hi))
+        if not (lo <= num <= hi):
+            return False, ("মানটা %s থেকে %s-এর মধ্যে হতে হবে গো।"
+                           % (lo, hi))
+        return True, round(num, 4)
+    if key in _V29_STRS:
+        if not isinstance(value, str):
+            return False, "লেখা (text) হতে হবে গো।"
+        text = value.strip()
+        if len(text) > _V29_STRS[key]:
+            return False, ("লেখাটা বেশি লম্বা গো — সর্বোচ্চ %d অক্ষর "
+                           "চলবে।" % _V29_STRS[key])
+        return True, text
+    if key in _V29_TIMES:
+        if not isinstance(value, str):
+            return False, "সময়টা HH:MM আকারে দাও গো, যেমন 23:00 — অথবা ফাঁকা রাখো।"
+        text = value.strip()
+        if text == "":
+            return True, ""
+        match = _v29_re.match(r"^(\d{1,2}):(\d{2})$", text)
+        if not match or int(match.group(1)) > 23 \
+                or int(match.group(2)) > 59:
+            return False, "সময়টা HH:MM আকারে দাও গো, যেমন 23:00 — অথবা ফাঁকা রাখো।"
+        return True, "%02d:%02d" % (int(match.group(1)),
+                                    int(match.group(2)))
+    if key == "gemini_model":
+        # আগের নিয়ম: "auto" অথবা gemini দিয়ে শুরু হওয়া মডেলের নাম।
+        if not isinstance(value, str):
+            return False, "মডেলের নামটা লেখা হতে হবে গো।"
+        name = value.strip()
+        if name == "auto":
+            return True, "auto"
+        if len(name) > 80 or not _v29_re.match(
+                r"^gemini[A-Za-z0-9._\-]{0,74}$", name):
+            return False, ("মডেলের নামটা ঠিক লাগছে না গো — 'auto' "
+                           "অথবা 'gemini' দিয়ে শুরু হওয়া নাম দাও, "
+                           "যেমন gemini-2.5-flash।")
+        return True, name
+    if key == "shortcuts":
+        if not isinstance(value, dict):
+            return False, "শর্টকাটগুলো তালিকা আকারে পাঠাতে হবে গো।"
+        clean = dict(V29_DEFAULTS["shortcuts"])
+        for action, combo in value.items():
+            if action not in _V29_SHORTCUT_ACTIONS:
+                return False, ("'%s' নামে কোনো শর্টকাট নেই গো — চলবে: "
+                               % str(action)[:40]
+                               + ", ".join(_V29_SHORTCUT_ACTIONS) + "।")
+            if not isinstance(combo, str) or len(combo.strip()) > 20:
+                return False, ("শর্টকাটের combo সর্বোচ্চ ২০ অক্ষর হতে "
+                               "হবে গো, যেমন Alt+1 — ফাঁকা মানে বন্ধ।")
+            combo = combo.strip()
+            if combo and not _v29_re.match(
+                    r"^[A-Za-z0-9+,\.\-_/ ]+$", combo):
+                return False, ("শর্টকাটে শুধু ইংরেজি অক্ষর, সংখ্যা আর "
+                               "+ চিহ্ন চলবে গো, যেমন Alt+1।")
+            clean[action] = combo
+        return True, clean
+    return False, "এই সেটিংটা আমি চিনি না গো।"
+
+
+def _v29_current_settings(cfg):
+    """schema-র সব key-র বর্তমান মান; config-এ ভুল মান থাকলে default
+    দেখানো হয় (config নিজে বদলানো হয় না)।"""
+    settings = {}
+    for key, default in V29_DEFAULTS.items():
+        raw = cfg.get(key, _v29_copy.deepcopy(default))
+        if key == "shortcuts":
+            merged = dict(default)
+            if isinstance(raw, dict):
+                for action in _V29_SHORTCUT_ACTIONS:
+                    combo = raw.get(action)
+                    if isinstance(combo, str) and len(combo) <= 20:
+                        merged[action] = combo
+            settings[key] = merged
+            continue
+        ok, clean = _v29_validate(key, raw)
+        settings[key] = clean if ok else _v29_copy.deepcopy(default)
+    return settings
+
+
+def _v29_secrets(cfg):
+    """শুধু boolean — মান কখনো নয়।"""
+    return {
+        "gemini_key_set": bool(str(cfg.get("gemini_api_key")
+                                   or "").strip()),
+        "youtube_key_set": bool(str(cfg.get("youtube_api_key")
+                                    or "").strip()),
+        "telegram_configured": bool(
+            str(cfg.get("telegram_bot_token") or "").strip()
+            and str(cfg.get("telegram_chat_id") or "").strip()),
+        "whatsapp_configured": bool(
+            str(cfg.get("whatsapp_token") or "").strip()
+            and str(cfg.get("whatsapp_phone_number_id") or "").strip()),
+    }
+
+
+def _v29_channels(cfg):
+    secrets = _v29_secrets(cfg)
+    return {
+        "telegram": {
+            "configured": secrets["telegram_configured"],
+            "enabled": bool(cfg.get("telegram_enabled", False)),
+        },
+        "whatsapp": {
+            "configured": secrets["whatsapp_configured"],
+            "enabled": bool(cfg.get("whatsapp_enabled", False)),
+            "verified": bool(str(cfg.get("whatsapp_verified_at")
+                                 or "").strip()),
+        },
+    }
+
+
+def _v29_changelog_lines(limit):
+    path = _v29_path_global("CHANGELOG", _v29_base() / "CHANGELOG.md")
+    try:
+        if not path.exists():
+            return []
+        lines = path.read_text(encoding="utf-8",
+                               errors="ignore").splitlines()
+        return [_v29_sanitize(ln) for ln in lines[-limit:]]
+    except Exception:
+        return []
+
+
+def v29_apply_runtime(cfg):
+    """config-এর মান চলমান process-এ প্রয়োগের চেষ্টা (best-effort)।
+
+    এখন watchdog-এর ঘণ্টায় সর্বোচ্চ restart সীমা: v28-এর
+    _V28_RESTART_MAX_PER_HOUR global থাকলে সেটা হালনাগাদ করা হয়,
+    যাতে নতুন সীমা restart ছাড়াই কাজ করে।"""
+    global _V29_WATCHDOG_MAX
+    applied = {}
+    try:
+        cfg = cfg if isinstance(cfg, dict) else {}
+        ok, limit = _v29_validate(
+            "watchdog_max_per_hour",
+            cfg.get("watchdog_max_per_hour",
+                    V29_DEFAULTS["watchdog_max_per_hour"]))
+        if ok:
+            _V29_WATCHDOG_MAX = limit
+            applied["watchdog_max_per_hour"] = limit
+            if "_V28_RESTART_MAX_PER_HOUR" in globals():
+                globals()["_V28_RESTART_MAX_PER_HOUR"] = limit
+    except Exception:
+        pass
+    return applied
+
+
+# ------------------------------------------------------------ settings
+def _v29_settings_get():
+    cfg = _v29_cfg()
+    settings = _v29_current_settings(cfg)
+    return {
+        "ok": True,
+        "version": _v29_version(),
+        "settings": settings,
+        "secrets": _v29_secrets(cfg),
+        "channels": _v29_channels(cfg),
+        "changelog": _v29_changelog_lines(15),
+        "shortcuts": dict(settings["shortcuts"]),
+        "sections": {name: list(keys)
+                     for name, keys in V29_SECTIONS.items()},
+    }
+
+
+def _v29_settings_set(data):
+    key = str(data.get("key") or "").strip()
+    if not key:
+        return {"ok": False, "error": "কোন সেটিংটা বদলাবে, সেটা বলো গো।"}
+    cfg = _v29_cfg()
+    previous = _v29_current_settings(cfg).get(
+        key, cfg.get(key))
+    # secret এই পথে বসানো/পড়া যায় না — মান ফেরত যাওয়ার ঝুঁকি নেই।
+    low = key.lower()
+    if key in _V29_SECRET_CFG_KEYS or "token" in low \
+            or "secret" in low or "password" in low \
+            or low.endswith("_api_key"):
+        return {"ok": False,
+                "error": "key/token এই পথে বসানো যায় না গো — "
+                         "সেটআপের নিজের জায়গা থেকে বসাও।",
+                "previous": None}
+    if key not in V29_DEFAULTS:
+        return {"ok": False,
+                "error": "এই সেটিংটা আমি চিনি না গো।",
+                "previous": previous if key in cfg else None}
+    ok, clean = _v29_validate(key, data.get("value"))
+    if not ok:
+        # ভুল মানে config অপরিবর্তিত থাকে।
+        return {"ok": False, "error": clean, "previous": previous}
+    extra = {}
+    if key == "gemini_model":
+        if clean == "auto":
+            cfg["gemini_model_mode"] = "auto"
+            extra["gemini_model"] = cfg.get(
+                "gemini_model", V29_DEFAULTS["gemini_model"])
+            extra["gemini_model_mode"] = "auto"
+        else:
+            cfg["gemini_model"] = clean
+            cfg["gemini_model_mode"] = "custom"
+            extra["gemini_model"] = clean
+            extra["gemini_model_mode"] = "custom"
+    elif key == "tts_preset":
+        cfg["tts_preset"] = clean
+        rate, pitch = _V29_TTS_PRESETS[clean]
+        cfg["tts_rate"], cfg["tts_pitch"] = rate, pitch
+        cfg["voice_pitch_pct"] = int(pitch.rstrip("%"))
+        extra["tts_rate"], extra["tts_pitch"] = rate, pitch
+        extra["voice_pitch_pct"] = cfg["voice_pitch_pct"]
+    elif key == "voice_pitch_pct":
+        cfg["voice_pitch_pct"] = clean
+        cfg["tts_pitch"] = "%+d%%" % clean
+        extra["tts_pitch"] = cfg["tts_pitch"]
+    else:
+        cfg[key] = clean
+    try:
+        _v29_save_cfg(cfg)
+    except Exception:
+        return {"ok": False,
+                "error": "সেটিংটা সেভ করতে পারলাম না গো — ডিস্কে "
+                         "জায়গা আছে কিনা দেখো।",
+                "previous": previous}
+    v29_apply_runtime(cfg)
+    if key == "autostart_enabled":
+        # setting সেভ হয়েছে; Windows হলে registry-তেও বসানোর চেষ্টা।
+        applied = _v29_autostart_apply(clean)
+        extra["message"] = applied["message"]
+        extra["autostart_applied"] = applied["ok"]
+    result = {"ok": True, "key": key, "value": clean}
+    result.update(extra)
+    return result
+
+
+def _v29_settings_reset(data):
+    section = str(data.get("section") or "").strip()
+    section = _V29_SECTION_ALIASES.get(section, section)
+    if section not in V29_SECTIONS:
+        return {"ok": False,
+                "error": "কোন বিভাগটা আগের মানে ফেরত নেবে বুঝলাম না "
+                         "গো — চলবে: " + ", ".join(V29_SECTIONS) + "।"}
+    cfg = _v29_cfg()
+    for key in V29_SECTIONS[section]:
+        cfg[key] = _v29_copy.deepcopy(V29_DEFAULTS[key])
+    if section == "voice":
+        rate, pitch = _V29_TTS_PRESETS[V29_DEFAULTS["tts_preset"]]
+        cfg["tts_rate"], cfg["tts_pitch"] = rate, pitch
+    try:
+        _v29_save_cfg(cfg)
+    except Exception:
+        return {"ok": False,
+                "error": "রিসেটটা সেভ করতে পারলাম না গো — ডিস্কে "
+                         "জায়গা আছে কিনা দেখো।"}
+    v29_apply_runtime(cfg)
+    if section == "general":
+        _v29_autostart_apply(bool(cfg.get("autostart_enabled")))
+    _v29_log("v2.9 settings reset: %s বিভাগ default মানে ফেরত" % section)
+    return {"ok": True, "section": section,
+            "settings": _v29_current_settings(cfg)}
+
+
+# ------------------------------------------------------------ memory
+def _v29_memory():
+    fn = _v29_g("get_memory")
+    if callable(fn):
+        try:
+            mem = fn()
+            if isinstance(mem, dict):
+                return mem
+        except Exception:
+            pass
+    try:
+        path = _v29_path_global("MEMORY_FILE",
+                                _v29_data() / "memory.json")
+        mem = _v29_json.loads(path.read_text(encoding="utf-8"))
+        return mem if isinstance(mem, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v29_save_memory(mem):
+    fn = _v29_g("save_json")
+    path = _v29_path_global("MEMORY_FILE", _v29_data() / "memory.json")
+    if callable(fn):
+        fn(path, mem)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_v29_json.dumps(mem, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+
+
+def _v29_memory_list():
+    mem = _v29_memory()
+    facts = mem.get("facts") if isinstance(mem.get("facts"), list) \
+        else []
+    notes = mem.get("learned_notes") \
+        if isinstance(mem.get("learned_notes"), list) else []
+    cfg = _v29_cfg()
+    return {"ok": True,
+            "facts": [str(f) for f in facts],
+            "learned_notes": [str(n) for n in notes],
+            "memory_enabled": bool(cfg.get("memory_enabled", True))}
+
+
+def _v29_memory_delete(data):
+    try:
+        index = int(data.get("index"))
+    except Exception:
+        return {"ok": False, "error": "তথ্যের নম্বরটা ঠিক করে পাঠাও গো।"}
+    kind = str(data.get("kind") or "fact").strip().lower()
+    fn = _v29_g("memory_api")
+    if callable(fn):
+        try:
+            action = "delete_note" if kind in ("note", "learned_note") \
+                else "delete_fact"
+            result = fn({"action": action, "index": index})
+            if isinstance(result, dict):
+                if result.get("ok"):
+                    listed = _v29_memory_list()
+                    result.setdefault("facts", listed["facts"])
+                    result.setdefault("learned_notes",
+                                      listed["learned_notes"])
+                return result
+        except Exception:
+            pass
+    mem = _v29_memory()
+    field = "learned_notes" if kind in ("note", "learned_note") \
+        else "facts"
+    items = mem.get(field) if isinstance(mem.get(field), list) else []
+    if not (0 <= index < len(items)):
+        return {"ok": False, "error": "এই নম্বরের কোনো তথ্য পাইনি গো।"}
+    items.pop(index)
+    mem[field] = items
+    try:
+        _v29_save_memory(mem)
+    except Exception:
+        return {"ok": False, "error": "মুছতে গিয়ে সেভ হলো না গো।"}
+    listed = _v29_memory_list()
+    return {"ok": True, "facts": listed["facts"],
+            "learned_notes": listed["learned_notes"]}
+
+
+def _v29_memory_clear(data):
+    if data.get("confirm") is not True:
+        return {"ok": False,
+                "error": "সত্যিই সব স্মৃতি মুছতে চাইলে নিশ্চিত করে "
+                         "বলো গো — confirm ছাড়া মুছব না।"}
+    mem = _v29_memory()
+    removed = len(mem.get("facts") or []) \
+        + len(mem.get("learned_notes") or [])
+    mem["facts"] = []
+    mem["learned_notes"] = []
+    mem["likes"] = []
+    try:
+        _v29_save_memory(mem)
+        weights = _v29_data() / "fact_weights.json"
+        if weights.exists():
+            weights.write_text("{}", encoding="utf-8")
+    except Exception:
+        return {"ok": False, "error": "স্মৃতি মুছতে গিয়ে সেভ হলো না গো।"}
+    _v29_log("v2.9: সব স্মৃতি (facts/notes) মুছে ফেলা হয়েছে")
+    return {"ok": True, "removed": removed,
+            "message": "সব স্মৃতি মুছে ফেললাম গো — নাম আর প্রথম দিনের "
+                       "তারিখটা রেখে দিলাম।"}
+
+
+# ------------------------------------------------------------ data
+def _v29_strip_secrets(obj):
+    """bundle-এর ভেতরে কোথাও secret key থাকলে মান ফাঁকা করে দেয়।"""
+    if isinstance(obj, dict):
+        clean = {}
+        for key, value in obj.items():
+            low = str(key).lower()
+            if key in _V29_SECRET_CFG_KEYS or "token" in low \
+                    or "secret" in low or "password" in low \
+                    or low.endswith("_api_key"):
+                continue
+            clean[key] = _v29_strip_secrets(value)
+        return clean
+    if isinstance(obj, list):
+        return [_v29_strip_secrets(item) for item in obj]
+    return obj
+
+
+def _v29_data_export():
+    fn = _v29_g("backup_api")
+    if not callable(fn):
+        return {"ok": False,
+                "error": "ব্যাকআপের ব্যবস্থাটা এখন পাচ্ছি না গো।"}
+    try:
+        result = fn({"action": "export"})
+    except Exception:
+        return {"ok": False, "error": "ব্যাকআপ বানাতে পারলাম না গো।"}
+    if isinstance(result, dict) and result.get("ok"):
+        result = dict(result)
+        result["bundle"] = _v29_strip_secrets(result.get("bundle"))
+    return result if isinstance(result, dict) else {
+        "ok": False, "error": "ব্যাকআপ বানাতে পারলাম না গো।"}
+
+
+def _v29_data_import(data):
+    bundle = data.get("bundle")
+    if not isinstance(bundle, dict):
+        return {"ok": False,
+                "error": "ব্যাকআপ ফাইলের তথ্যটা ঠিকমতো আসেনি গো।"}
+    fn = _v29_g("backup_api")
+    if not callable(fn):
+        return {"ok": False,
+                "error": "ব্যাকআপ ফেরত আনার ব্যবস্থাটা এখন পাচ্ছি না গো।"}
+    try:
+        result = fn({"action": "import", "bundle": bundle})
+    except Exception:
+        return {"ok": False, "error": "ব্যাকআপ ফেরত আনতে পারলাম না গো।"}
+    return result if isinstance(result, dict) else {
+        "ok": False, "error": "ব্যাকআপ ফেরত আনতে পারলাম না গো।"}
+
+
+# wipe-এ মোছা হবে এমন user-data ফাইল/ফোল্ডার (DATA-র ভেতরে)।
+# config.json (key সহ), pin.txt, version.json, prompt.txt,
+# capabilities.json ইচ্ছা করেই এই তালিকায় নেই — ওগুলো অক্ষত থাকে।
+_V29_WIPE_NAMES = (
+    "memory.json", "fact_weights.json", "fact_archive.json",
+    "conversations.json", "convo.json", "pins.json", "notes.txt",
+    "away-tasks.json", "reminders.json", "v2_diary.json",
+    "growth-diary.json", "knowledge.json", "unanswered.json",
+    "feedback.json", "expenses.json", "daily_q.json",
+    "rules-custom.md", "brain.md", "identity.json",
+    "identity_photo.txt", "spaces.json", "ideas.json", "goals.json",
+    "whatsapp_inbox.json", "study-session.json", "study-progress.json",
+    "exam-session.json", "study-wrong-book.json", "whiteboard.json",
+    "study-mastery-session.json", "elite-campaign.json",
+    "elite-story.json", "world-model.json", "projects.json",
+    "research-notes.md", "clipboard_last.txt", "rain-alert-date.txt",
+    "notes", "attachments", "toast_queue",
+)
+
+
+def _v29_data_wipe(data):
+    confirm = str(data.get("confirm_text") or "").strip()
+    if confirm != "মুছো":
+        return {"ok": False,
+                "error": "সত্যিই সব মুছতে চাইলে ঠিক 'মুছো' লিখে "
+                         "নিশ্চিত করো গো — নইলে কিছুই মুছব না।"}
+    data_dir = _v29_data()
+    backups = _v29_path_global("BACKUPS", _v29_base() / "backups")
+    stamp = _v29_datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    snapshot = backups / ("pre-wipe-" + stamp)
+    targets = [data_dir / name for name in _V29_WIPE_NAMES
+               if (data_dir / name).exists()]
+    removed, failed = [], []
+    try:
+        snapshot.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return {"ok": False,
+                "error": "আগে snapshot রাখার জায়গা বানাতে পারলাম না "
+                         "গো — তাই কিছুই মুছলাম না।"}
+    for target in targets:
+        # আগে snapshot; কপি না হলে সেই ফাইল মোছা হয় না।
+        try:
+            if target.is_dir():
+                _v29_shutil.copytree(target, snapshot / target.name)
+            else:
+                _v29_shutil.copy2(target, snapshot / target.name)
+        except Exception:
+            failed.append(target.name)
+            continue
+        try:
+            if target.is_dir():
+                _v29_shutil.rmtree(target)
+            else:
+                target.unlink()
+            removed.append(target.name)
+        except Exception:
+            failed.append(target.name)
+    _v29_log("v2.9 data wipe: %dটি ফাইল মোছা, snapshot %s"
+             % (len(removed), snapshot.name))
+    message = ("তোমার তথ্য মুছে ফেললাম গো। মোছার আগে snapshot রেখেছি "
+               "%s ফোল্ডারে — দরকার হলে সেখান থেকে ফেরত আনা যাবে। "
+               "config (key সহ) আর PIN অক্ষত আছে, ওগুলো মুছিনি।"
+               % snapshot.name)
+    if failed:
+        message += (" তবে এই ফাইলগুলো মুছতে পারিনি: "
+                    + ", ".join(failed) + "।")
+    return {"ok": True, "message": message,
+            "snapshot": snapshot.name, "removed": removed,
+            "failed": failed,
+            "kept": ["config.json (key সহ)", "pin.txt"]}
+
+
+# ------------------------------------------------------------ PIN / key
+def _v29_bn_to_en_digits(text):
+    table = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+    return str(text or "").translate(table)
+
+
+def _v29_pin_change(data):
+    current = _v29_bn_to_en_digits(data.get("current")).strip()
+    new = _v29_bn_to_en_digits(data.get("new")).strip()
+    if not _v29_re.match(r"^\d{4,8}$", new):
+        return {"ok": False,
+                "error": "নতুন PIN ৪ থেকে ৮টা অঙ্কের হতে হবে গো।"}
+    pin_file = _v29_path_global("PIN_FILE", _v29_data() / "pin.txt")
+    actual = ""
+    fn = _v29_g("get_pin")
+    if callable(fn):
+        try:
+            actual = str(fn() or "").strip()
+        except Exception:
+            actual = ""
+    if not actual:
+        try:
+            actual = pin_file.read_text(encoding="utf-8").strip()
+        except Exception:
+            actual = ""
+    if not actual or current != actual:
+        return {"ok": False,
+                "error": "বর্তমান PINটা মিলল না গো — আবার দেখে দাও।"}
+    if new == actual:
+        return {"ok": False,
+                "error": "নতুন PIN আগেরটাই দিলে গো — অন্য কিছু দাও।"}
+    try:
+        pin_file.parent.mkdir(parents=True, exist_ok=True)
+        pin_file.write_text(new, encoding="utf-8")
+    except Exception:
+        return {"ok": False, "error": "PINটা সেভ করতে পারলাম না গো।"}
+    _v29_log("v2.9: PIN বদলানো হয়েছে")
+    return {"ok": True, "message": "PIN বদলে ফেললাম গো — নতুনটাই "
+                                   "এখন থেকে চলবে।"}
+
+
+def _v29_key_clear(data):
+    which = str(data.get("which") or "").strip().lower()
+    mapping = {"gemini": ("gemini_api_key", "Gemini"),
+               "youtube": ("youtube_api_key", "YouTube")}
+    if which not in mapping:
+        return {"ok": False,
+                "error": "কোন keyটা মুছবে বুঝলাম না গো — gemini "
+                         "অথবা youtube বলো।"}
+    cfg_key, label = mapping[which]
+    cfg = _v29_cfg()
+    cfg[cfg_key] = ""
+    try:
+        _v29_save_cfg(cfg)
+    except Exception:
+        return {"ok": False,
+                "error": "%s keyটা মুছতে গিয়ে সেভ হলো না গো।" % label}
+    _v29_log("v2.9: %s key মুছে ফেলা হয়েছে" % label)
+    message = "%s key মুছে ফেললাম গো।" % label
+    if which == "gemini" and _v29_os.environ.get("GEMINI_API_KEY"):
+        message += (" তবে PC-র environment-এ GEMINI_API_KEY বসানো "
+                    "আছে — config ফাইল মুছে গেলে সেখান থেকে key আবার "
+                    "আসতে পারে।")
+    return {"ok": True, "message": message}
+
+
+# ------------------------------------------------------------ logs
+def _v29_log_files():
+    """অনুমোদিত লগ ফাইল: নাম -> পথ। এর বাইরের কিছু পড়া হয় না।"""
+    data_dir = _v29_data()
+    return {
+        "changelog": _v29_path_global(
+            "CHANGELOG", _v29_base() / "CHANGELOG.md"),
+        "gemini-error": data_dir / "gemini-error.log",
+        "stt-error": data_dir / "stt-error.log",
+        "voice-error": data_dir / "voice-error.log",
+        "sokhi-app": data_dir / "sokhi-app.log",
+    }
+
+
+def _v29_sanitize_log_line(line):
+    out = _v29_sanitize(line)
+    # key/token জাতীয় শব্দ থাকলে লম্বা token-জাতীয় অংশ ঢেকে দাও।
+    if _v29_re.search(r"(?i)key|token|secret|password|authorization",
+                      out):
+        out = _v29_re.sub(r"[A-Za-z0-9_\-]{16,}", "[গোপন]", out)
+    return out
+
+
+def _v29_logs_get(data):
+    files = _v29_log_files()
+    available = [name for name, path in files.items() if path.exists()]
+    name = str(data.get("name") or "").strip().lower()
+    name = name.replace(".log", "").replace(".md", "") \
+        .replace("_", "-")
+    if name in ("change", "changes"):
+        name = "changelog"
+    if not name:
+        name = "changelog" if "changelog" in available else (
+            available[0] if available else "changelog")
+    if name not in files:
+        return {"ok": False,
+                "error": "এই নামে কোনো লগ পড়তে পারি না গো — চলবে: "
+                         + ", ".join(files) + "।",
+                "available": available}
+    path = files[name]
+    if not path.exists():
+        return {"ok": True, "name": name, "lines": [],
+                "available": available,
+                "message": "এই লগ ফাইলটা এখনো তৈরি হয়নি গো।"}
+    try:
+        lines = path.read_text(encoding="utf-8",
+                               errors="ignore").splitlines()
+    except Exception:
+        return {"ok": False, "error": "লগটা পড়তে পারলাম না গো।",
+                "available": available}
+    return {"ok": True, "name": name,
+            "lines": [_v29_sanitize_log_line(ln)
+                      for ln in lines[-100:]],
+            "available": available}
+
+
+def _v29_changelog_get():
+    return {"ok": True, "lines": _v29_changelog_lines(100)}
+
+
+# ------------------------------------------------------------ diagnostic
+def _v29_diagnostic():
+    cfg = _v29_cfg()
+    data_files = {}
+    try:
+        for item in sorted(_v29_data().iterdir()):
+            if item.is_file():
+                try:
+                    data_files[item.name] = item.stat().st_size
+                except Exception:
+                    data_files[item.name] = -1
+    except Exception:
+        pass
+    doctor = None
+    fn = _v29_g("doctor_report")
+    if callable(fn):
+        try:
+            report = fn()
+            if isinstance(report, dict):
+                checks = report.get("checks") \
+                    if isinstance(report.get("checks"), list) else []
+                warnings = []
+                ok_count = 0
+                for check in checks:
+                    if not isinstance(check, dict):
+                        continue
+                    if check.get("status") == "ok":
+                        ok_count += 1
+                    else:
+                        warnings.append({
+                            "name": str(check.get("name") or "")[:80],
+                            "detail": _v29_sanitize(
+                                check.get("detail"))[:200],
+                        })
+                doctor = {"ok": bool(report.get("ok")),
+                          "checks_total": len(checks),
+                          "checks_ok": ok_count,
+                          "warnings": warnings}
+        except Exception:
+            doctor = None
+    config_summary = _v29_current_settings(cfg)
+    config_summary.update(_v29_secrets(cfg))
+    return {"ok": True, "report": {
+        "version": _v29_version(),
+        "python": _v29_sys.version.split()[0],
+        "platform": _v29_platform.platform(),
+        "config_summary": config_summary,
+        "data_files": data_files,
+        "doctor": doctor,
+    }}
+
+
+# ------------------------------------------------------------ cache/index
+def _v29_cache_clear():
+    removed_files = 0
+    freed_bytes = 0
+
+    def _count_and_remove(path):
+        nonlocal removed_files, freed_bytes
+        try:
+            size = path.stat().st_size
+        except Exception:
+            size = 0
+        try:
+            path.unlink()
+            removed_files += 1
+            freed_bytes += size
+        except Exception:
+            pass
+
+    tts_cache = _v29_path_global("TTS_CACHE",
+                                 _v29_data() / "tts_cache")
+    try:
+        if tts_cache.is_dir():
+            for item in sorted(tts_cache.rglob("*"), reverse=True):
+                if item.is_file():
+                    _count_and_remove(item)
+                elif item.is_dir():
+                    try:
+                        item.rmdir()
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    # __pycache__ — শুধু BASE-এর ভেতরে, backups/data বাদে।
+    base = _v29_base()
+    skip = {"backups", "data"}
+    try:
+        for dirpath, dirnames, _filenames in _v29_os.walk(str(base)):
+            rel = _V29Path(dirpath).relative_to(base)
+            if rel.parts and rel.parts[0] in skip:
+                dirnames[:] = []
+                continue
+            if "__pycache__" in dirnames:
+                cache_dir = _V29Path(dirpath) / "__pycache__"
+                for item in sorted(cache_dir.rglob("*"), reverse=True):
+                    if item.is_file():
+                        _count_and_remove(item)
+                _v29_shutil.rmtree(cache_dir, ignore_errors=True)
+                dirnames.remove("__pycache__")
+    except Exception:
+        pass
+    _v29_log("v2.9 cache clear: %d ফাইল, %d byte"
+             % (removed_files, freed_bytes))
+    return {"ok": True, "removed_files": removed_files,
+            "freed_bytes": freed_bytes,
+            "message": "ক্যাশ পরিষ্কার করে ফেললাম গো — %dটা ফাইল, "
+                       "প্রায় %d KB জায়গা ফাঁকা হলো।"
+                       % (removed_files, freed_bytes // 1024)}
+
+
+def _v29_index_rebuild():
+    fn = _v29_g("v21_rag_rebuild")
+    if not callable(fn):
+        return {"ok": False,
+                "error": "index বানানোর ব্যবস্থাটা এখন পাচ্ছি না গো।"}
+    try:
+        result = fn()
+    except Exception:
+        return {"ok": False, "error": "index আবার বানাতে পারলাম না গো।"}
+    if isinstance(result, dict):
+        message = _v29_sanitize(result.get("message")) or (
+            "খোঁজার index আবার বানিয়ে ফেললাম গো।"
+            if result.get("ok") else "index বানানো গেল না গো।")
+        out = {"ok": bool(result.get("ok")), "message": message}
+        for field in ("files", "chunks", "folders"):
+            if field in result:
+                out[field] = result[field]
+        return out
+    return {"ok": True, "message": "খোঁজার index আবার বানিয়ে "
+                                   "ফেললাম গো।"}
+
+
+# ------------------------------------------------------------ autostart
+def _v29_autostart_command():
+    """Windows Run key-তে বসানোর command: frozen exe, নইলে Sokhi.exe,
+    নইলে python(w) দিয়ে sokhi.py।"""
+    if getattr(_v29_sys, "frozen", False):
+        return '"%s"' % _v29_sys.executable
+    exe = _v29_base() / "Sokhi.exe"
+    if exe.exists():
+        return '"%s"' % exe
+    python = _V29Path(_v29_sys.executable or "python")
+    pythonw = python.with_name("pythonw.exe")
+    runner = pythonw if pythonw.exists() else python
+    return '"%s" "%s"' % (runner, _v29_base() / "sokhi.py")
+
+
+def _v29_autostart_apply(enabled):
+    """registry-তে বসানো/তোলা (শুধু Windows)। setting সেভের দায়িত্ব
+    ডাকার পক্ষের; এখানে শুধু OS-এর দিকটা।"""
+    if not _v29_sys.platform.startswith("win"):
+        return {"ok": False,
+                "message": "autostart শুধু Windows-এ কাজ করে গো — "
+                           "এই PC-তে registry নেই, তবে settingটা "
+                           "সেভ করে রাখলাম।"}
+    try:
+        import winreg as _v29_winreg
+    except Exception:
+        return {"ok": False,
+                "message": "Windows registry খুলতে পারলাম না গো — "
+                           "settingটা সেভ আছে, autostart বসেনি।"}
+    try:
+        key = _v29_winreg.OpenKey(
+            _v29_winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0, _v29_winreg.KEY_SET_VALUE)
+        try:
+            if enabled:
+                _v29_winreg.SetValueEx(key, "Sokhi", 0,
+                                       _v29_winreg.REG_SZ,
+                                       _v29_autostart_command())
+            else:
+                try:
+                    _v29_winreg.DeleteValue(key, "Sokhi")
+                except FileNotFoundError:
+                    pass
+        finally:
+            _v29_winreg.CloseKey(key)
+    except Exception:
+        return {"ok": False,
+                "message": "registry-তে autostart বসাতে পারলাম না "
+                           "গো — settingটা সেভ আছে।"}
+    return {"ok": True,
+            "message": ("PC চালু হলেই আমি নিজে থেকে উঠব গো।"
+                        if enabled else
+                        "PC চালু হলে নিজে থেকে ওঠা বন্ধ করে দিলাম গো।")}
+
+
+def _v29_autostart_set(data):
+    enabled = _v29_bool_value(data.get("enabled"))
+    if enabled is None:
+        return {"ok": False,
+                "error": "autostart চালু নাকি বন্ধ, সেটা বলো গো।",
+                "enabled": bool(_v29_cfg().get("autostart_enabled",
+                                               False))}
+    cfg = _v29_cfg()
+    cfg["autostart_enabled"] = enabled
+    try:
+        _v29_save_cfg(cfg)
+    except Exception:
+        return {"ok": False,
+                "error": "settingটা সেভ করতে পারলাম না গো।",
+                "enabled": not enabled}
+    applied = _v29_autostart_apply(enabled)
+    _v29_log("v2.9 autostart %s (registry: %s)"
+             % ("চালু" if enabled else "বন্ধ",
+                "হয়েছে" if applied["ok"] else "হয়নি"))
+    return {"ok": applied["ok"], "message": applied["message"],
+            "enabled": enabled}
+
+
+# ------------------------------------------------------------ API
+def v29_api(action, data):
+    """v2.9 settings/data API। সবসময় dict ফেরত; error বাংলায়;
+    secret কখনো ফেরত নয়।"""
+    data = data if isinstance(data, dict) else {}
+    name = str(action or "").strip()
+    try:
+        if name == "settings_get":
+            return _v29_settings_get()
+        if name == "settings_set":
+            return _v29_settings_set(data)
+        if name == "settings_reset":
+            return _v29_settings_reset(data)
+        if name == "memory_list":
+            return _v29_memory_list()
+        if name == "memory_delete":
+            return _v29_memory_delete(data)
+        if name == "memory_clear":
+            return _v29_memory_clear(data)
+        if name == "data_export":
+            return _v29_data_export()
+        if name == "data_import":
+            return _v29_data_import(data)
+        if name == "data_wipe":
+            return _v29_data_wipe(data)
+        if name == "pin_change":
+            return _v29_pin_change(data)
+        if name == "logs_get":
+            return _v29_logs_get(data)
+        if name == "diagnostic":
+            return _v29_diagnostic()
+        if name == "cache_clear":
+            return _v29_cache_clear()
+        if name == "index_rebuild":
+            return _v29_index_rebuild()
+        if name == "changelog_get":
+            return _v29_changelog_get()
+        if name == "autostart_set":
+            return _v29_autostart_set(data)
+        if name == "key_clear":
+            return _v29_key_clear(data)
+    except Exception:
+        return {"ok": False,
+                "error": "কাজটা করতে গিয়ে আটকে গেলাম গো — আবার "
+                         "চেষ্টা করে দেখো।"}
+    return {"ok": False,
+            "error": "কী করতে হবে বুঝতে পারিনি গো — action ঠিক করে "
+                     "পাঠাও।"}
+
+
+# চলমান process-এ config-এর watchdog সীমা বসিয়ে নাও (best-effort;
+# get_config এখনো তৈরি না থাকলে চুপচাপ বাদ — settings বদলালেই আবার
+# v29_apply_runtime ডাকা হয়)।
+try:
+    if callable(_v29_g("get_config")):
+        v29_apply_runtime(_v29_cfg())
+except Exception:
+    pass
+
+# =====================================================================
+# v2.9.0 (দ্বিতীয় অংশ) — মনিরের আইডিয়া ১–১২:
+#   ১ ভয়েস ইমোশন  ২ পর্দা দেখে সাহায্য  ৩ পড়ার সঙ্গী  ৪ ভিডিও সাহায্য
+#   ৫ Telegram পুরো  ৬ নামাজ মনে করানো  ৭ খরচের হিসাব
+#   ৮ ছবি/কাগজ পড়া  ৯ টাইপিং  ১০ ঘুম/রুটিন যত্ন  ১১ গল্প শোনানো
+#   ১২ ফাইল গোছানো
+# এই ফাইলটা sokhi.py-র ভেতরে HTML-এর ঠিক আগে বসানো হয়, তাই
+# sokhi.py-র বিদ্যমান global ব্যবহার করে (সবই globals() দিয়ে
+# নিরাপদে — না থাকলে সৎ বাংলা error, crash নয়):
+#   get_config(), save_config(), DATA, EXPENSES_FILE, load_json(),
+#   save_json(), get_memory(), ask_gemini(), gui_screenshot(),
+#   _v2_prayer_fetch(), v2_prayer_times(), reminders_api(),
+#   queue_toast(), log_change(), v2_diary_add(), v2_organize_plan(),
+#   v2_organize_apply(), v21_telegram_status(), v2_typing_best(),
+#   now_str()।
+# নিজের import সব stdlib, _v29b alias দিয়ে — নামের সংঘর্ষ এড়াতে।
+#
+# সৎ নীতি:
+# - ফ্রি-first: Gemini ফ্রি key থাকলে সেটাই; Claude API নয়। key না
+#   থাকলে যেখানে নিজের ভাণ্ডার/template দিয়ে সত্যি কাজ চলে সেখানে
+#   সেটাই (স্পষ্ট করে বলা হয়), যেখানে চলে না সেখানে সৎ error।
+# - secret (key/token) কখনো উত্তরে বা লগে ফেরত যায় না।
+# - পর্দা দেখা, ফাইল সরানো, রিমাইন্ডার যোগ — অনুমতি (confirm) ছাড়া
+#   হয় না। মোছা এই অংশে একদম নেই (স্ক্রিনশটের নিজের অস্থায়ী ফাইল
+#   পড়া শেষে মুছে ফেলা ছাড়া)।
+# - পুরনো format ভাঙা হয় না: expenses.json-এর {date,item,amount}
+#   (type নেই = খরচ, type:"income" = আয়) হুবহু বজায়।
+# - নিজের state সব data/ ফাইলে: v29_study.json,
+#   v29_video_scripts.json, v29_circulars.json, v29b_state.json।
+# =====================================================================
+import base64 as _v29b_base64
+import datetime as _v29b_dt
+import json as _v29b_json
+import os as _v29b_os
+import random as _v29b_random
+import re as _v29b_re
+import struct as _v29b_struct
+import sys as _v29b_sys
+import time as _v29b_time
+import zlib as _v29b_zlib
+from pathlib import Path as _V29BPath
+
+_V29B_NOW_HOOK = None        # test: fn() -> datetime (সময় বদলে যাচাই)
+_V29B_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_V29B_EN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+
+
+# ---------------------------------------------------------------- helpers
+def _v29b_g(name, default=None):
+    """sokhi.py-র global নিরাপদে — না থাকলে default।"""
+    try:
+        return globals().get(name, default)
+    except Exception:
+        return default
+
+
+def _v29b_data():
+    data = _v29b_g("DATA")
+    if data is not None:
+        try:
+            return _V29BPath(str(data))
+        except Exception:
+            pass
+    return _V29BPath(__file__).resolve().parent / "data"
+
+
+def _v29b_cfg():
+    fn = _v29b_g("get_config")
+    if callable(fn):
+        try:
+            cfg = fn()
+            return cfg if isinstance(cfg, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _v29b_save_cfg(cfg):
+    fn = _v29b_g("save_config")
+    if callable(fn):
+        try:
+            fn(cfg)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _v29b_now_dt():
+    if _V29B_NOW_HOOK is not None:
+        try:
+            value = _V29B_NOW_HOOK()
+            if isinstance(value, _v29b_dt.datetime):
+                return value
+        except Exception:
+            pass
+    return _v29b_dt.datetime.now()
+
+
+def _v29b_now():
+    fn = _v29b_g("now_str")
+    if callable(fn) and _V29B_NOW_HOOK is None:
+        try:
+            return str(fn())
+        except Exception:
+            pass
+    return _v29b_now_dt().strftime("%d %B %Y, %I:%M %p")
+
+
+def _v29b_today():
+    return _v29b_now_dt().date()
+
+
+def _v29b_load_json(path, default):
+    fn = _v29b_g("load_json")
+    if callable(fn):
+        try:
+            return fn(path, default)
+        except Exception:
+            pass
+    try:
+        return _v29b_json.loads(
+            _V29BPath(str(path)).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _v29b_save_json(path, obj):
+    fn = _v29b_g("save_json")
+    if callable(fn):
+        try:
+            fn(path, obj)
+            return True
+        except Exception:
+            pass
+    try:
+        p = _V29BPath(str(path))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_v29b_json.dumps(obj, ensure_ascii=False, indent=2),
+                     encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def _v29b_state():
+    state = _v29b_load_json(_v29b_data() / "v29b_state.json", {})
+    return state if isinstance(state, dict) else {}
+
+
+def _v29b_state_save(state):
+    return _v29b_save_json(_v29b_data() / "v29b_state.json", state)
+
+
+def _v29b_sanitize(text):
+    """key/token জাতীয় কিছু লেখা থেকে মুছে দেয় — উত্তরে/লগে যাওয়ার আগে।"""
+    out = str(text or "")
+    try:
+        cfg = _v29b_cfg()
+        for key in ("gemini_api_key", "whatsapp_token",
+                    "whatsapp_app_secret", "telegram_bot_token",
+                    "n8n_bridge_token", "youtube_api_key"):
+            value = str(cfg.get(key) or "").strip()
+            if len(value) >= 6 and value in out:
+                out = out.replace(value, "[গোপন]")
+    except Exception:
+        pass
+    out = _v29b_re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[গোপন]", out)
+    out = _v29b_re.sub(r"(?i)(api[_-]?key|access[_-]?token|token|secret|"
+                       r"authorization|password)\s*[:=]\s*\S+",
+                       r"\1=[গোপন]", out)
+    out = _v29b_re.sub(r"(?i)bearer\s+\S+", "Bearer [গোপন]", out)
+    out = _v29b_re.sub(r"\b\d{6,}:[0-9A-Za-z_\-]{20,}\b", "[গোপন]", out)
+    return out
+
+
+def _v29b_diary(what, result=""):
+    fn = _v29b_g("v2_diary_add")
+    if callable(fn):
+        try:
+            fn(str(what)[:200], str(result)[:200])
+        except Exception:
+            pass
+
+
+def _v29b_log(text):
+    fn = _v29b_g("log_change")
+    if callable(fn):
+        try:
+            fn(_v29b_sanitize(str(text))[:300])
+        except Exception:
+            pass
+
+
+def _v29b_toast(title, message):
+    fn = _v29b_g("queue_toast")
+    if callable(fn):
+        try:
+            fn(str(title)[:80], _v29b_sanitize(str(message))[:300])
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _v29b_bn(value):
+    """সংখ্যা/লেখা বাংলার অঙ্কে (পূর্ণ সংখ্যা হলে দশমিক ছাড়া)।"""
+    if isinstance(value, float) and value == int(value):
+        value = int(value)
+    return str(value).translate(_V29B_EN_DIGITS)
+
+
+def _v29b_num(value):
+    """বাংলা/ইংরেজি অঙ্ক, কমা, 'টাকা' — সব সামলে সংখ্যা; না হলে None।"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value or "").translate(_V29B_BN_DIGITS)
+    text = text.replace(",", "").replace("টাকা", "").strip()
+    m = _v29b_re.search(r"-?\d+(?:\.\d+)?", text)
+    if not m:
+        return None
+    try:
+        return float(m.group(0))
+    except Exception:
+        return None
+
+
+def _v29b_money(value):
+    num = float(value or 0)
+    return int(num) if num == int(num) else round(num, 2)
+
+
+def _v29b_truthy(value):
+    if value is True:
+        return True
+    return str(value or "").strip().lower() in (
+        "true", "yes", "1", "হ্যাঁ", "confirm", "ok")
+
+
+def _v29b_key_set():
+    return bool(str(_v29b_cfg().get("gemini_api_key") or "").strip())
+
+
+def _v29b_ask(prompt, image=None, quality=False):
+    """ask_gemini মোড়ক — key না থাকলে/ব্যর্থ হলে None (মিথ্যে বানায় না)।"""
+    fn = _v29b_g("ask_gemini")
+    if not callable(fn) or not _v29b_key_set():
+        return None
+    mem = {}
+    mem_fn = _v29b_g("get_memory")
+    if callable(mem_fn):
+        try:
+            got = mem_fn()
+            if isinstance(got, dict):
+                mem = got
+        except Exception:
+            mem = {}
+    try:
+        answer = fn(str(prompt), mem, quality=quality, image=image)
+    except TypeError:
+        try:
+            answer = fn(str(prompt), mem)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    text = str(answer or "").strip()
+    return _v29b_sanitize(text) if text else None
+
+
+def _v29b_parse_json_obj(text):
+    """Gemini-র উত্তর থেকে JSON object বের করে; না পারলে None।"""
+    raw = str(text or "").strip()
+    raw = _v29b_re.sub(r"^```(?:json)?\s*|\s*```$", "", raw,
+                       flags=_v29b_re.I)
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        obj = _v29b_json.loads(raw[start:end + 1])
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _v29b_clock_bn(hour, minute):
+    """(hour, minute) -> 'রাত ১১:৩০' ধরনের পাঠযোগ্য সময়।"""
+    if hour < 4:
+        part = "রাত"
+    elif hour < 6:
+        part = "ভোর"
+    elif hour < 12:
+        part = "সকাল"
+    elif hour < 15:
+        part = "দুপুর"
+    elif hour < 18:
+        part = "বিকেল"
+    elif hour < 20:
+        part = "সন্ধ্যা"
+    else:
+        part = "রাত"
+    h12 = hour % 12 or 12
+    return "%s %s:%s" % (part, _v29b_bn(h12), _v29b_bn("%02d" % minute))
+
+
+def _v29b_hhmm(value):
+    """'23:30' / '২৩:৩০' -> (23, 30); ভুল হলে None।"""
+    text = str(value or "").translate(_V29B_BN_DIGITS).strip()
+    m = _v29b_re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if hour > 23 or minute > 59:
+        return None
+    return hour, minute
+
+
+# ==================================================== ১. ভয়েস ইমোশন
+# বিদ্যমান preset (sokhi.py-র settings): সখী নরম (-6%,+5%),
+# মিষ্টি (-3%,+4%), স্বাভাবিক (0%,+1%), প্রাণবন্ত (+5%,+5%)।
+# ইমোশন = preset + tts_rate/tts_pitch/voice_rate-এর মিলিয়ে বসানো।
+_V29B_EMOTIONS = {
+    "স্বাভাবিক": {"preset": "স্বাভাবিক", "tts_rate": "0%",
+                  "tts_pitch": "+1%", "voice_rate": 0.95,
+                  "note": "রোজকার স্বাভাবিক গলা।"},
+    "মিষ্টি": {"preset": "মিষ্টি", "tts_rate": "-3%",
+               "tts_pitch": "+4%", "voice_rate": 0.92,
+               "note": "নরম, মিষ্টি, একটু ধীরে।"},
+    "যত্ন": {"preset": "সখী নরম", "tts_rate": "-6%",
+             "tts_pitch": "+5%", "voice_rate": 0.88,
+             "note": "সবচেয়ে নরম আর আপন — যত্ন করে বলার গলা।"},
+    "শাসন": {"preset": "স্বাভাবিক", "tts_rate": "+2%",
+             "tts_pitch": "-3%", "voice_rate": 1.0,
+             "note": "একটু দৃঢ় আর স্পষ্ট — মিষ্টি শাসনের গলা।"},
+    "খুশি": {"preset": "প্রাণবন্ত", "tts_rate": "+5%",
+             "tts_pitch": "+5%", "voice_rate": 1.05,
+             "note": "প্রাণবন্ত, উঁচু আর দ্রুত — খুশির গলা।"},
+    "শান্ত": {"preset": "সখী নরম", "tts_rate": "-10%",
+              "tts_pitch": "+2%", "voice_rate": 0.85,
+              "note": "ধীর, শান্ত — গল্প/ঘুমপাড়ানি গলা।"},
+}
+_V29B_EMOTION_ALIASES = {
+    "normal": "স্বাভাবিক", "sweet": "মিষ্টি", "care": "যত্ন",
+    "caring": "যত্ন", "scold": "শাসন", "strict": "শাসন",
+    "happy": "খুশি", "calm": "শান্ত", "নরম": "যত্ন",
+    "প্রাণবন্ত": "খুশি", "রাগ": "শাসন", "আদর": "মিষ্টি",
+}
+_V29B_EMOTION_LIMIT = (
+    "সৎভাবে বলি গো: ফ্রি গলায় (Edge/Gemini preset) আসল মানুষের মতো "
+    "ইমোশন হয় না — preset, গতি আর pitch মিলিয়ে যতটা কাছাকাছি "
+    "যাওয়া যায়, ততটাই করলাম।")
+
+
+def v29b_voice_emotion_set(data):
+    data = data if isinstance(data, dict) else {}
+    raw = str(data.get("emotion") or "").strip()
+    emotion = _V29B_EMOTION_ALIASES.get(raw.lower(), raw)
+    spec = _V29B_EMOTIONS.get(emotion)
+    if spec is None:
+        return {"ok": False,
+                "error": "কোন ইমোশনে বলবো বুঝলাম না গো — এগুলোর "
+                         "একটা বলো: %s।"
+                         % ", ".join(_V29B_EMOTIONS),
+                "emotions": list(_V29B_EMOTIONS)}
+    cfg = _v29b_cfg()
+    cfg["voice_emotion"] = emotion
+    cfg["tts_preset"] = spec["preset"]
+    cfg["tts_rate"] = spec["tts_rate"]
+    cfg["tts_pitch"] = spec["tts_pitch"]
+    cfg["voice_rate"] = spec["voice_rate"]
+    if not _v29b_save_cfg(cfg):
+        return {"ok": False, "emotion": emotion,
+                "error": "গলার সেটিংটা সেভ করতে পারলাম না গো — "
+                         "config ফাইলে লেখার অনুমতি আছে কিনা দেখো।"}
+    _v29b_log("ভয়েস ইমোশন বদলানো হলো: %s (preset %s)"
+              % (emotion, spec["preset"]))
+    return {"ok": True, "emotion": emotion,
+            "tts_preset": spec["preset"], "tts_rate": spec["tts_rate"],
+            "tts_pitch": spec["tts_pitch"],
+            "voice_rate": spec["voice_rate"],
+            "emotions": list(_V29B_EMOTIONS),
+            "message": "ঠিক আছে বাবু, এখন থেকে '%s' ইমোশনে বলবো "
+                       "গো — %s %s"
+                       % (emotion, spec["note"], _V29B_EMOTION_LIMIT)}
+
+
+def v29b_voice_emotion_get():
+    cfg = _v29b_cfg()
+    emotion = str(cfg.get("voice_emotion") or "স্বাভাবিক")
+    if emotion not in _V29B_EMOTIONS:
+        emotion = "স্বাভাবিক"
+    return {"ok": True, "emotion": emotion,
+            "tts_preset": cfg.get("tts_preset", ""),
+            "tts_rate": cfg.get("tts_rate", ""),
+            "tts_pitch": cfg.get("tts_pitch", ""),
+            "voice_rate": cfg.get("voice_rate", 0.95),
+            "emotions": list(_V29B_EMOTIONS),
+            "message": "এখন গলার ইমোশন '%s' গো। %s"
+                       % (emotion, _V29B_EMOTION_LIMIT)}
+
+
+# ==================================================== ২. পর্দা দেখে সাহায্য
+def _v29b_bmp_to_png(raw, max_width=1280):
+    """24-bit BMP bytes -> PNG bytes (stdlib দিয়েই; Gemini BMP নেয় না,
+    PNG নেয়)। বড় পর্দা হলে প্রস্থ max_width-এ নামিয়ে আনে।
+    না পারলে None।"""
+    try:
+        if len(raw) < 54 or raw[:2] != b"BM":
+            return None
+        data_off = _v29b_struct.unpack_from("<I", raw, 10)[0]
+        width = _v29b_struct.unpack_from("<i", raw, 18)[0]
+        height_signed = _v29b_struct.unpack_from("<i", raw, 22)[0]
+        bpp = _v29b_struct.unpack_from("<H", raw, 28)[0]
+        if width <= 0 or height_signed == 0 or bpp not in (24, 32):
+            return None
+        height = abs(height_signed)
+        top_down = height_signed < 0
+        bytes_px = bpp // 8
+        stride = ((width * bytes_px + 3) // 4) * 4
+        step = 1
+        while width // step > max_width:
+            step += 1
+        out_w = (width + step - 1) // step
+        out_h = (height + step - 1) // step
+        rows = []
+        for oy in range(out_h):
+            src_y = oy * step
+            bmp_y = src_y if top_down else (height - 1 - src_y)
+            base = data_off + bmp_y * stride
+            row = bytearray()
+            row.append(0)  # PNG filter: none
+            for ox in range(out_w):
+                p = base + ox * step * bytes_px
+                if p + 2 >= len(raw):
+                    row += b"\x00\x00\x00"
+                else:  # BMP BGR -> PNG RGB
+                    row += bytes((raw[p + 2], raw[p + 1], raw[p]))
+            rows.append(bytes(row))
+        idat = _v29b_zlib.compress(b"".join(rows), 6)
+
+        def chunk(tag, payload):
+            body = tag + payload
+            return (_v29b_struct.pack(">I", len(payload)) + body
+                    + _v29b_struct.pack(
+                        ">I", _v29b_zlib.crc32(body) & 0xFFFFFFFF))
+
+        ihdr = _v29b_struct.pack(">IIBBBBB", out_w, out_h, 8, 2,
+                                 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+    except Exception:
+        return None
+
+
+def v29b_screen_explain(data):
+    """পর্দা দেখে বোঝানো — confirm ছাড়া ছবি তোলাই হয় না।
+    confirm হলে gui_screenshot (বিদ্যমান guard-সহ) -> PNG -> Gemini।"""
+    data = data if isinstance(data, dict) else {}
+    question = str(data.get("question") or "").strip()[:300]
+    if not _v29b_truthy(data.get("confirm")):
+        state = _v29b_state()
+        state["screen_pending"] = {"ts": _v29b_time.time(),
+                                   "question": question}
+        _v29b_state_save(state)
+        return {"ok": False, "need_confirm": True,
+                "message": "বাবু, তোমার পর্দাটা দেখতে চাই গো — "
+                           "অনুমতি দিলে একবার স্ক্রিনশট নিয়ে কী "
+                           "দেখা যাচ্ছে বাংলায় বুঝিয়ে দেবো, তারপর "
+                           "ছবিটা মুছে ফেলবো। অনুমতি ছাড়া দেখবো "
+                           "না। রাজি হলে বলো: হ্যাঁ দেখো।"}
+    if not _v29b_sys.platform.startswith("win"):
+        return {"ok": False,
+                "error": "পর্দা দেখার কাজটা শুধু Windows-এ চলে গো "
+                         "(gui_screenshot Windows-এর ব্যবস্থা ব্যবহার "
+                         "করে) — এই মেশিনে সেটা নেই, তাই দেখতে "
+                         "পারলাম না।"}
+    if not _v29b_key_set():
+        return {"ok": False,
+                "error": "পর্দা দেখে বোঝাতে ফ্রি Gemini key লাগবে "
+                         "গো — সেটিংসে key বসানো নেই, তাই ছবিও "
+                         "তুললাম না। key বসিয়ে আবার বলো।"}
+    shot_fn = _v29b_g("gui_screenshot")
+    if not callable(shot_fn):
+        return {"ok": False,
+                "error": "স্ক্রিনশট নেওয়ার ব্যবস্থাটা (gui_screenshot) "
+                         "এই সংস্করণে পেলাম না গো।"}
+    shot_path = _v29b_data() / "v29b_screen.bmp"
+    try:
+        shot_path.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        result = shot_fn(str(shot_path))
+    except Exception:
+        result = (False, "")
+    ok_shot = bool(result[0]) if isinstance(result, (tuple, list)) \
+        and result else bool(result)
+    shot_msg = str(result[1]) if isinstance(result, (tuple, list)) \
+        and len(result) > 1 else ""
+    if not ok_shot:
+        return {"ok": False,
+                "error": _v29b_sanitize(shot_msg)[:300]
+                         or "স্ক্রিনশট নিতে পারলাম না গো।"}
+    png = None
+    try:
+        png = _v29b_bmp_to_png(shot_path.read_bytes())
+    except Exception:
+        png = None
+    finally:
+        try:  # নিজের অস্থায়ী ছবি — পড়া শেষে রাখি না
+            _v29b_os.remove(str(shot_path))
+        except Exception:
+            pass
+    if not png:
+        return {"ok": False,
+                "error": "স্ক্রিনশটটা পড়ার মতো ছবিতে বদলাতে পারলাম "
+                         "না গো — আবার চেষ্টা করো।"}
+    prompt = (
+        "তুমি সখী। এই স্ক্রিনশটে যা দেখা যাচ্ছে, সহজ বাংলায় বুঝিয়ে "
+        "দাও: কোন অ্যাপ/পেজ খোলা, মূল লেখা বা অবস্থা কী, আর ব্যবহারকারী "
+        "এরপর কী করতে পারে। পর্দায় পাসওয়ার্ড/OTP/ব্যাংকের মতো গোপন "
+        "তথ্য দেখলে সেটা হুবহু লিখবে না — শুধু বলবে গোপন তথ্য দেখা "
+        "যাচ্ছে।" + ((" ব্যবহারকারীর প্রশ্ন: " + question)
+                     if question else ""))
+    image = {"mime_type": "image/png",
+             "data": _v29b_base64.b64encode(png).decode("ascii")}
+    answer = _v29b_ask(prompt, image=image)
+    state = _v29b_state()
+    state.pop("screen_pending", None)
+    _v29b_state_save(state)
+    if not answer:
+        return {"ok": False,
+                "error": "পর্দা দেখলাম গো, কিন্তু Gemini উত্তর দিলো "
+                         "না (ফ্রি লিমিট/ইন্টারনেট হতে পারে) — "
+                         "ছবিটা মুছে ফেলেছি। একটু পরে আবার বলো।"}
+    _v29b_diary("পর্দা দেখে বোঝানো হলো (অনুমতি নিয়ে)",
+                "স্ক্রিনশট পড়ে মুছে ফেলা হয়েছে")
+    return {"ok": True, "explanation": answer, "message": answer,
+            "note": "অনুমতি নিয়ে একবার দেখেছি গো, ছবিটা সেভ "
+                    "রাখিনি — পড়া শেষে মুছে ফেলেছি।"}
+
+
+# ==================================================== ৩. পড়ার সঙ্গী
+def _v29b_study_load():
+    store = _v29b_load_json(_v29b_data() / "v29_study.json", {})
+    if not isinstance(store, dict):
+        store = {}
+    if not isinstance(store.get("logs"), list):
+        store["logs"] = []
+    if not isinstance(store.get("quiz_history"), list):
+        store["quiz_history"] = []
+    return store
+
+
+def _v29b_study_save(store):
+    store["logs"] = store.get("logs", [])[-1000:]
+    store["quiz_history"] = store.get("quiz_history", [])[-500:]
+    return _v29b_save_json(_v29b_data() / "v29_study.json", store)
+
+
+def v29b_study_log(data):
+    data = data if isinstance(data, dict) else {}
+    minutes = _v29b_num(data.get("minutes"))
+    if minutes is None or minutes <= 0 or minutes > 1440:
+        return {"ok": False,
+                "error": "কত মিনিট পড়লে সেটা ঠিক করে বলো গো — "
+                         "যেমন: পড়া শেষ ৫০ মিনিট বাংলা।"}
+    subject = str(data.get("subject") or "সাধারণ পড়া").strip()[:60] \
+        or "সাধারণ পড়া"
+    note = str(data.get("note") or "").strip()[:200]
+    minutes = int(round(minutes))
+    store = _v29b_study_load()
+    entry = {"date": str(_v29b_today()), "ts": _v29b_now(),
+             "subject": subject, "minutes": minutes, "note": note}
+    store["logs"].append(entry)
+    if not _v29b_study_save(store):
+        return {"ok": False,
+                "error": "পড়ার হিসাবটা সেভ করতে পারলাম না গো।"}
+    today = v29b_study_today()
+    _v29b_diary("পড়া লেখা হলো: %s %s মিনিট"
+                % (subject, _v29b_bn(minutes)),
+                "আজ মোট %s মিনিট" % _v29b_bn(today["total_minutes"]))
+    return {"ok": True, "entry": entry,
+            "today_total_minutes": today["total_minutes"],
+            "message": "লিখে রাখলাম বাবু: %s — %s মিনিট। আজ মোট "
+                       "পড়া হলো %s মিনিট গো। মাশাআল্লাহ, এভাবেই "
+                       "চলুক।"
+                       % (subject, _v29b_bn(minutes),
+                          _v29b_bn(today["total_minutes"]))}
+
+
+def _v29b_study_sum(logs, dates):
+    by_subject, total, sessions = {}, 0, 0
+    for entry in logs:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("date") or "") not in dates:
+            continue
+        try:
+            mins = int(float(entry.get("minutes") or 0))
+        except Exception:
+            continue
+        total += mins
+        sessions += 1
+        subj = str(entry.get("subject") or "সাধারণ পড়া")
+        by_subject[subj] = by_subject.get(subj, 0) + mins
+    return total, sessions, by_subject
+
+
+def v29b_study_today():
+    store = _v29b_study_load()
+    today = str(_v29b_today())
+    total, sessions, by_subject = _v29b_study_sum(store["logs"], {today})
+    entries = [e for e in store["logs"]
+               if isinstance(e, dict) and e.get("date") == today]
+    if not entries:
+        message = ("আজ এখনো পড়ার হিসাব লেখা নেই গো বাবু। পড়া শেষ "
+                   "হলে বলো: পড়া শেষ ৫০ মিনিট বাংলা — আমি লিখে "
+                   "রাখবো।")
+    else:
+        parts = ["%s %s মিনিট" % (s, _v29b_bn(m))
+                 for s, m in sorted(by_subject.items(),
+                                    key=lambda kv: -kv[1])]
+        message = ("আজকের পড়ার হিসাব বাবু: মোট %s মিনিট (%s বার)। "
+                   "%s।"
+                   % (_v29b_bn(total), _v29b_bn(sessions),
+                      ", ".join(parts)))
+    return {"ok": True, "date": today, "total_minutes": total,
+            "sessions": sessions, "by_subject": by_subject,
+            "entries": entries, "message": message}
+
+
+def v29b_study_week():
+    store = _v29b_study_load()
+    today = _v29b_today()
+    days = [today - _v29b_dt.timedelta(days=i) for i in range(6, -1, -1)]
+    date_set = {str(d) for d in days}
+    total, sessions, by_subject = _v29b_study_sum(store["logs"], date_set)
+    per_day = []
+    for day in days:
+        day_total, _s, _b = _v29b_study_sum(store["logs"], {str(day)})
+        per_day.append({"date": str(day), "minutes": day_total})
+    active_days = sum(1 for d in per_day if d["minutes"] > 0)
+    avg = round(total / 7.0, 1)
+    if total == 0:
+        message = ("গত ৭ দিনে পড়ার হিসাব লেখা নেই গো বাবু — আজ "
+                   "থেকেই শুরু করো, পড়া শেষে আমাকে বললেই লিখে "
+                   "রাখবো।")
+    else:
+        parts = ["%s %s মিনিট" % (s, _v29b_bn(m))
+                 for s, m in sorted(by_subject.items(),
+                                    key=lambda kv: -kv[1])]
+        message = ("গত ৭ দিনের পড়া বাবু: মোট %s মিনিট, %s দিন "
+                   "পড়েছো, দিনে গড়ে %s মিনিট। %s।"
+                   % (_v29b_bn(total), _v29b_bn(active_days),
+                      _v29b_bn(avg), ", ".join(parts)))
+    return {"ok": True, "total_minutes": total, "sessions": sessions,
+            "by_subject": by_subject, "per_day": per_day,
+            "active_days": active_days, "daily_average": avg,
+            "message": message}
+
+
+# নিজের ছোট প্রশ্নভাণ্ডার — key না থাকলে এখান থেকে (সৎভাবে বলা হয়)।
+_V29B_QUIZ_BANK = [
+    {"topic": "বাংলা ব্যাকরণ — সন্ধি",
+     "question": "‘পরম + ঈশ’ — সন্ধি করলে কী হয়?",
+     "options": ["পরমেশ", "পরমীশ", "পরম্যশ", "পরমেশ্বর"],
+     "answer": 0,
+     "explain": "অ/আ + ই/ঈ = এ হয়, তাই পরম + ঈশ = পরমেশ।"},
+    {"topic": "বাংলা ব্যাকরণ — সন্ধি",
+     "question": "‘রবি + ইন্দ্র’ — সন্ধি করলে কী হয়?",
+     "options": ["রবিন্দ্র", "রবীন্দ্র", "রব্যিন্দ্র", "রবেন্দ্র"],
+     "answer": 1,
+     "explain": "ই + ই = দীর্ঘ ঈ হয়, তাই রবি + ইন্দ্র = রবীন্দ্র।"},
+    {"topic": "বাংলা ব্যাকরণ — সমাস",
+     "question": "‘সিংহাসন’ কোন সমাস?",
+     "options": ["দ্বন্দ্ব", "কর্মধারয়", "মধ্যপদলোপী কর্মধারয়", "তৎপুরুষ"],
+     "answer": 2,
+     "explain": "সিংহ চিহ্নিত আসন — মাঝের পদ লোপ পেয়েছে, তাই "
+                "মধ্যপদলোপী কর্মধারয়।"},
+    {"topic": "বাংলা ব্যাকরণ — কারক",
+     "question": "‘ছেলেটি বল খেলে’ — ‘বল’ কোন কারক?",
+     "options": ["কর্তৃকারক", "কর্মকারক", "করণ কারক", "অপাদান কারক"],
+     "answer": 1,
+     "explain": "কী খেলে? — বল। ক্রিয়ার বিষয় বলে কর্মকারক।"},
+    {"topic": "বাংলা ব্যাকরণ — উপসর্গ",
+     "question": "‘প্রতিদিন’ শব্দে উপসর্গ কোনটি?",
+     "options": ["প্র", "প্রতি", "দিন", "তি"],
+     "answer": 1,
+     "explain": "প্রতি + দিন = প্রতিদিন; ‘প্রতি’ খাঁটি বাংলা উপসর্গ।"},
+    {"topic": "বাংলা সাহিত্য",
+     "question": "‘সোনার তরী’ কাব্যগ্রন্থের কবি কে?",
+     "options": ["কাজী নজরুল ইসলাম", "রবীন্দ্রনাথ ঠাকুর",
+                 "জসীমউদ্দীন", "সুকান্ত ভট্টাচার্য"],
+     "answer": 1,
+     "explain": "‘সোনার তরী’ রবীন্দ্রনাথ ঠাকুরের কাব্যগ্রন্থ।"},
+    {"topic": "বাংলা সাহিত্য",
+     "question": "বাংলা সাহিত্যে ‘বিদ্রোহী কবি’ কাকে বলা হয়?",
+     "options": ["রবীন্দ্রনাথ ঠাকুর", "মাইকেল মধুসূদন দত্ত",
+                 "কাজী নজরুল ইসলাম", "আল মাহমুদ"],
+     "answer": 2,
+     "explain": "‘বিদ্রোহী’ কবিতার জন্য কাজী নজরুল ইসলামকে "
+                "বিদ্রোহী কবি বলা হয়।"},
+    {"topic": "সাধারণ জ্ঞান — বাংলাদেশ",
+     "question": "বাংলাদেশের জাতীয় সংসদ ভবনের স্থপতি কে?",
+     "options": ["মাজহারুল ইসলাম", "লুই কান", "এফ আর খান",
+                 "রবিউল হুসাইন"],
+     "answer": 1,
+     "explain": "জাতীয় সংসদ ভবনের স্থপতি মার্কিন স্থপতি লুই কান।"},
+    {"topic": "সাধারণ জ্ঞান — বাংলাদেশ",
+     "question": "বাংলাদেশের সবচেয়ে বড় জেলা কোনটি (আয়তনে)?",
+     "options": ["ঢাকা", "চট্টগ্রাম", "রাঙামাটি", "খুলনা"],
+     "answer": 2,
+     "explain": "আয়তনে বাংলাদেশের সবচেয়ে বড় জেলা রাঙামাটি।"},
+    {"topic": "সাধারণ জ্ঞান — আন্তর্জাতিক",
+     "question": "জাতিসংঘের সদর দপ্তর কোথায়?",
+     "options": ["জেনেভা", "নিউইয়র্ক", "লন্ডন", "প্যারিস"],
+     "answer": 1,
+     "explain": "জাতিসংঘের সদর দপ্তর নিউইয়র্কে।"},
+    {"topic": "ইংরেজি ব্যাকরণ",
+     "question": "He ___ to school every day. (শূন্যস্থানে কোনটি?)",
+     "options": ["go", "goes", "gone", "going"],
+     "answer": 1,
+     "explain": "He/She/It-এর পরে present indefinite-এ verb-এর "
+                "সঙ্গে s/es যোগ হয়: goes।"},
+    {"topic": "গণিত",
+     "question": "২০০ টাকার জিনিস ২৫% লাভে বিক্রি করলে বিক্রয়মূল্য কত?",
+     "options": ["২২৫ টাকা", "২৫০ টাকা", "২৪০ টাকা", "২৭৫ টাকা"],
+     "answer": 1,
+     "explain": "লাভ = ২০০-এর ২৫% = ৫০ টাকা; বিক্রয়মূল্য "
+                "২০০ + ৫০ = ২৫০ টাকা।"},
+]
+
+
+def _v29b_quiz_from_gemini(topic):
+    prompt = (
+        "বাংলাদেশ সরকারি চাকরির প্রিলিমিনারি পরীক্ষার ধরনে ঠিক ১টা "
+        "MCQ বানাও। বিষয়: %s। শুধু JSON দাও, অন্য কিছু নয়: "
+        "{\"topic\": \"...\", \"question\": \"...\", \"options\": "
+        "[\"ক\", \"খ\", \"গ\", \"ঘ\"], \"answer\": 0, \"explain\": \"...\"} "
+        "— answer হলো সঠিক option-এর নম্বর (0 থেকে 3), explain "
+        "সহজ বাংলায় ১-২ বাক্যে।" % (topic or "বাংলা ব্যাকরণ ও "
+                                     "সাধারণ জ্ঞান মিশিয়ে"))
+    obj = _v29b_parse_json_obj(_v29b_ask(prompt, quality=True))
+    if not obj:
+        return None
+    options = obj.get("options")
+    question = str(obj.get("question") or "").strip()
+    if not question or not isinstance(options, list) \
+            or len(options) != 4:
+        return None
+    try:
+        answer = int(obj.get("answer"))
+    except Exception:
+        return None
+    if not 0 <= answer <= 3:
+        return None
+    return {"topic": str(obj.get("topic") or topic or "সাধারণ")[:80],
+            "question": question[:500],
+            "options": [str(o)[:200] for o in options],
+            "answer": answer,
+            "explain": str(obj.get("explain") or "")[:500]}
+
+
+def v29b_study_quiz(data):
+    data = data if isinstance(data, dict) else {}
+    topic = str(data.get("topic") or "").strip()[:80]
+    quiz = None
+    source = "নিজের প্রশ্নভাণ্ডার"
+    if _v29b_key_set():
+        quiz = _v29b_quiz_from_gemini(topic)
+        if quiz:
+            source = "Gemini (ফ্রি)"
+    if quiz is None:
+        pool = _V29B_QUIZ_BANK
+        if topic:
+            matched = [q for q in pool if topic in q["topic"]
+                       or q["topic"] in topic]
+            if matched:
+                pool = matched
+        store = _v29b_study_load()
+        asked = {h.get("question") for h in store["quiz_history"]
+                 if isinstance(h, dict)}
+        fresh = [q for q in pool if q["question"] not in asked]
+        quiz = dict(_v29b_random.choice(fresh or pool))
+    store = _v29b_study_load()
+    store["quiz_pending"] = {
+        "topic": quiz["topic"], "question": quiz["question"],
+        "options": quiz["options"], "answer": quiz["answer"],
+        "explain": quiz["explain"], "source": source,
+        "ts": _v29b_time.time()}
+    _v29b_study_save(store)
+    letters = ["ক", "খ", "গ", "ঘ"]
+    lines = ["📝 প্রশ্ন ধরলাম বাবু (%s):" % quiz["topic"],
+             quiz["question"]]
+    lines += ["%s. %s" % (letters[i], opt)
+              for i, opt in enumerate(quiz["options"])]
+    lines.append("উত্তরটা শুধু অক্ষরে বলো গো — ক, খ, গ বা ঘ।")
+    if source != "Gemini (ফ্রি)":
+        lines.append("(Gemini key নেই/উত্তর পাইনি বলে নিজের ছোট "
+                     "প্রশ্নভাণ্ডার থেকে ধরলাম গো।)")
+    return {"ok": True, "topic": quiz["topic"],
+            "question": quiz["question"], "options": quiz["options"],
+            "source": source, "message": "\n".join(lines)}
+
+
+def _v29b_answer_index(value, options):
+    text = str(value or "").strip()
+    letters = {"ক": 0, "খ": 1, "গ": 2, "ঘ": 3,
+               "a": 0, "b": 1, "c": 2, "d": 3,
+               "১": 0, "২": 1, "৩": 2, "৪": 3,
+               "1": 0, "2": 1, "3": 2, "4": 3}
+    key = text.rstrip(".)।").strip().lower()
+    if key in letters:
+        return letters[key]
+    for i, opt in enumerate(options or []):
+        if text and text == str(opt).strip():
+            return i
+    return None
+
+
+def v29b_study_answer(data):
+    data = data if isinstance(data, dict) else {}
+    store = _v29b_study_load()
+    pending = store.get("quiz_pending")
+    if not isinstance(pending, dict) or not pending.get("question"):
+        return {"ok": False,
+                "error": "এখন কোনো প্রশ্ন ধরা নেই গো বাবু — আগে বলো: "
+                         "একটা প্রশ্ন ধরো।"}
+    idx = _v29b_answer_index(data.get("answer"), pending.get("options"))
+    if idx is None:
+        return {"ok": False, "need_answer": True,
+                "error": "উত্তরটা বুঝলাম না গো — শুধু ক, খ, গ বা ঘ "
+                         "বলো।"}
+    correct_idx = int(pending.get("answer") or 0)
+    is_correct = idx == correct_idx
+    letters = ["ক", "খ", "গ", "ঘ"]
+    store["quiz_history"].append({
+        "date": str(_v29b_today()), "topic": pending.get("topic", ""),
+        "question": pending.get("question", ""),
+        "given": idx, "correct_answer": correct_idx,
+        "is_correct": is_correct})
+    store.pop("quiz_pending", None)
+    _v29b_study_save(store)
+    history = store["quiz_history"]
+    total = len(history)
+    right = sum(1 for h in history if h.get("is_correct"))
+    if is_correct:
+        head = "✅ ঠিক উত্তর বাবু! মাশাআল্লাহ।"
+    else:
+        head = ("❌ হলো না গো বাবু — সঠিক উত্তর %s. %s। ভুলটা শিখে "
+                "নিলেই এটা আর ভুল হবে না, ইনশাআল্লাহ।"
+                % (letters[correct_idx],
+                   (pending.get("options") or [""] * 4)[correct_idx]))
+    message = head
+    if pending.get("explain"):
+        message += "\nকেন: " + str(pending["explain"])
+    message += ("\nএ পর্যন্ত প্রশ্নোত্তর: %sটার মধ্যে %sটা ঠিক।"
+                % (_v29b_bn(total), _v29b_bn(right)))
+    return {"ok": True, "is_correct": is_correct,
+            "correct_answer": correct_idx,
+            "correct_option": (pending.get("options")
+                               or [""] * 4)[correct_idx],
+            "explain": pending.get("explain", ""),
+            "score": {"total": total, "correct": right},
+            "message": message}
+
+
+# ==================================================== ৪. ভিডিও সাহায্য
+def _v29b_video_template(topic, style):
+    return "\n".join([
+        "🎬 ভিডিও স্ক্রিপ্টের কাঠামো — বিষয়: %s (ধরন: %s)" % (topic, style),
+        "",
+        "শিরোনাম প্রস্তাব: %s — শেষে যা হলো, কেউ ভাবেনি!" % topic,
+        "",
+        "হুক (প্রথম ৩ সেকেন্ড, বড় রঙিন ক্যাপশনসহ):",
+        "«%s — কিন্তু শেষটা শুনলে চোখে পানি আসবে…»" % topic,
+        "",
+        "দৃশ্য ১ (০–৮ সেকেন্ড): মুন্না বড় ফ্রেমে, মুখে বিস্ময়/কষ্ট।",
+        "  সংলাপ: «এটা কীভাবে হলো?»  ক্যাপশন: পুরো লাইনটাই বড় করে।",
+        "দৃশ্য ২ (৮–২৫ সেকেন্ড): ঘটনার শুরু — কে, কোথায়, কী সমস্যা।",
+        "  সংলাপে শুধু দরকারি তথ্য; প্রতিটা কাটে transition শব্দ।",
+        "দৃশ্য ৩ (২৫–৪৫ সেকেন্ড): মোড় — কঠিন সিদ্ধান্ত বা ত্যাগ।",
+        "  আবেগের জায়গায় ধীর সুর, ক্যাপশন বড় ও রঙিন।",
+        "দৃশ্য ৪ (৪৫–৬৫ সেকেন্ড): ফলাফল — ভালো কাজের প্রতিদান/শিক্ষা।",
+        "দৃশ্য ৫ (৬৫–৮০ সেকেন্ড): শেষ লাইন + দর্শকের জন্য প্রশ্ন।",
+        "",
+        "শেষ প্রশ্ন (কমেন্টের জন্য, সৎভাবে):",
+        "«তোমার জীবনে এমন ঘটনা ঘটেছে? কমেন্টে লিখো গো।»",
+        "",
+        "ট্যাগ প্রস্তাব: গল্প নগরী, বাংলা গল্প, অ্যানিমেটেড গল্প, "
+        "শিক্ষণীয় গল্প, %s" % topic,
+        "",
+        "(এটা template কাঠামো গো — Gemini key থাকলে পুরো সংলাপসহ "
+        "স্ক্রিপ্ট বানিয়ে দিতাম। কাঠামোটা ধরে নিজের মতো সাজিয়ে নাও।)",
+    ])
+
+
+def v29b_video_script(data):
+    data = data if isinstance(data, dict) else {}
+    topic = str(data.get("topic") or "").strip()[:200]
+    style = str(data.get("style") or "গল্প নগরী").strip()[:60] \
+        or "গল্প নগরী"
+    if not topic:
+        return {"ok": False,
+                "error": "কোন বিষয়ে ভিডিও স্ক্রিপ্ট বানাবো বলো গো — "
+                         "যেমন: ভিডিও স্ক্রিপ্ট বানাও: মায়ের দোয়া।"}
+    script, source = None, "template কাঠামো"
+    if _v29b_key_set():
+        prompt = (
+            "তুমি 'গল্প নগরী' পেজের স্ক্রিপ্ট লেখক। বিষয়: %s। ধরন: %s। "
+            "৬০–৯০ সেকেন্ডের অ্যানিমেটেড বাংলা গল্প-ভিডিওর পুরো "
+            "স্ক্রিপ্ট বাংলায় লেখো এই কাঠামোয়: ১) শিরোনাম প্রস্তাব "
+            "(সৎ, clickbait নয়), ২) হুক — প্রথম ৩ সেকেন্ডের লাইন, "
+            "৩) দৃশ্য অনুযায়ী ভাগ (প্রতিটা দৃশ্যে: কী দেখা যাবে, "
+            "সংলাপ/বর্ণনা, বড় রঙিন ক্যাপশনের লাইন), গল্পটা যেন "
+            "সম্পূর্ণ হয়, ৪) শেষে দর্শকের জন্য একটা প্রশ্ন, "
+            "৫) ট্যাগের তালিকা। নায়কের নাম মুন্না।"
+            % (topic, style))
+        script = _v29b_ask(prompt, quality=True)
+        if script:
+            source = "Gemini (ফ্রি)"
+    if not script:
+        script = _v29b_video_template(topic, style)
+    store = _v29b_load_json(_v29b_data() / "v29_video_scripts.json", {})
+    if not isinstance(store, dict):
+        store = {}
+    items = store.get("scripts") if isinstance(
+        store.get("scripts"), list) else []
+    entry = {"id": "script-" + _v29b_now_dt().strftime("%Y%m%d%H%M%S"),
+             "ts": _v29b_now(), "topic": topic, "style": style,
+             "source": source, "script": script}
+    items.append(entry)
+    store["scripts"] = items[-100:]
+    saved = _v29b_save_json(_v29b_data() / "v29_video_scripts.json",
+                            store)
+    _v29b_diary("ভিডিও স্ক্রিপ্ট বানানো হলো: %s" % topic[:80],
+                "উৎস: %s" % source)
+    return {"ok": True, "id": entry["id"], "topic": topic,
+            "style": style, "source": source, "script": script,
+            "saved": saved,
+            "message": script + ("\n\n(স্ক্রিপ্টটা সেভ করে রাখলাম গো — "
+                                 "পরে 'স্ক্রিপ্টের তালিকা' বললেই "
+                                 "দেখাবো।)" if saved else
+                                 "\n\n(স্ক্রিপ্টটা সেভ করতে পারলাম "
+                                 "না গো — কপি করে রেখো।)")}
+
+
+def v29b_video_scripts_list():
+    store = _v29b_load_json(_v29b_data() / "v29_video_scripts.json", {})
+    items = store.get("scripts") if isinstance(store, dict) \
+        and isinstance(store.get("scripts"), list) else []
+    items = [i for i in items if isinstance(i, dict)]
+    recent = list(reversed(items[-20:]))
+    if not recent:
+        message = ("এখনো কোনো ভিডিও স্ক্রিপ্ট সেভ করা নেই গো বাবু — "
+                   "বলো: ভিডিও স্ক্রিপ্ট বানাও: <বিষয়>।")
+    else:
+        lines = ["সেভ করা ভিডিও স্ক্রিপ্ট বাবু (%sটা):"
+                 % _v29b_bn(len(items))]
+        lines += ["• %s — %s (%s, %s)"
+                  % (i.get("topic", ""), i.get("style", ""),
+                     i.get("source", ""), i.get("ts", ""))
+                  for i in recent]
+        message = "\n".join(lines)
+    return {"ok": True, "items": recent, "count": len(items),
+            "message": message}
+
+
+# ==================================================== ৫. Telegram পুরো
+_V29B_TELEGRAM_COMMANDS = [
+    {"command": "পরের নামাজ কখন", "does": "পরের ওয়াক্ত ও বাকি সময়"},
+    {"command": "নামাজের কথা মনে করিয়ে দিও",
+     "does": "নামাজের আগে মনে করানো চালু"},
+    {"command": "খরচ ৫০ টাকা চা", "does": "খরচ খাতায় লেখা"},
+    {"command": "এই মাসের খরচ", "does": "মাসের খরচের হিসাব"},
+    {"command": "পড়া শেষ ৫০ মিনিট বাংলা", "does": "পড়ার হিসাব লেখা"},
+    {"command": "আজকের পড়ার হিসাব", "does": "আজ মোট কত পড়লে"},
+    {"command": "একটা প্রশ্ন ধরো", "does": "১টা MCQ, উত্তর ক/খ/গ/ঘ"},
+    {"command": "ভিডিও স্ক্রিপ্ট বানাও: <বিষয়>",
+     "does": "গল্প নগরী ধরনে স্ক্রিপ্ট"},
+    {"command": "গল্প শোনাও", "does": "ছোট বাংলা গল্প (লেখায়)"},
+    {"command": "মিষ্টি গলায় বলো", "does": "গলার ইমোশন বদলানো"},
+    {"command": "টাইপিং গতি কত", "does": "সেরা WPM (বাংলা+ইংরেজি)"},
+    {"command": "পর্দা দেখো", "does": "অনুমতি চেয়ে পর্দা বোঝানো "
+                                      "(PC চালু থাকতে হবে)"},
+    {"command": "Downloads গোছাও",
+     "does": "আগে পরিকল্পনা, 'হ্যাঁ গোছাও' বললে সরানো"},
+    {"command": "টেলিগ্রাম কমান্ড দেখাও", "does": "এই তালিকাটাই"},
+    {"command": "সাধারণ কথা/প্রশ্ন",
+     "does": "চ্যাটের সব সাধারণ উত্তরই Telegram-এও চলবে"},
+]
+
+
+def v29b_telegram_status_full():
+    """বিদ্যমান v21_telegram_status() + কোন কমান্ড চলবে তার তালিকা।
+    নতুন token পথ নয়; token/chat id-র মান কখনো ফেরত যায় না।"""
+    status = None
+    fn = _v29b_g("v21_telegram_status")
+    if callable(fn):
+        try:
+            got = fn()
+            if isinstance(got, dict):
+                status = got
+        except Exception:
+            status = None
+    if status is None:
+        cfg = _v29b_cfg()
+        configured = bool(str(cfg.get("telegram_bot_token") or "")
+                          .strip()
+                          and str(cfg.get("telegram_chat_id") or "")
+                          .strip())
+        status = {"ok": configured, "configured": configured,
+                  "enabled": bool(cfg.get("telegram_enabled")),
+                  "running": False,
+                  "chat_id_set": bool(
+                      str(cfg.get("telegram_chat_id") or "").strip()),
+                  "message": "Telegram-এর অবস্থা বিদ্যমান ব্যবস্থা "
+                             "থেকে পেলাম না গো — config দেখে বললাম।"}
+    lines = ["📱 Telegram পুরো অবস্থা বাবু:",
+             "• বসানো: %s" % ("হ্যাঁ" if status.get("configured")
+                               else "না"),
+             "• চালু করা: %s" % ("হ্যাঁ" if status.get("enabled")
+                                  else "না"),
+             "• এখন শুনছি (poll চলছে): %s"
+             % ("হ্যাঁ" if status.get("running") else "না"),
+             str(status.get("message") or ""),
+             "",
+             "Telegram থেকে যেসব কমান্ড চলবে (শুধু তোমার নিজের "
+             "chat থেকে, PC-তে Sokhi চালু থাকলে):"]
+    lines += ["• %s — %s" % (c["command"], c["does"])
+              for c in _V29B_TELEGRAM_COMMANDS]
+    lines += ["",
+              "নিরাপত্তা: token আমি কখনো দেখাই না গো; token/chat id "
+              "বসানো-বদলানো শুধু সেটিংসে। ধ্বংসাত্মক কমান্ডে "
+              "বিদ্যমান অনুমতি-gate আগের মতোই থাকবে।"]
+    if not status.get("configured"):
+        lines.append("চালু করতে: সেটিংসে BotFather থেকে পাওয়া bot "
+                     "token আর নিজের chat id বসিয়ে Telegram চালু "
+                     "করো — চ্যাটে token পাঠাবে না গো।")
+    return {"ok": True,
+            "configured": bool(status.get("configured")),
+            "enabled": bool(status.get("enabled")),
+            "running": bool(status.get("running")),
+            "chat_id_set": bool(status.get("chat_id_set")),
+            "commands": _V29B_TELEGRAM_COMMANDS,
+            "message": _v29b_sanitize("\n".join(lines))}
+
+
+# ==================================================== ৬. নামাজ মনে করানো
+_V29B_PRAYERS = [("Fajr", "ফজর"), ("Dhuhr", "যোহর"), ("Asr", "আসর"),
+                 ("Maghrib", "মাগরিব"), ("Isha", "এশা")]
+
+
+def _v29b_prayer_timings():
+    """(timings dict|None, উৎসের নোট) — বিদ্যমান _v2_prayer_fetch।"""
+    fn = _v29b_g("_v2_prayer_fetch")
+    if callable(fn):
+        try:
+            result = fn()
+            if isinstance(result, (tuple, list)) and result:
+                timings = result[0]
+                note = str(result[1]) if len(result) > 1 else ""
+                if isinstance(timings, dict) and timings:
+                    return timings, note
+                return None, note
+        except Exception:
+            pass
+    return None, ""
+
+
+def _v29b_prayer_list():
+    """[{'key','name','hour','minute','when'}] আজকের পাঁচ ওয়াক্ত,
+    সময় অনুযায়ী; timings না পেলে ([], নোট)।"""
+    timings, note = _v29b_prayer_timings()
+    if not timings:
+        return [], note
+    today = _v29b_today()
+    out = []
+    for key, name in _V29B_PRAYERS:
+        m = _v29b_re.search(r"(\d{1,2}):(\d{2})",
+                            str(timings.get(key) or ""))
+        if not m:
+            continue
+        hour, minute = int(m.group(1)), int(m.group(2))
+        when = _v29b_dt.datetime.combine(
+            today, _v29b_dt.time(hour, minute))
+        out.append({"key": key, "name": name, "hour": hour,
+                    "minute": minute, "when": when})
+    out.sort(key=lambda p: p["when"])
+    return out, note
+
+
+def _v29b_prayer_settings():
+    cfg = _v29b_cfg()
+    try:
+        minutes = int(cfg.get("prayer_reminder_minutes_before", 10))
+    except Exception:
+        minutes = 10
+    return {"enabled": bool(cfg.get("prayer_reminder_enabled", False)),
+            "minutes_before": max(0, min(60, minutes))}
+
+
+def v29b_prayer_next():
+    prayers, note = _v29b_prayer_list()
+    settings = _v29b_prayer_settings()
+    if not prayers:
+        fallback = ""
+        fn = _v29b_g("v2_prayer_times")
+        if callable(fn):
+            try:
+                fallback = str(fn() or "")
+            except Exception:
+                fallback = ""
+        return {"ok": False, "settings": settings,
+                "error": "নামাজের সময়টা এখন আনতে পারলাম না গো — "
+                         "ইন্টারনেটটা দেখো, সেভ করা সময়ও পেলাম না।",
+                "message": fallback or
+                "নামাজের সময়টা এখন আনতে পারলাম না গো — ইন্টারনেটটা "
+                "দেখো।"}
+    now = _v29b_now_dt()
+    nxt, tomorrow = None, False
+    for prayer in prayers:
+        if prayer["when"] > now:
+            nxt = prayer
+            break
+    if nxt is None:
+        nxt = dict(prayers[0])
+        nxt["when"] = nxt["when"] + _v29b_dt.timedelta(days=1)
+        tomorrow = True
+    left = int(round((nxt["when"] - now).total_seconds() / 60.0))
+    if left >= 60:
+        left_text = "%s ঘণ্টা %s মিনিট" % (_v29b_bn(left // 60),
+                                           _v29b_bn(left % 60))
+    else:
+        left_text = "%s মিনিট" % _v29b_bn(left)
+    clock = _v29b_clock_bn(nxt["hour"], nxt["minute"])
+    message = ("বাবু, পরের নামাজ %s — %s%s। এখন থেকে %s বাকি গো।"
+               % (nxt["name"], clock,
+                  " (কালকের, আজকের সময় ধরে আনুমানিক)" if tomorrow
+                  else "", left_text))
+    if note:
+        message += "\n(%s)" % note
+    return {"ok": True, "name": nxt["name"], "key": nxt["key"],
+            "time": "%02d:%02d" % (nxt["hour"], nxt["minute"]),
+            "time_bn": clock, "minutes_left": left,
+            "tomorrow": tomorrow, "settings": settings,
+            "when_date": str(nxt["when"].date()),
+            "times": [{"name": p["name"],
+                       "time": "%02d:%02d" % (p["hour"], p["minute"]),
+                       "time_bn": _v29b_clock_bn(p["hour"],
+                                                 p["minute"])}
+                      for p in prayers],
+            "message": message}
+
+
+def v29b_prayer_reminder_set(data):
+    data = data if isinstance(data, dict) else {}
+    cfg = _v29b_cfg()
+    if "enabled" in data:
+        cfg["prayer_reminder_enabled"] = _v29b_truthy(data.get("enabled"))
+    if "minutes_before" in data:
+        minutes = _v29b_num(data.get("minutes_before"))
+        if minutes is None or minutes < 0 or minutes > 60:
+            return {"ok": False,
+                    "error": "কত মিনিট আগে মনে করিয়ে দেবো সেটা "
+                             "০–৬০-এর মধ্যে বলো গো।"}
+        cfg["prayer_reminder_minutes_before"] = int(minutes)
+    if not _v29b_save_cfg(cfg):
+        return {"ok": False,
+                "error": "নামাজের মনে-করানোর সেটিং সেভ করতে "
+                         "পারলাম না গো।"}
+    settings = _v29b_prayer_settings()
+    if settings["enabled"]:
+        message = ("ঠিক আছে বাবু, প্রতিটা ওয়াক্তের %s মিনিট আগে "
+                   "মনে করিয়ে দেবো গো, ইনশাআল্লাহ। (Sokhi চালু "
+                   "থাকলে toast আসবে।)"
+                   % _v29b_bn(settings["minutes_before"]))
+    else:
+        message = "নামাজের মনে করানো বন্ধ করে দিলাম গো বাবু।"
+    return {"ok": True, "settings": settings, "message": message}
+
+
+def v29b_prayer_check():
+    """সময় হলে এক ওয়াক্তে একবার toast + ডায়েরি। frontend/scheduler
+    মাঝে মাঝে ডাকলে তবেই চলবে — সেটা উত্তরে স্পষ্ট থাকে।"""
+    settings = _v29b_prayer_settings()
+    if not settings["enabled"]:
+        return {"ok": True, "reminded": False, "settings": settings,
+                "message": "নামাজের মনে করানো বন্ধ আছে গো বাবু — "
+                           "চালু করতে বলো: নামাজের কথা মনে করিয়ে "
+                           "দিও।"}
+    nxt = v29b_prayer_next()
+    if not nxt.get("ok"):
+        return {"ok": False, "reminded": False, "settings": settings,
+                "error": nxt.get("error", "নামাজের সময় পেলাম না গো।")}
+    left = nxt["minutes_left"]
+    if left > settings["minutes_before"]:
+        return {"ok": True, "reminded": False, "settings": settings,
+                "next": nxt["name"], "minutes_left": left,
+                "message": "এখনো সময় হয়নি গো — %s-এর %s মিনিট "
+                           "বাকি।" % (nxt["name"], _v29b_bn(left))}
+    state = _v29b_state()
+    marker = "%s-%s" % (nxt.get("when_date") or _v29b_today(),
+                        nxt["key"])
+    if state.get("prayer_last_reminded") == marker:
+        return {"ok": True, "reminded": False, "settings": settings,
+                "next": nxt["name"], "minutes_left": left,
+                "message": "%s-এর কথা এই ওয়াক্তে একবার মনে করিয়ে "
+                           "দিয়েছি গো বাবু।" % nxt["name"]}
+    if left <= 0:
+        text = ("বাবু, %s-এর সময় হয়ে গেছে গো (%s) — নামাজটা পড়ে "
+                "নাও, আমি অপেক্ষা করছি।"
+                % (nxt["name"], nxt["time_bn"]))
+    else:
+        text = ("বাবু, %s-এর আর মাত্র %s মিনিট বাকি গো (%s) — "
+                "ওজু করে তৈরি হয়ে নাও।"
+                % (nxt["name"], _v29b_bn(left), nxt["time_bn"]))
+    toasted = _v29b_toast("নামাজের সময় — %s" % nxt["name"], text)
+    state["prayer_last_reminded"] = marker
+    _v29b_state_save(state)
+    _v29b_diary("নামাজ মনে করানো: %s" % nxt["name"],
+                "%s মিনিট বাকি থাকতে" % _v29b_bn(max(left, 0)))
+    return {"ok": True, "reminded": True, "toast": toasted,
+            "settings": settings, "next": nxt["name"],
+            "minutes_left": left, "message": text}
+
+
+# ==================================================== ৭. খরচের হিসাব
+_V29B_EXPENSE_CATEGORIES = (
+    ("খাবার ও বাজার", ("খাবার", "বাজার", "চাল", "মাছ", "মাংস", "সবজি",
+                       "হোটেল", "নাস্তা", "চা", "দুধ", "ডিম", "ভাত")),
+    ("যাতায়াত", ("রিকশা", "বাস", "ভাড়া", "সিএনজি", "অটো", "ট্রেন",
+                  "যাতায়াত", "তেল", "নৌকা")),
+    ("মোবাইল ও ইন্টারনেট", ("মোবাইল", "রিচার্জ", "ইন্টারনেট", "ওয়াইফাই",
+                            "wifi", "সিম", "ডাটা")),
+    ("পড়া ও বই", ("বই", "খাতা", "কলম", "পরীক্ষা", "আবেদন", "ফি",
+                   "কোর্স", "পড়া", "ফটোকপি")),
+    ("চিকিৎসা", ("ওষুধ", "ডাক্তার", "চিকিৎসা", "হাসপাতাল")),
+    ("বাসা ও বিল", ("বাসা", "বিদ্যুৎ", "বিল", "গ্যাস", "পানি")),
+)
+
+
+def _v29b_expense_category(item):
+    text = str(item or "").lower()
+    for name, keys in _V29B_EXPENSE_CATEGORIES:
+        if any(k in text for k in keys):
+            return name
+    return "অন্যান্য"
+
+
+def _v29b_expenses_path():
+    path = _v29b_g("EXPENSES_FILE")
+    if path is not None:
+        try:
+            return _V29BPath(str(path))
+        except Exception:
+            pass
+    return _v29b_data() / "expenses.json"
+
+
+def _v29b_expenses_load():
+    items = _v29b_load_json(_v29b_expenses_path(), [])
+    if not isinstance(items, list):
+        return []
+    return [i for i in items if isinstance(i, dict)]
+
+
+def v29b_expense_add(data):
+    """বিদ্যমান format বজায়: খরচ = {date,item,amount} (type নেই),
+    আয় = একই + type:"income"।"""
+    data = data if isinstance(data, dict) else {}
+    amount = _v29b_num(data.get("amount"))
+    if amount is None or amount <= 0 or amount > 10000000:
+        return {"ok": False,
+                "error": "খরচের পরিমাণটা বুঝলাম না গো — এভাবে বলো: "
+                         "খরচ ৫০ টাকা চা।"}
+    item = str(data.get("item") or "").strip(" \t।.,—-:")[:120] \
+        or "সাধারণ খরচ"
+    raw_type = str(data.get("type") or "").strip()
+    is_income = raw_type.lower() in ("income", "আয়")
+    category = ""
+    if raw_type and not is_income \
+            and raw_type.lower() not in ("expense", "খরচ"):
+        category = raw_type[:40]   # type-এ খাত দিলে আলাদা field-এ
+    entry = {"date": str(_v29b_today()), "item": item,
+             "amount": _v29b_money(amount)}
+    if is_income:
+        entry["type"] = "income"
+    if category:
+        entry["category"] = category
+    items = _v29b_expenses_load()
+    items.append(entry)
+    if not _v29b_save_json(_v29b_expenses_path(), items[-2000:]):
+        return {"ok": False,
+                "error": "খরচটা খাতায় লিখতে পারলাম না গো।"}
+    month = v29b_expense_month({})
+    label = "আয়" if is_income else "খরচ"
+    return {"ok": True, "entry": entry,
+            "month_expense": month["total_expense"],
+            "month_income": month["total_income"],
+            "message": "লিখে রাখলাম বাবু: %s — %s টাকা (%s)। এ মাসে "
+                       "মোট খরচ %s টাকা, আয় %s টাকা গো।"
+                       % (item, _v29b_bn(entry["amount"]), label,
+                          _v29b_bn(month["total_expense"]),
+                          _v29b_bn(month["total_income"]))}
+
+
+def _v29b_expense_report(entries, label):
+    total_expense = total_income = 0.0
+    by_category = {}
+    for entry in entries:
+        try:
+            amount = float(entry.get("amount") or 0)
+        except Exception:
+            continue
+        if str(entry.get("type") or "").lower() == "income":
+            total_income += amount
+        else:
+            total_expense += amount
+            cat = str(entry.get("category") or "") \
+                or _v29b_expense_category(entry.get("item"))
+            by_category[cat] = by_category.get(cat, 0.0) + amount
+    by_category = {k: _v29b_money(v) for k, v in by_category.items()}
+    if not entries:
+        message = ("%s কোনো খরচ লেখা নেই গো বাবু। 'খরচ ৫০ টাকা "
+                   "রিকশা' — এভাবে বললেই লিখে রাখবো।" % label)
+    else:
+        lines = ["🧾 %s হিসাব বাবু:" % label,
+                 "মোট খরচ: %s টাকা · আয়: %s টাকা · বাকি: %s টাকা"
+                 % (_v29b_bn(_v29b_money(total_expense)),
+                    _v29b_bn(_v29b_money(total_income)),
+                    _v29b_bn(_v29b_money(total_income - total_expense)))]
+        if by_category:
+            lines.append("খাত অনুযায়ী খরচ:")
+            lines += ["• %s: %s টাকা" % (k, _v29b_bn(v))
+                      for k, v in sorted(by_category.items(),
+                                         key=lambda kv: -kv[1])]
+        lines.append("তালিকা:")
+        for entry in entries[-30:]:
+            mark = "আয়" if str(entry.get("type") or "").lower() \
+                == "income" else "খরচ"
+            lines.append("• %s — %s: %s টাকা (%s)"
+                         % (_v29b_bn(entry.get("date", "")),
+                            entry.get("item", "সাধারণ খরচ"),
+                            _v29b_bn(_v29b_money(
+                                float(entry.get("amount") or 0))),
+                            mark))
+        if len(entries) > 30:
+            lines.append("…আরও %sটা পুরোনো entry আছে গো।"
+                         % _v29b_bn(len(entries) - 30))
+        message = "\n".join(lines)
+    return {"ok": True,
+            "total_expense": _v29b_money(total_expense),
+            "total_income": _v29b_money(total_income),
+            "balance": _v29b_money(total_income - total_expense),
+            "by_category": by_category, "items": entries[-100:],
+            "count": len(entries), "message": message}
+
+
+def v29b_expense_month(data):
+    data = data if isinstance(data, dict) else {}
+    month = str(data.get("month") or "").translate(
+        _V29B_BN_DIGITS).strip()
+    if not _v29b_re.fullmatch(r"\d{4}-\d{2}", month):
+        month = _v29b_today().strftime("%Y-%m")
+    entries = [e for e in _v29b_expenses_load()
+               if str(e.get("date", "")).startswith(month)]
+    report = _v29b_expense_report(entries, "এ মাসের (%s)"
+                                   % _v29b_bn(month))
+    report["month"] = month
+    return report
+
+
+def v29b_expense_today():
+    today = str(_v29b_today())
+    entries = [e for e in _v29b_expenses_load()
+               if str(e.get("date", "")) == today]
+    report = _v29b_expense_report(entries, "আজকের খরচের")
+    report["date"] = today
+    return report
+
+
+# ==================================================== ৮. ছবি/কাগজ পড়া
+def v29b_circular_read(data):
+    """সার্কুলার/কাগজের ছবি (data-url) Gemini vision দিয়ে পড়া।
+    শেষ তারিখ পেলে reminder-এর প্রস্তাব; add_reminder:true বললেই
+    reminders_api দিয়ে যোগ (ওটা daily নিয়ম — সেটা স্পষ্ট বলা হয়)।"""
+    data = data if isinstance(data, dict) else {}
+    image = str(data.get("image") or "").strip()
+    if not image:
+        return {"ok": False,
+                "error": "কোন ছবিটা পড়বো গো বাবু — সার্কুলারের "
+                         "ছবিটা পাঠাও।"}
+    if not _v29b_re.match(r"data:image/(png|jpe?g|webp);base64,",
+                          image, _v29b_re.I):
+        return {"ok": False,
+                "error": "ছবিটা ঠিক আকারে পেলাম না গো — PNG/JPG/WEBP "
+                         "ছবি পাঠাও।"}
+    if len(image) > 8_000_000:
+        return {"ok": False,
+                "error": "ছবিটা অনেক বড় গো বাবু — ছোট করে বা "
+                         "স্ক্রিনশট নিয়ে পাঠাও।"}
+    if not _v29b_key_set():
+        return {"ok": False,
+                "error": "ছবি পড়তে ফ্রি Gemini key লাগবে গো — "
+                         "সেটিংসে key বসানো নেই। key বসিয়ে আবার "
+                         "ছবিটা পাঠাও।"}
+    prompt = (
+        "এই ছবিটা একটা নিয়োগ সার্কুলার বা দরকারি কাগজ হতে পারে। "
+        "পড়ে শুধু JSON দাও, অন্য কিছু নয়: {\"title\": \"শিরোনাম\", "
+        "\"organization\": \"প্রতিষ্ঠান\", \"summary\": \"সহজ বাংলায় "
+        "৩-৫ বাক্যে সারাংশ\", \"deadline\": \"আবেদনের শেষ তারিখ "
+        "YYYY-MM-DD আকারে, না থাকলে ফাঁকা\", \"posts\": \"পদের নাম ও "
+        "সংখ্যা\", \"fee\": \"আবেদন ফি\", \"eligibility\": \"যোগ্যতা/জেলার "
+        "শর্ত\"}। ছবিতে যা নেই তা বানাবে না — ফাঁকা রাখবে।")
+    answer = _v29b_ask(prompt, image=image, quality=True)
+    if not answer:
+        return {"ok": False,
+                "error": "ছবিটা পড়তে পারলাম না গো বাবু (Gemini "
+                         "উত্তর দেয়নি — ফ্রি লিমিট/ইন্টারনেট হতে "
+                         "পারে)। পরিষ্কার ছবি দিয়ে আবার চেষ্টা করো।"}
+    obj = _v29b_parse_json_obj(answer) or {}
+    record = {
+        "id": "circular-" + _v29b_now_dt().strftime("%Y%m%d%H%M%S"),
+        "ts": _v29b_now(),
+        "title": str(obj.get("title") or "")[:200],
+        "organization": str(obj.get("organization") or "")[:200],
+        "summary": str(obj.get("summary") or answer)[:1500],
+        "deadline": str(obj.get("deadline") or "")[:10],
+        "posts": str(obj.get("posts") or "")[:300],
+        "fee": str(obj.get("fee") or "")[:120],
+        "eligibility": str(obj.get("eligibility") or "")[:300],
+    }
+    deadline_date = None
+    if _v29b_re.fullmatch(r"\d{4}-\d{2}-\d{2}", record["deadline"]):
+        try:
+            deadline_date = _v29b_dt.date.fromisoformat(
+                record["deadline"])
+        except Exception:
+            deadline_date = None
+    if deadline_date is None:
+        record["deadline"] = ""
+    store = _v29b_load_json(_v29b_data() / "v29_circulars.json", {})
+    if not isinstance(store, dict):
+        store = {}
+    items = store.get("circulars") if isinstance(
+        store.get("circulars"), list) else []
+    items.append(record)
+    store["circulars"] = items[-100:]
+    saved = _v29b_save_json(_v29b_data() / "v29_circulars.json", store)
+
+    lines = ["📄 কাগজটা পড়লাম বাবু:"]
+    if record["title"]:
+        lines.append("শিরোনাম: " + record["title"])
+    if record["organization"]:
+        lines.append("প্রতিষ্ঠান: " + record["organization"])
+    lines.append(record["summary"])
+    if record["posts"]:
+        lines.append("পদ: " + record["posts"])
+    if record["fee"]:
+        lines.append("ফি: " + record["fee"])
+    if record["eligibility"]:
+        lines.append("যোগ্যতা/শর্ত: " + record["eligibility"])
+    proposal, reminder_added = None, None
+    days_left = None
+    if deadline_date is not None:
+        days_left = (deadline_date - _v29b_today()).days
+        lines.append("⏰ আবেদনের শেষ তারিখ: %s (আর %s দিন বাকি)"
+                     % (_v29b_bn(record["deadline"]),
+                        _v29b_bn(days_left)) if days_left >= 0 else
+                     "⏰ আবেদনের শেষ তারিখ ছিল: %s (পেরিয়ে গেছে গো)"
+                     % _v29b_bn(record["deadline"]))
+        if days_left >= 0:
+            text = ("সার্কুলারের শেষ তারিখ %s: %s"
+                    % (record["deadline"],
+                       record["title"] or "সার্কুলার"))[:200]
+            proposal = {
+                "text": text, "suggested_time": "09:00",
+                "note": "বিদ্যমান reminder ব্যবস্থা daily নিয়মের — "
+                        "যোগ করলে প্রতিদিন সকাল ৯টায় মনে করিয়ে "
+                        "দেবে, শেষ তারিখ পেরোলে নিজে মুছে দিতে হবে।"}
+            if _v29b_truthy(data.get("add_reminder")):
+                fn = _v29b_g("reminders_api")
+                if callable(fn):
+                    try:
+                        got = fn({"action": "add", "text": text,
+                                  "time": str(data.get(
+                                      "reminder_time") or "09:00"),
+                                  "days": "daily"})
+                        reminder_added = bool(
+                            isinstance(got, dict) and got.get("ok"))
+                        if not reminder_added and isinstance(got, dict):
+                            proposal["error"] = str(
+                                got.get("error") or "")[:200]
+                    except Exception:
+                        reminder_added = False
+                else:
+                    reminder_added = False
+                    proposal["error"] = ("reminder ব্যবস্থাটা "
+                                         "(reminders_api) পেলাম না গো।")
+            if reminder_added:
+                lines.append("রিমাইন্ডার যোগ করে দিলাম গো — "
+                             "প্রতিদিন সকাল ৯টায় মনে করিয়ে দেবো; "
+                             "শেষ তারিখ পেরোলে মুছে দিও।")
+            elif proposal:
+                lines.append("চাইলে শেষ তারিখের রিমাইন্ডার যোগ করে "
+                             "দিতে পারি গো (প্রতিদিন সকাল ৯টায় "
+                             "মনে করাবে) — অনুমতি দিলে যোগ করবো।")
+    lines.append("সতর্কতা: ছবি থেকে পড়া তথ্য — ফি দেওয়ার আগে "
+                 "অফিসিয়াল নোটিশে তারিখ/যোগ্যতা মিলিয়ে নিও গো।")
+    _v29b_diary("সার্কুলার/কাগজের ছবি পড়া হলো: %s"
+                % (record["title"] or "শিরোনামহীন")[:80],
+                "শেষ তারিখ: %s" % (record["deadline"] or "পাওয়া যায়নি"))
+    return {"ok": True, "record": record, "saved": saved,
+            "deadline": record["deadline"], "days_left": days_left,
+            "reminder_proposal": proposal,
+            "reminder_added": reminder_added,
+            "message": "\n".join(lines)}
+
+
+# ==================================================== ৯. টাইপিং
+def v29b_typing_best():
+    fn = _v29b_g("v2_typing_best")
+    best_bn = best_en = None
+    if callable(fn):
+        for lang in ("bn", "en"):
+            try:
+                row = fn(lang)
+            except Exception:
+                row = None
+            if isinstance(row, dict) and row:
+                clean = {"lang": lang,
+                         "wpm": row.get("wpm"),
+                         "accuracy": row.get("accuracy"),
+                         "ts": row.get("ts", "")}
+                if lang == "bn":
+                    best_bn = clean
+                else:
+                    best_en = clean
+    if best_bn or best_en:
+        parts = []
+        if best_bn:
+            parts.append("বাংলায় সেরা %s WPM (সঠিক %s%%)"
+                         % (_v29b_bn(best_bn["wpm"]),
+                            _v29b_bn(best_bn["accuracy"])))
+        if best_en:
+            parts.append("ইংরেজিতে সেরা %s WPM (সঠিক %s%%)"
+                         % (_v29b_bn(best_en["wpm"]),
+                            _v29b_bn(best_en["accuracy"])))
+        message = ("বাবু, তোমার টাইপিং গতি: %s। আবার মাপতে /typing "
+                   "পেজটা খোলো গো।" % ", ".join(parts))
+    else:
+        message = ("এখনো টাইপিং পরীক্ষার ফল সেভ করা নেই গো বাবু — "
+                   "/typing পেজে ৬০ সেকেন্ডের পরীক্ষাটা দিলেই গতি "
+                   "মেপে রাখবো।")
+    return {"ok": True, "bn": best_bn, "en": best_en,
+            "link": "/typing", "message": message}
+
+
+def v29b_typing_link():
+    return {"ok": True, "link": "/typing",
+            "message": "টাইপিং পরীক্ষার পেজ: /typing — ৬০ সেকেন্ডের "
+                       "পরীক্ষা, বাংলা আর ইংরেজি দুটোই আছে গো বাবু।"}
+
+
+# ==================================================== ১০. ঘুম/রুটিন যত্ন
+def _v29b_routine_settings():
+    cfg = _v29b_cfg()
+    return {"enabled": bool(cfg.get("routine_care_enabled", False)),
+            "sleep_time": str(cfg.get("routine_sleep_time")
+                              or "23:00"),
+            "wake_time": str(cfg.get("routine_wake_time") or "05:00")}
+
+
+def v29b_routine_set(data):
+    data = data if isinstance(data, dict) else {}
+    cfg = _v29b_cfg()
+    for field, key in (("sleep_time", "routine_sleep_time"),
+                       ("wake_time", "routine_wake_time")):
+        if field in data and str(data.get(field) or "").strip():
+            parsed = _v29b_hhmm(data.get(field))
+            if parsed is None:
+                return {"ok": False,
+                        "error": "সময়টা ঠিক আকারে দাও গো — যেমন "
+                                 "রাত ১১টা হলে 23:00, ভোর ৫টা হলে "
+                                 "05:00।"}
+            cfg[key] = "%02d:%02d" % parsed
+    if "enabled" in data:
+        cfg["routine_care_enabled"] = _v29b_truthy(data.get("enabled"))
+    elif "sleep_time" in data or "wake_time" in data:
+        cfg["routine_care_enabled"] = True
+    if not _v29b_save_cfg(cfg):
+        return {"ok": False,
+                "error": "রুটিনের সেটিং সেভ করতে পারলাম না গো।"}
+    settings = _v29b_routine_settings()
+    sleep = _v29b_hhmm(settings["sleep_time"]) or (23, 0)
+    wake = _v29b_hhmm(settings["wake_time"]) or (5, 0)
+    if settings["enabled"]:
+        message = ("ঠিক আছে বাবু — %s-এ ঘুমাতে আর %s-এ উঠতে মনে "
+                   "করিয়ে দেবো গো, ইনশাআল্লাহ। রাত জাগলে মিষ্টি "
+                   "করে শাসনও করবো, রাগ করো না যেন।"
+                   % (_v29b_clock_bn(*sleep), _v29b_clock_bn(*wake)))
+    else:
+        message = "ঘুম/রুটিনের মনে করানো বন্ধ করে দিলাম গো বাবু।"
+    return {"ok": True, "settings": settings, "message": message}
+
+
+def v29b_routine_check():
+    """রাত জাগার সময় হলে মিষ্টি শাসন (এক রাতে সর্বোচ্চ ৩ বার,
+    অন্তত ১ ঘণ্টা ব্যবধানে), সকালে একবার ডাক। frontend/scheduler
+    মাঝে মাঝে ডাকলে তবেই চলবে।"""
+    settings = _v29b_routine_settings()
+    if not settings["enabled"]:
+        return {"ok": True, "reminded": False, "settings": settings,
+                "message": "ঘুম/রুটিনের যত্ন বন্ধ আছে গো বাবু — "
+                           "চালু করতে বলো: রাত ১১টায় ঘুমাতে মনে "
+                           "করিয়ে দিও।"}
+    sleep = _v29b_hhmm(settings["sleep_time"]) or (23, 0)
+    wake = _v29b_hhmm(settings["wake_time"]) or (5, 0)
+    now = _v29b_now_dt()
+    now_min = now.hour * 60 + now.minute
+    sleep_min = sleep[0] * 60 + sleep[1]
+    wake_min = wake[0] * 60 + wake[1]
+    if sleep_min <= wake_min:
+        in_sleep = sleep_min <= now_min < wake_min
+    else:  # মাঝরাত পেরোনো ঘুমের সময় (সাধারণ ক্ষেত্র)
+        in_sleep = now_min >= sleep_min or now_min < wake_min
+    state = _v29b_state()
+    # রাতের চাবি: মাঝরাতের পরের অংশ আগের রাতেরই ধরা হয়
+    night_date = now.date()
+    if now_min < wake_min and sleep_min > wake_min:
+        night_date = night_date - _v29b_dt.timedelta(days=1)
+    night_key = str(night_date)
+
+    if in_sleep:
+        record = state.get("routine_night") or {}
+        if record.get("night") != night_key:
+            record = {"night": night_key, "count": 0, "last_ts": 0}
+        if record["count"] >= 3:
+            return {"ok": True, "reminded": False,
+                    "in_sleep_window": True, "settings": settings,
+                    "message": "আজ রাতে তিনবার বলেছি গো বাবু — আর "
+                               "বকবো না, শুধু বলি: ঘুমিয়ে পড়ো।"}
+        if _v29b_time.time() - float(record.get("last_ts") or 0) < 3600 \
+                and record["count"] > 0:
+            return {"ok": True, "reminded": False,
+                    "in_sleep_window": True, "settings": settings,
+                    "message": "একটু আগেই বললাম গো বাবু — ঘুমানোর "
+                               "সময় পেরিয়ে গেছে, ফোনটা রেখে শুয়ে "
+                               "পড়ো।"}
+        record["count"] += 1
+        record["last_ts"] = _v29b_time.time()
+        state["routine_night"] = record
+        _v29b_state_save(state)
+        text = ("এই ফাত্রা লোক, এখনো জেগে আছো? %s-এ ঘুমানোর কথা "
+                "ছিল গো — শরীরটা তোমারই, কাল সকালে পড়া আছে। "
+                "ফোন রেখে ঘুমিয়ে পড়ো বাবু, আমি রাগ করে নেই, "
+                "যত্ন করেই বলছি।" % _v29b_clock_bn(*sleep))
+        toasted = _v29b_toast("ঘুমানোর সময় হয়ে গেছে", text)
+        _v29b_diary("রাত জাগায় মিষ্টি শাসন (%s বার)"
+                    % _v29b_bn(record["count"]), night_key)
+        return {"ok": True, "reminded": True, "toast": toasted,
+                "in_sleep_window": True, "settings": settings,
+                "message": text}
+
+    # সকালের ডাক: ওঠার সময়ের ৩০ মিনিটের মধ্যে, দিনে একবার
+    if wake_min <= now_min < wake_min + 30:
+        if state.get("routine_morning") == str(now.date()):
+            return {"ok": True, "reminded": False,
+                    "in_sleep_window": False, "settings": settings,
+                    "message": "সকালের ডাক আজ দিয়েছি গো বাবু — "
+                               "উঠে পড়েছো তো?"}
+        state["routine_morning"] = str(now.date())
+        _v29b_state_save(state)
+        text = ("আসসালামু আলাইকুম বাবু, সকাল হয়েছে গো — %s বাজে। "
+                "উঠে ওজু করে ফজরটা পড়ে নাও, তারপর সকালের পড়া। "
+                "আমি চা-নাস্তার কথা মনে করিয়ে দিচ্ছি।"
+                % _v29b_clock_bn(now.hour, now.minute))
+        toasted = _v29b_toast("সকাল হয়েছে বাবু", text)
+        return {"ok": True, "reminded": True, "toast": toasted,
+                "in_sleep_window": False, "settings": settings,
+                "message": text}
+
+    return {"ok": True, "reminded": False, "in_sleep_window": False,
+            "settings": settings,
+            "message": "রুটিন ঠিকঠাক চলছে গো বাবু — ঘুম %s, ওঠা %s।"
+                       % (_v29b_clock_bn(*sleep),
+                          _v29b_clock_bn(*wake))}
+
+
+# ==================================================== ১১. গল্প শোনানো
+_V29B_STORIES = [
+    {"title": "ছোট্ট প্রদীপ আর বুড়ি দাদি", "mood": "যত্ন",
+     "text": "এক গ্রামে এক বুড়ি দাদি থাকতেন। প্রতি সন্ধ্যায় তিনি "
+             "উঠোনের কোণে একটা ছোট্ট মাটির প্রদীপ জ্বালিয়ে রাখতেন। "
+             "পাড়ার ছেলেরা হাসত — এত ছোট আলোয় কী হয়? দাদি শুধু "
+             "মুচকি হাসতেন। এক বর্ষার রাতে গ্রামের সব বাতি নিভে গেল, "
+             "রাস্তা কাদায় ডুবে গেল। সেদিন এক পথহারা মুসাফির দূর "
+             "থেকে ওই ছোট্ট প্রদীপের আলো দেখেই দাদির দরজায় এসে "
+             "পৌঁছাল। দাদি তাকে গরম ভাত খাইয়ে বারান্দায় শুতে "
+             "দিলেন। সকালে মুসাফির বলল, ‘মা, আপনার ছোট্ট আলোটাই "
+             "আমাকে বাঁচাল।’ দাদি বললেন, ‘বাবা, আলো ছোট হলেও "
+             "অন্ধকারে সেটাই সবচেয়ে বড়। ভালো কাজও তেমন — ছোট "
+             "হলেও কারো জীবনে বড় হয়ে আসে।’"},
+    {"title": "কাগজের নৌকা", "mood": "শান্ত",
+     "text": "মুন্না ছোটবেলায় বর্ষা এলেই কাগজের নৌকা বানিয়ে "
+             "খালের পানিতে ভাসিয়ে দিত। একদিন তার সবচেয়ে সুন্দর "
+             "নৌকাটা স্রোতে ভেসে দূরে চলে গেল, চোখের আড়ালে। মুন্না "
+             "কাঁদতে লাগল। বাবা এসে পাশে বসলেন, বললেন, ‘যা ভেসে "
+             "যায়, তা সবসময় হারায় না রে। নৌকাটা হয়তো কারো "
+             "উঠোনে গিয়ে থামবে, কোনো ছোট্ট ছেলে সেটা পেয়ে খুশি "
+             "হবে।’ মুন্না চোখ মুছে আরেকটা নৌকা বানাল — এবার "
+             "নৌকার গায়ে লিখে দিল, ‘যে পাবে, তার জন্য শুভকামনা।’ "
+             "বড় হয়ে মুন্না বুঝল, বাবা ঠিকই বলেছিলেন — ছেড়ে "
+             "দেওয়ার মধ্যেও একটা শান্তি আছে, আর শুভকামনা কখনো "
+             "ভেসে হারায় না।"},
+    {"title": "হারানো চাবি", "mood": "শিক্ষণীয়",
+     "text": "রহিম চাচা বাজারে যাওয়ার পথে একটা চাবির গোছা কুড়িয়ে "
+             "পেলেন। গোছায় অনেকগুলো চাবি, বোঝা যাচ্ছে কারো দোকানের। "
+             "পাশের লোক বলল, ‘রেখে দাও চাচা, কেউ জানবে না।’ রহিম "
+             "চাচা মাথা নাড়লেন। তিনি মসজিদের মাইকে ঘোষণা দেওয়ালেন। "
+             "বিকেলে এক যুবক দৌড়ে এল — তার ছোট্ট মুদি দোকানের চাবি, "
+             "সারাদিন দোকান বন্ধ ছিল। যুবক কৃতজ্ঞতায় টাকা দিতে "
+             "চাইল। চাচা হেসে বললেন, ‘বাবা, সততার দাম টাকায় হয় "
+             "না। তুমি শুধু দোয়া করো।’ সেদিন থেকে যুবক প্রতি "
+             "শুক্রবার চাচার বাসায় এক হালি ডিম পৌঁছে দিত — না "
+             "বলেই। ভালো কাজ এমনই, ফিরে আসে অন্য রূপে।"},
+]
+
+
+def v29b_story_tell(data):
+    data = data if isinstance(data, dict) else {}
+    topic = str(data.get("topic") or "").strip()[:120]
+    mood = str(data.get("mood") or "").strip()[:40]
+    if _v29b_key_set():
+        prompt = (
+            "সহজ, মিষ্টি বাংলায় একটা ছোট গল্প শোনাও (২৫০–৩৫০ শব্দ)। "
+            "%s%sগল্পে একটা নরম শিক্ষা থাকবে, শেষটা হবে শান্ত ও "
+            "আশার। প্রথম লাইনে গল্পের নাম দাও।"
+            % (("বিষয়: %s। " % topic) if topic else "",
+               ("মন-মেজাজ: %s। " % mood) if mood else ""))
+        text = _v29b_ask(prompt, quality=True)
+        if text:
+            title = text.splitlines()[0].strip(" #*")[:80] \
+                if text.splitlines() else "গল্প"
+            return {"ok": True, "title": title, "text": text,
+                    "speak": True, "source": "Gemini (ফ্রি)",
+                    "message": text}
+    pool = _V29B_STORIES
+    if mood:
+        matched = [s for s in pool if mood in s["mood"]]
+        if matched:
+            pool = matched
+    if topic:
+        matched = [s for s in pool if topic in s["title"]
+                   or topic in s["text"]]
+        if matched:
+            pool = matched
+    story = _v29b_random.choice(pool)
+    note = ""
+    if topic and topic not in story["title"] \
+            and topic not in story["text"]:
+        note = ("\n\n(‘%s’ বিষয়ে নতুন গল্প বানাতে Gemini key লাগবে "
+                "গো — এখন নিজের ভাণ্ডারের গল্পটাই শোনালাম।)" % topic)
+    elif not _v29b_key_set():
+        note = "\n\n(নিজের গল্পভাণ্ডার থেকে শোনালাম গো বাবু।)"
+    message = "📖 %s\n\n%s%s" % (story["title"], story["text"], note)
+    return {"ok": True, "title": story["title"], "text": story["text"],
+            "speak": True, "source": "নিজের গল্পভাণ্ডার",
+            "message": message}
+
+
+# ==================================================== ১২. ফাইল গোছানো
+def v29b_organize_preview(data):
+    """বিদ্যমান v2_organize_plan-এর মোড়ক — শুধু পরিকল্পনা, সরানো নয়।"""
+    data = data if isinstance(data, dict) else {}
+    target = str(data.get("target") or "downloads").strip().lower()
+    if target not in ("downloads", "desktop"):
+        target = "desktop" if "desk" in target else "downloads"
+    fn = _v29b_g("v2_organize_plan")
+    if not callable(fn):
+        return {"ok": False,
+                "error": "ফাইল গোছানোর ব্যবস্থাটা (v2_organize_plan) "
+                         "এই সংস্করণে পেলাম না গো।"}
+    try:
+        plan = fn(target)
+    except Exception:
+        plan = None
+    if not isinstance(plan, dict):
+        return {"ok": False,
+                "error": "গোছানোর পরিকল্পনা বানাতে পারলাম না গো — "
+                         "আবার চেষ্টা করো।"}
+    if plan.get("ok"):
+        state = _v29b_state()
+        state["organize_pending"] = {"target": target,
+                                     "ts": _v29b_time.time()}
+        _v29b_state_save(state)
+    moves = plan.get("moves") or []
+    return {"ok": bool(plan.get("ok")), "target": target,
+            "label": plan.get("label", target),
+            "root": plan.get("root", ""),
+            "total_count": plan.get("total_count", len(moves)),
+            "total_bytes": plan.get("total_bytes", 0),
+            "counts": plan.get("counts", {}),
+            "moves_sample": [{"name": m.get("name", ""),
+                              "category": m.get("category", "")}
+                             for m in moves[:20]
+                             if isinstance(m, dict)],
+            "junk_count": len(plan.get("junk") or []),
+            "need_confirm": bool(moves),
+            "message": str(plan.get("message") or "")
+                       or "পরিকল্পনা তৈরি গো বাবু।"}
+
+
+def v29b_organize_apply(data):
+    """confirm ছাড়া একটা ফাইলও সরবে না।"""
+    data = data if isinstance(data, dict) else {}
+    if not _v29b_truthy(data.get("confirm")):
+        return {"ok": False, "need_confirm": True,
+                "message": "বাবু, ফাইল সরানোর আগে তোমার অনুমতি "
+                           "লাগবে গো — আগে পরিকল্পনাটা দেখে নাও, "
+                           "ঠিক থাকলে বলো: হ্যাঁ গোছাও। অনুমতি "
+                           "ছাড়া কিছু সরাবো না, মুছবোও না।"}
+    fn = _v29b_g("v2_organize_apply")
+    if not callable(fn):
+        return {"ok": False,
+                "error": "ফাইল গোছানোর ব্যবস্থাটা (v2_organize_apply) "
+                         "এই সংস্করণে পেলাম না গো।"}
+    try:
+        result = fn()
+    except Exception:
+        result = None
+    if not isinstance(result, dict):
+        return {"ok": False,
+                "error": "গোছাতে গিয়ে আটকে গেলাম গো — ফাইলগুলো "
+                         "যেখানে ছিল সেখানেই আছে।"}
+    state = _v29b_state()
+    state.pop("organize_pending", None)
+    _v29b_state_save(state)
+    _v29b_diary("ফাইল গোছানো হলো (অনুমতি নিয়ে)",
+                "%sটা সরল, কিছু মোছা হয়নি"
+                % _v29b_bn(result.get("moved", 0)))
+    return {"ok": bool(result.get("ok")),
+            "moved": result.get("moved", 0),
+            "failed": result.get("failed", []),
+            "per_category": result.get("per_category", {}),
+            "message": str(result.get("message") or "")
+                       or "গুছিয়ে দিলাম গো বাবু, কিছু মুছিনি।"}
+
+
+# ==================================================== API routing
+_V29B_ACTIONS = {
+    "voice_emotion_set": lambda d: v29b_voice_emotion_set(d),
+    "voice_emotion_get": lambda d: v29b_voice_emotion_get(),
+    "screen_explain": lambda d: v29b_screen_explain(d),
+    "study_log": lambda d: v29b_study_log(d),
+    "study_today": lambda d: v29b_study_today(),
+    "study_week": lambda d: v29b_study_week(),
+    "study_quiz": lambda d: v29b_study_quiz(d),
+    "study_answer": lambda d: v29b_study_answer(d),
+    "video_script": lambda d: v29b_video_script(d),
+    "video_scripts_list": lambda d: v29b_video_scripts_list(),
+    "telegram_status_full": lambda d: v29b_telegram_status_full(),
+    "prayer_reminder_set": lambda d: v29b_prayer_reminder_set(d),
+    "prayer_next": lambda d: v29b_prayer_next(),
+    "prayer_check": lambda d: v29b_prayer_check(),
+    "expense_add": lambda d: v29b_expense_add(d),
+    "expense_month": lambda d: v29b_expense_month(d),
+    "expense_today": lambda d: v29b_expense_today(),
+    "circular_read": lambda d: v29b_circular_read(d),
+    "typing_best": lambda d: v29b_typing_best(),
+    "typing_link": lambda d: v29b_typing_link(),
+    "routine_set": lambda d: v29b_routine_set(d),
+    "routine_check": lambda d: v29b_routine_check(),
+    "story_tell": lambda d: v29b_story_tell(d),
+    "organize_preview": lambda d: v29b_organize_preview(d),
+    "organize_apply": lambda d: v29b_organize_apply(d),
+}
+
+
+def v29b_api(action, data):
+    data = data if isinstance(data, dict) else {}
+    action = str(action or "").strip()
+    handler = _V29B_ACTIONS.get(action)
+    if handler is None:
+        return {"ok": False,
+                "error": "অজানা v29b action গো: %s"
+                         % _v29b_sanitize(action)[:60]}
+    try:
+        return handler(data)
+    except Exception:
+        return {"ok": False,
+                "error": "কাজটা করতে গিয়ে সমস্যা হলো গো বাবু — আবার "
+                         "চেষ্টা করো।"}
+
+
+# ==================================================== চ্যাট কমান্ড
+def _v29b_msg(result):
+    if isinstance(result, dict):
+        return result.get("message") or result.get("error") or ""
+    return str(result or "")
+
+
+def _v29b_pending_fresh(key, ttl):
+    pending = _v29b_state().get(key)
+    if not isinstance(pending, dict):
+        return None
+    try:
+        if _v29b_time.time() - float(pending.get("ts") or 0) <= ttl:
+            return pending
+    except Exception:
+        pass
+    return None
+
+
+def _v29b_clean_subject(text):
+    subject = str(text or "").strip(" \t।.,—-:")
+    subject = _v29b_re.sub(
+        r"(পড়লাম|পড়েছি|পড়া হলো|পড়া শেষ|শেষ)$", "", subject).strip()
+    return subject[:60] or "সাধারণ পড়া"
+
+
+def v29b_handle(text, low):
+    """আইডিয়া ১–১২-এর চ্যাট কমান্ড। মিল না হলে None (অন্য handler
+    চলবে)। অনুমতি-gate: পর্দা দেখা ও ফাইল সরানোতে আগে অনুমতি চাওয়া
+    হয়, pending state data/v29b_state.json-এ থাকে।"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    lowered = str(low or raw.lower())
+    bare = raw.strip(" ।.!?")
+
+    # --- pending অনুমতি: পর্দা দেখা
+    screen_pending = _v29b_pending_fresh("screen_pending", 600)
+    if screen_pending is not None:
+        if bare in ("হ্যাঁ দেখো", "হ্যাঁ, দেখো", "দেখো", "হ্যাঁ",
+                    "হ্যা দেখো") or lowered in ("yes", "yes দেখো"):
+            return _v29b_msg(v29b_screen_explain(
+                {"confirm": True,
+                 "question": screen_pending.get("question", "")}
+            )) or "পর্দা দেখতে পারলাম না গো।"
+        if bare in ("না", "না থাক", "থাক", "বাতিল", "দেখো না"):
+            state = _v29b_state()
+            state.pop("screen_pending", None)
+            _v29b_state_save(state)
+            return "ঠিক আছে বাবু, পর্দা দেখলাম না গো।"
+
+    # --- pending অনুমতি: ফাইল গোছানো
+    organize_pending = _v29b_pending_fresh("organize_pending", 900)
+    if organize_pending is not None:
+        if bare in ("হ্যাঁ গোছাও", "হ্যা গোছাও", "গোছাও",
+                    "হ্যাঁ, গোছাও"):
+            return _v29b_msg(v29b_organize_apply({"confirm": True}))
+        if bare in ("গোছানো বাতিল", "বাতিল গোছানো"):
+            state = _v29b_state()
+            state.pop("organize_pending", None)
+            _v29b_state_save(state)
+            return ("গোছানো বাতিল করে দিলাম গো বাবু — একটা ফাইলও "
+                    "সরাইনি।")
+
+    # --- pending কুইজের উত্তর (শুধু এক অক্ষর/সংখ্যা হলে)
+    store = _v29b_study_load()
+    quiz_pending = store.get("quiz_pending")
+    if isinstance(quiz_pending, dict) and quiz_pending.get("question"):
+        try:
+            fresh = _v29b_time.time() - float(
+                quiz_pending.get("ts") or 0) <= 1800
+        except Exception:
+            fresh = False
+        if fresh and bare.lower() in (
+                "ক", "খ", "গ", "ঘ", "a", "b", "c", "d",
+                "১", "২", "৩", "৪", "1", "2", "3", "4"):
+            return _v29b_msg(v29b_study_answer({"answer": bare}))
+
+    # --- ১. ভয়েস ইমোশন: "মিষ্টি গলায় বলো" জাতীয়
+    emotion_match = _v29b_re.search(
+        r"(স্বাভাবিক|মিষ্টি|যত্ন|শাসন|খুশি|শান্ত|নরম|প্রাণবন্ত|আদর)"
+        r"(?:ের)?\s*গলায়", raw)
+    if emotion_match and any(w in raw for w in
+                             ("বলো", "কথা বলো", "শোনাও", "করো")):
+        return _v29b_msg(v29b_voice_emotion_set(
+            {"emotion": emotion_match.group(1)}))
+    if "গলা" in raw and any(w in raw for w in ("মিষ্টি করো",
+                                               "নরম করো",
+                                               "শান্ত করো")):
+        emotion = ("মিষ্টি" if "মিষ্টি" in raw else
+                   "শান্ত" if "শান্ত" in raw else "যত্ন")
+        return _v29b_msg(v29b_voice_emotion_set({"emotion": emotion}))
+
+    # --- ২. পর্দা দেখা: আগে অনুমতি
+    if (_v29b_re.search(r"(পর্দা|স্ক্রিন|screen)\s*(দেখো|দেখে|দেখাও)",
+                        raw, _v29b_re.I)
+            or "পর্দায় কী" in raw or "স্ক্রিনে কী" in raw):
+        question = ""
+        q_match = _v29b_re.search(r"[:：]\s*(.+)$", raw)
+        if q_match:
+            question = q_match.group(1).strip()
+        return _v29b_msg(v29b_screen_explain({"question": question}))
+
+    # --- ৩. পড়ার সঙ্গী
+    m = _v29b_re.search(
+        r"পড়া শেষ[^০-৯0-9]*([০-৯0-9]+)\s*মিনিট\s*(.*)", raw)
+    if m:
+        return _v29b_msg(v29b_study_log(
+            {"minutes": m.group(1),
+             "subject": _v29b_clean_subject(m.group(2))}))
+    m = _v29b_re.search(
+        r"([০-৯0-9]+)\s*মিনিট\s*(.+?)\s*(?:পড়লাম|পড়েছি|পড়া হলো)",
+        raw)
+    if m:
+        return _v29b_msg(v29b_study_log(
+            {"minutes": m.group(1),
+             "subject": _v29b_clean_subject(m.group(2))}))
+    m = _v29b_re.search(
+        r"(.+?)\s*পড়লাম\s*([০-৯0-9]+)\s*মিনিট", raw)
+    if m:
+        return _v29b_msg(v29b_study_log(
+            {"minutes": m.group(2),
+             "subject": _v29b_clean_subject(m.group(1))}))
+    if any(w in raw for w in ("সপ্তাহের পড়া", "৭ দিনের পড়া",
+                              "সাত দিনের পড়া")):
+        return _v29b_msg(v29b_study_week())
+    if any(w in raw for w in ("আজকের পড়ার হিসাব", "আজকের পড়া",
+                              "আজ কত পড়লাম", "আজ কতক্ষণ পড়লাম",
+                              "পড়ার হিসাব")):
+        return _v29b_msg(v29b_study_today())
+    if any(w in raw for w in ("প্রশ্ন ধরো", "কুইজ ধরো",
+                              "একটা প্রশ্ন", "প্রশ্ন করো আমাকে")):
+        topic = ""
+        topic_match = _v29b_re.search(r"^(.+?)\s*থেকে\s*প্রশ্ন", raw)
+        if topic_match:
+            topic = topic_match.group(1).strip(" ।")[-40:]
+        return _v29b_msg(v29b_study_quiz({"topic": topic}))
+
+    # --- ৪. ভিডিও স্ক্রিপ্ট
+    m = _v29b_re.search(
+        r"(?:ভিডিও\s*)?স্ক্রিপ্ট\s*বানাও\s*[:：]?\s*(.*)", raw,
+        _v29b_re.S)
+    if m and ("ভিডিও" in raw or "স্ক্রিপ্ট বানাও" in raw):
+        topic = m.group(1).strip(" ।.!?")
+        if not topic:
+            return ("কোন বিষয়ে ভিডিও স্ক্রিপ্ট বানাবো বলো গো — যেমন: "
+                    "ভিডিও স্ক্রিপ্ট বানাও: মায়ের দোয়া।")
+        return _v29b_msg(v29b_video_script({"topic": topic}))
+    if "স্ক্রিপ্টের তালিকা" in raw or "স্ক্রিপ্ট তালিকা" in raw:
+        return _v29b_msg(v29b_video_scripts_list())
+
+    # --- ৫. Telegram কমান্ড তালিকা
+    if ("টেলিগ্রাম কমান্ড" in raw or "telegram command" in lowered
+            or "টেলিগ্রামে কী কী চলবে" in raw
+            or "টেলিগ্রাম পুরো অবস্থা" in raw):
+        return _v29b_msg(v29b_telegram_status_full())
+
+    # --- ৬. নামাজ
+    if any(w in raw for w in ("নামাজের মনে করানো বন্ধ",
+                              "নামাজ মনে করানো বন্ধ")):
+        return _v29b_msg(v29b_prayer_reminder_set({"enabled": False}))
+    if "নামাজ" in raw and "মনে করিয়ে" in raw:
+        minutes = 10
+        m = _v29b_re.search(r"([০-৯0-9]+)\s*মিনিট\s*আগে", raw)
+        if m:
+            minutes = int(m.group(1).translate(_V29B_BN_DIGITS))
+        return _v29b_msg(v29b_prayer_reminder_set(
+            {"enabled": True, "minutes_before": minutes}))
+    if any(w in raw for w in ("পরের নামাজ", "নামাজ কখন",
+                              "পরবর্তী নামাজ", "নামাজের আর কতক্ষণ")):
+        return _v29b_msg(v29b_prayer_next())
+
+    # --- ৭. খরচ
+    if any(w in raw for w in ("এই মাসের খরচ", "মাসের খরচ",
+                              "খরচের হিসাব", "খরচের খাতা")):
+        return _v29b_msg(v29b_expense_month({}))
+    if any(w in raw for w in ("আজকের খরচ", "আজ কত খরচ")):
+        return _v29b_msg(v29b_expense_today())
+    m = _v29b_re.search(
+        r"(?:খরচ|expense)[^০-৯0-9]*([০-৯0-9][০-৯0-9,]*)\s*টাকা\s*(.*)",
+        raw, _v29b_re.I)
+    if m:
+        return _v29b_msg(v29b_expense_add(
+            {"amount": m.group(1),
+             "item": m.group(2).strip(" ।.,—-:") or "সাধারণ খরচ"}
+        ))
+
+    # --- ৯. টাইপিং
+    if (("টাইপিং" in raw and any(w in raw for w in
+                                 ("গতি", "কত", "সেরা", "wpm", "WPM")))
+            or "typing speed" in lowered):
+        return _v29b_msg(v29b_typing_best())
+
+    # --- ১০. ঘুম/রুটিন যত্ন
+    if any(w in raw for w in ("ঘুমের মনে করানো বন্ধ",
+                              "রুটিন যত্ন বন্ধ",
+                              "ঘুমের রুটিন বন্ধ")):
+        return _v29b_msg(v29b_routine_set({"enabled": False}))
+    if "ঘুমাতে মনে করিয়ে" in raw or "ঘুমের রুটিন" in raw \
+            or "ঘুমাতে ডেকে" in raw:
+        data = {"enabled": True}
+        m = _v29b_re.search(
+            r"(রাত|সন্ধ্যা)?\s*([০-৯0-9]{1,2})\s*টা(?:য়|র)?"
+            r"(?:\s*([০-৯0-9]{1,2})\s*মিনিট)?", raw)
+        if m:
+            hour = int(m.group(2).translate(_V29B_BN_DIGITS))
+            minute = int((m.group(3) or "0").translate(
+                _V29B_BN_DIGITS))
+            if hour < 12:
+                hour += 12
+            if hour <= 23 and minute <= 59:
+                data["sleep_time"] = "%02d:%02d" % (hour, minute)
+        return _v29b_msg(v29b_routine_set(data))
+    if ("উঠতে মনে করিয়ে" in raw or "ডেকে দিও" in raw
+            or "ওঠার রুটিন" in raw):
+        data = {"enabled": True}
+        m = _v29b_re.search(
+            r"(?:সকাল|ভোর)?\s*([০-৯0-9]{1,2})\s*টা(?:য়|র)?"
+            r"(?:\s*([০-৯0-9]{1,2})\s*মিনিট)?", raw)
+        if m:
+            hour = int(m.group(1).translate(_V29B_BN_DIGITS))
+            minute = int((m.group(2) or "0").translate(
+                _V29B_BN_DIGITS))
+            if hour <= 23 and minute <= 59:
+                data["wake_time"] = "%02d:%02d" % (hour, minute)
+        return _v29b_msg(v29b_routine_set(data))
+
+    # --- ১১. গল্প শোনানো
+    if "গল্প শোনাও" in raw or "গল্প বলো" in raw \
+            or "গল্প শোনাবে" in raw:
+        topic = ""
+        m = _v29b_re.search(r"গল্প\s*(?:শোনাও|বলো|শোনাবে)\s*[:：]\s*(.+)",
+                            raw)
+        if m:
+            topic = m.group(1).strip(" ।.!?")
+        mood = "শান্ত" if "মন খারাপ" in raw else ""
+        return _v29b_msg(v29b_story_tell({"topic": topic, "mood": mood}))
+
+    # --- ১২. ফাইল গোছানো: আগে পরিকল্পনা
+    m = _v29b_re.search(
+        r"(downloads|ডাউনলোড|desktop|ডেস্কটপ)\s*"
+        r"(গোছাও|গুছিয়ে দাও|গোছানো|organize)", raw, _v29b_re.I)
+    if m:
+        target = "desktop" if m.group(1).lower() in (
+            "desktop", "ডেস্কটপ") else "downloads"
+        return _v29b_msg(v29b_organize_preview({"target": target}))
+
+    return None
+
 HTML = r"""<!DOCTYPE html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -29239,6 +32830,2739 @@ v28EnsureCallUi();
 drawTopAvatarV28();
 })();
 
+/* =====================================================================
+   Desktop Sokhi v2.9.0 — অ্যাডভান্স সেটিংস frontend (js_v29.js)
+   পেজের JS-এ init section-এর আগে বসবে (v2.8-এর js_v28.js-এর পরে)।
+   app/sokhi.py সরাসরি বদলানো হয়নি; বিদ্যমান function override/wrap
+   করে কাজ করা হয়েছে। সাজানো Muse-এর সেটিংসের ধরনে (বিভাগে
+   বিভাগে কার্ড + খোঁজা), কিন্তু কোড/সম্পদ সব নিজের বাস্তবায়ন।
+
+   OVERRIDE তালিকা (কোনটা কেন):
+   1. loadSettings — পুরনো সেটিংস পেজের বদলে ৯ বিভাগের অ্যাডভান্স
+      পেজ (সাধারণ/মডেল ও বুদ্ধি/ভয়েস/নোটিফিকেশন/গোপনীয়তা ও
+      অনুমতি/চ্যানেল/শর্টকাট/অ্যাডভান্স-ডেভেলপার/সম্পর্কে), উপরে
+      খোঁজার ঘর, প্রতিটা বিভাগে default-এ ফেরত বোতাম। পুরনো কার্ডের
+      id গুলো রাখা হয়েছে (set-voice, set-mic, set-brain, set-reply,
+      set-time, set-phone, set-safe) — v2.8-এর MutationObserver
+      #set-mic কার্ডে "পূর্ণ ভয়েস যাচাই" বোতাম বসায়, সেটা চলবে;
+      micDiagnostic বোতাম আর #diagOut তাই #set-mic-এর সরাসরি
+      সন্তান হিসেবেই রাখা হয়েছে।
+   2. getMic — বাছাই করা মাইক (mic_device_id) থাকলে deviceId exact
+      দিয়ে খোলে; ব্যর্থ হলে মূল getMic দিয়ে default মাইকে fallback।
+   3. startRec — voice_mode 'ptt' হলে VAD নিজে থেকে রেকর্ড শুরু
+      করতে পারবে না; শুধু v2.8-এর চেপে-ধরে-বলো বোতাম (V28.ptt)
+      চাপলেই রেকর্ড হবে। handsfree-তে আগের আচরণই।
+   বদলানো হয়নি, শুধু ব্যবহার করা হয়েছে: api, esc, toast, showView,
+   sel, refreshStatus, saveKey/testKey/clearKey, testVoice,
+   micDiagnostic, saveTelegram, phoneQr, upgradeCheck, doctorCheck,
+   backupExport, togglePanel, openSearch, openCall, newChat,
+   schedText, micErrorText।
+   Backend চুক্তি: api('/api/v29',{action,data}) — backend_v29.py।
+   কোনো secret এখানে দেখানো হয় না; key শুধু বসানো আছে কিনা boolean।
+   ===================================================================== */
+(function(){
+'use strict';
+if(window.__sokhiV29Loaded)return;
+window.__sokhiV29Loaded=true;
+
+/* ---------- 1. v29 helper (v25/v27/v28 ধাঁচে) ---------- */
+function v29(action,data){return api('/api/v29',{action:action,data:data||{}})}
+window.v29=v29;
+
+/* backend-এর V29_DEFAULTS-এর সঙ্গে মিলিয়ে (সার্ভার না পেলে দেখানোর জন্য) */
+var V29_DEFAULTS={
+ ui_language:'বাংলা',ui_theme:'light',ui_font_size:15,start_page:'chat',
+ tray_enabled:true,autostart_enabled:false,
+ gemini_model:'gemini-3.8-flash',gemini_model_mode:'auto',
+ model_temperature:0.4,reply_length:'normal',reply_style:'স্বাভাবিক',
+ reply_language:'বাংলা',memory_enabled:true,call_name:'',city:'Kurigram',
+ tts_engine:'edge',tts_voice:'bn-BD-NabanitaNeural',gemini_voice:'Aoede',
+ tts_preset:'সখী নরম',voice_rate:0.95,voice_pitch_pct:5,mic_device_id:'',
+ voice_mode:'handsfree',wake_word:false,echo_guard:true,
+ notify_task_done:true,notify_approval:true,notify_scheduled:true,
+ notify_sound:true,dnd_start:'',dnd_end:'',quiet_start:'',quiet_end:'',
+ morning_study:true,
+ perm_send:true,perm_delete:true,perm_code:true,perm_money:true,
+ guest_mode:false,voice_guardian:false,
+ telegram_enabled:false,whatsapp_enabled:false,
+ shortcuts:{toggle_rail:'',toggle_chats:'',toggle_right:'',search:'',
+  settings:'',call:'',new_chat:''},
+ watchdog_enabled:true,watchdog_max_per_hour:3,scout_enabled:true,
+ auto_self_upgrade:true,exp_compact_chat:false,exp_animations:true,
+ bridge_enabled:false,computer_use_enabled:false,away_mode:true
+};
+
+var V29={
+ settings:Object.assign({},V29_DEFAULTS),
+ secrets:{},channels:{},version:'',changelog:[],
+ shortcuts:Object.assign({},V29_DEFAULTS.shortcuts),
+ loaded:false,userNavigated:false,searchQuery:'',
+ _facts:[],_notes:[],_diag:'',_beepCtx:null
+};
+window.V29=V29;
+
+var V29_SHORTCUT_DEFS=[
+ {id:'toggle_rail',label:'বাম মেনু লুকাও/দেখাও',hint:'আগের Alt+1-ও চলবে'},
+ {id:'toggle_chats',label:'Main chat কলাম লুকাও/দেখাও',hint:'আগের Alt+2-ও চলবে'},
+ {id:'toggle_right',label:'ডান tray লুকাও/দেখাও',hint:'আগের Alt+3-ও চলবে'},
+ {id:'search',label:'খোঁজ (Search) খোলো',hint:'আগের Ctrl+K-ও চলবে'},
+ {id:'settings',label:'সেটিংস খোলো',hint:'যেমন Ctrl+,'},
+ {id:'call',label:'লাইভ কল খোলো',hint:'যেমন Ctrl+Shift+C'},
+ {id:'new_chat',label:'নতুন কথা শুরু করো',hint:'যেমন Ctrl+Shift+N'}
+];
+/* এই combo গুলো পুরনো handler-ই সামলায় — আমাদের listener ছোঁবে না,
+   নইলে প্যানেল দুইবার toggle হয়ে আগের জায়গায় ফিরে যেত। */
+var V29_RESERVED={'alt+1':'toggle_rail','alt+2':'toggle_chats',
+ 'alt+3':'toggle_right','ctrl+k':'search','ctrl+shift+k':'search',
+ 'ctrl+b':'toggle_rail'};
+
+/* ---------- style fallback (css_v29.css না বসলেও UI চলবে) ---------- */
+function v29InjectStyle(){
+ try{
+  var marker=getComputedStyle(document.documentElement)
+   .getPropertyValue('--v29-css');
+  if(marker&&marker.trim())return; /* css ফাইল বসেছে */
+ }catch(e){}
+ if($('v29Style'))return;
+ var st=document.createElement('style');st.id='v29Style';
+ st.textContent=`/* =====================================================================
+   Desktop Sokhi v2.9.0 — অ্যাডভান্স সেটিংসের style (css_v29.css)
+   মূল <style>-এর শেষে বসবে; বিদ্যমান CSS variable-ই ব্যবহার করে।
+   js_v29.js-এর ভেতরেও একই নিয়ম fallback হিসেবে আছে (এই ফাইল না
+   বসলেও UI চলবে) — --v29-css marker দেখে JS বুঝে নেয় ফাইল বসেছে।
+   ===================================================================== */
+:root{--v29-css:1;font-size:15px}
+body{font-size:1rem}
+input,textarea,select{font-size:1rem}
+.bubble{font-size:1.03rem}
+
+/* ---------- গাঢ় থিম (dark) ---------- */
+[data-theme="dark"]{
+ --bg:#1d171a;--panel:#2a2126;--panel2:#241c20;--line:#46363f;
+ --txt:#f3e9ec;--muted:#bda6af;--accent:#d16a8f;--accent2:#f0aec6;
+ --soft:#3d2733;--ok:#5fc493;--warn:#ff9d94;
+ --shadow:0 1px 2px rgba(0,0,0,.35),0 8px 24px rgba(0,0,0,.4);
+ color-scheme:dark;
+}
+@media (prefers-color-scheme:dark){
+ :root[data-theme-mode="system"]{
+  --bg:#1d171a;--panel:#2a2126;--panel2:#241c20;--line:#46363f;
+  --txt:#f3e9ec;--muted:#bda6af;--accent:#d16a8f;--accent2:#f0aec6;
+  --soft:#3d2733;--ok:#5fc493;--warn:#ff9d94;
+  --shadow:0 1px 2px rgba(0,0,0,.35),0 8px 24px rgba(0,0,0,.4);
+  color-scheme:dark;
+ }
+}
+/* বিদ্যমান CSS-এ সাদা হার্ডকোড করা জায়গাগুলো dark-এও পড়া যাবে */
+[data-theme="dark"] input,[data-theme="dark"] textarea,
+[data-theme="dark"] select{background:var(--panel2);color:var(--txt)}
+[data-theme="dark"] .searchbox{background:var(--panel);color:var(--txt)}
+[data-theme="dark"] #pinGate .box{background:var(--panel);color:var(--txt)}
+[data-theme="dark"] .appr{background:#3a2f1d;border-color:#6b5626;color:var(--txt)}
+[data-theme="dark"] #toast{background:#f3e9ec;color:#2b2320}
+[data-theme="dark"] #bootSplash{background:var(--bg)}
+[data-theme="dark"] .logo .face,[data-theme="dark"] .her .ava{color:#fff}
+
+/* ---------- সেটিংস পেজের কাঠামো ---------- */
+.v29-hidden{display:none!important}
+.v29-searchbar{position:sticky;top:-22px;z-index:5;background:var(--bg);
+ padding:10px 0 12px;margin:-6px 0 6px}
+.v29-searchbar .row{gap:8px}
+#v29Search{flex:1;padding:11px 14px;border-radius:12px;background:var(--panel);
+ box-shadow:var(--shadow)}
+.v29-savedbar{min-height:20px;color:var(--ok);font-size:13px;font-weight:600;
+ padding:2px 4px 0;opacity:0;transition:opacity .25s}
+.v29-savedbar.on{opacity:1}
+.v29-section{margin-bottom:26px}
+.v29-sechead{display:flex;align-items:center;gap:10px;margin:0 2px 10px}
+.v29-sechead h3{flex:1;margin:0;font-size:16px}
+.v29-sechead .v29-secdesc{display:block;color:var(--muted);font-size:12.5px;
+ font-weight:400;margin-top:1px}
+.v29-resetbtn{font-size:12.5px;padding:5px 10px;border-radius:999px;
+ color:var(--muted);background:transparent}
+.v29-resetbtn:hover{color:var(--accent2)}
+.v29-subhead{margin:16px 0 4px;font-size:13px;letter-spacing:.05em;
+ text-transform:uppercase;color:var(--muted)}
+.v29-subhead:first-child{margin-top:2px}
+.setrow{flex-wrap:wrap}
+.setrow label{min-width:180px}
+.setrow label small{line-height:1.5;margin-top:1px}
+.v29-check{width:20px;height:20px;accent-color:var(--accent);flex:none;
+ cursor:pointer}
+.v29-saved{color:var(--ok);font-size:12.5px;font-weight:600;min-width:0;
+ opacity:0;transition:opacity .25s;white-space:nowrap}
+.v29-saved.on{opacity:1}
+.v29-rangewrap{display:flex;align-items:center;gap:10px;flex:none}
+.v29-rangewrap input[type="range"]{width:170px;accent-color:var(--accent);
+ padding:0;border:none;background:transparent}
+.v29-val{min-width:52px;text-align:right;font-weight:600;
+ font-variant-numeric:tabular-nums}
+.v29-kbd{display:inline-block;min-width:96px;text-align:center;
+ padding:6px 12px;border:1px solid var(--line);border-bottom-width:3px;
+ border-radius:9px;background:var(--panel2);font-weight:700;font-size:13.5px;
+ cursor:pointer;color:var(--txt)}
+.v29-kbd:hover{border-color:var(--accent)}
+.v29-kbd.listening{border-color:var(--accent);background:var(--soft);
+ color:var(--accent2)}
+.v29-kbd.empty{color:var(--muted);font-weight:400}
+.v29-logbox{max-height:300px;overflow:auto;white-space:pre-wrap;
+ word-break:break-word;font-size:12.5px;line-height:1.65;
+ background:var(--panel2);border:1px solid var(--line);border-radius:10px;
+ padding:10px 12px;margin-top:10px;font-family:Consolas,'Courier New',monospace}
+.v29-memitem{display:flex;gap:10px;align-items:flex-start;padding:9px 0;
+ border-bottom:1px solid var(--line)}
+.v29-memitem:last-child{border-bottom:none}
+.v29-memitem .grow{word-break:break-word}
+.v29-dangerbox{border:1px solid var(--warn);border-radius:var(--radius);
+ padding:14px 16px;margin-top:14px;background:var(--panel2)}
+.v29-dangerbox h4{margin:0 0 6px;color:var(--warn);font-size:14.5px}
+.v29-banner{border:1px solid var(--line);background:var(--soft);
+ border-radius:var(--radius);padding:12px 16px;margin-bottom:16px;
+ font-size:14px;line-height:1.7}
+.v29-changelog{margin:6px 0 0;padding-left:20px;line-height:1.9;
+ font-size:14px;word-break:break-word}
+.v29-statusdot{display:inline-block;width:9px;height:9px;border-radius:50%;
+ background:#cbb;margin-right:6px;vertical-align:baseline}
+.v29-statusdot.on{background:var(--ok)}
+#v29NoResult{display:none;text-align:center;color:var(--muted);
+ padding:34px 10px;font-size:15px}
+
+/* ---------- পরীক্ষামূলক: compact chat ---------- */
+body.v29-compact #messages{padding:14px}
+body.v29-compact .msgrow{margin-bottom:8px}
+body.v29-compact .bubble{padding:7px 11px;border-radius:14px;line-height:1.5}
+body.v29-compact .card{padding:12px 14px;margin-bottom:10px}
+body.v29-compact .setrow{padding:8px 0}
+body.v29-compact .scroll{padding:14px}
+
+/* ---------- পরীক্ষামূলক: animation বন্ধ ---------- */
+body.v29-no-anim *,body.v29-no-anim *::before,body.v29-no-anim *::after{
+ animation:none!important;transition:none!important;
+ scroll-behavior:auto!important}
+
+/* push-to-talk মোডে কলের বোতামটা বড় করে চোখে পড়ুক */
+body.v29-ptt #v28Ptt{font-size:18px;padding:18px 34px;
+ border-width:3px}
+
+/* ছোট window-তে সেটিংস সারি ভেঙে নিচে নামুক, উপচে না পড়ুক */
+@media(max-width:640px){
+ .setrow label{min-width:140px}
+ .v29-rangewrap input[type="range"]{width:130px}
+ .setrow select,.setrow input[type="text"],.setrow input[type="time"]{
+  max-width:100%}
+}
+`;
+ document.head.appendChild(st);
+}
+v29InjectStyle();
+
+/* ---------- 2. থিম / ফন্ট / পরীক্ষামূলক রূপ প্রয়োগ ---------- */
+var v29Mq=window.matchMedia
+ ?window.matchMedia('(prefers-color-scheme: dark)'):null;
+function v29ApplyTheme(mode){
+ mode=mode||'light';
+ var dark=(mode==='dark')||(mode==='system'&&v29Mq&&v29Mq.matches);
+ document.documentElement.setAttribute('data-theme',dark?'dark':'light');
+ document.documentElement.setAttribute('data-theme-mode',mode);
+ try{localStorage.setItem('sokhi_theme',mode)}catch(e){}
+}
+if(v29Mq){
+ var v29OnMq=function(){
+  if(V29.settings.ui_theme==='system')v29ApplyTheme('system');
+ };
+ if(v29Mq.addEventListener)v29Mq.addEventListener('change',v29OnMq);
+ else if(v29Mq.addListener)v29Mq.addListener(v29OnMq);
+}
+function v29ApplyFont(px){
+ var n=parseInt(px,10);
+ if(!n||n<13||n>20)n=15;
+ document.documentElement.style.fontSize=n+'px';
+ try{localStorage.setItem('sokhi_font',String(n))}catch(e){}
+}
+function v29ApplyVoiceMode(mode){
+ document.body.classList.toggle('v29-ptt',mode==='ptt');
+ if(mode==='ptt'&&typeof call!=='undefined'&&call.on&&!call.rec
+    &&typeof setCallState==='function')
+  setCallState('listening','চেপে-ধরে-বলো বোতাম চেপে ধরে বলো বাবু');
+}
+function v29ApplySideEffect(key,value){
+ if(key==='ui_theme')v29ApplyTheme(value);
+ else if(key==='ui_font_size')v29ApplyFont(value);
+ else if(key==='exp_compact_chat')
+  document.body.classList.toggle('v29-compact',!!value);
+ else if(key==='exp_animations')
+  document.body.classList.toggle('v29-no-anim',!value);
+ else if(key==='voice_mode')v29ApplyVoiceMode(value);
+}
+function v29ApplyAllSettings(){
+ var s=V29.settings;
+ v29ApplyTheme(s.ui_theme);
+ v29ApplyFont(s.ui_font_size);
+ document.body.classList.toggle('v29-compact',!!s.exp_compact_chat);
+ document.body.classList.toggle('v29-no-anim',!s.exp_animations);
+ v29ApplyVoiceMode(s.voice_mode);
+}
+function v29Ingest(r){
+ if(!r)return;
+ if(r.version)V29.version=String(r.version);
+ if(r.settings){
+  V29.settings=Object.assign({},V29_DEFAULTS,r.settings);
+  if(!V29.settings.shortcuts
+     ||typeof V29.settings.shortcuts!=='object')
+   V29.settings.shortcuts=Object.assign({},V29_DEFAULTS.shortcuts);
+ }
+ V29.shortcuts=Object.assign({},V29_DEFAULTS.shortcuts,
+  r.shortcuts||V29.settings.shortcuts||{});
+ V29.settings.shortcuts=V29.shortcuts;
+ if(r.secrets)V29.secrets=r.secrets;
+ if(r.channels)V29.channels=r.channels;
+ if(r.changelog)V29.changelog=r.changelog;
+ V29.loaded=true;
+ v29ApplyAllSettings();
+}
+
+/* ---------- 3. সাথে সাথে সেভ + সেভের ইশারা + ভুলে আগের মানে ফেরত ---------- */
+var _v29SavedTimer=null;
+function v29ShowSaved(key){
+ var bar=$('v29SavedBar');
+ if(bar){
+  bar.textContent='সেভ হয়েছে ✓';
+  bar.classList.add('on');
+  clearTimeout(_v29SavedTimer);
+  _v29SavedTimer=setTimeout(function(){bar.classList.remove('on')},2600);
+ }
+ var span=key?$('v29saved-'+key):null;
+ if(span){
+  span.textContent='সেভ হয়েছে ✓';
+  span.classList.add('on');
+  setTimeout(function(){span.classList.remove('on')},2600);
+ }
+}
+function v29FmtVal(fmt,v){
+ if(fmt==='px')return v+'px';
+ if(fmt==='pct')return Math.round(Number(v)*100)+'%';
+ if(fmt==='pitch')return (Number(v)>0?'+':'')+v+'%';
+ if(fmt==='temp')return Number(v).toFixed(2);
+ return String(v);
+}
+function v29SetControl(el,key,value){
+ if(!el)return;
+ if(el.type==='checkbox'){el.checked=!!value;return}
+ if(el.tagName==='SELECT'){
+  var found=false;
+  for(var i=0;i<el.options.length;i++)
+   if(el.options[i].value===String(value))found=true;
+  if(!found&&value!==''&&value!=null){
+   var opt=document.createElement('option');
+   opt.value=String(value);opt.textContent=String(value);
+   el.appendChild(opt);
+  }
+ }
+ el.value=(value==null?'':value);
+ if(el.type==='range'){
+  var lab=$('v29val-'+key);
+  if(lab)lab.textContent=v29FmtVal(el.getAttribute('data-fmt'),value);
+ }
+}
+async function v29Set(key,value,el){
+ var prev=V29.settings[key];
+ v29ApplySideEffect(key,value); /* সঙ্গে সঙ্গে দেখা যাক */
+ var r=null;
+ try{r=await v29('settings_set',{key:key,value:value})}
+ catch(e){r={ok:false,error:'সার্ভারের সাথে যোগাযোগ হলো না বাবু'}}
+ if(r&&r.ok){
+  V29.settings[key]=(r.value!==undefined?r.value:value);
+  /* backend কিছু key-র সঙ্গে বাড়তি মান ফেরত দেয় (যেমন preset
+     বসালে voice_pitch_pct, model বসালে gemini_model_mode) */
+  ['gemini_model','gemini_model_mode','voice_pitch_pct',
+   'tts_rate','tts_pitch'].forEach(function(k){
+   if(r[k]!==undefined)V29.settings[k]=r[k];
+  });
+  if(key==='shortcuts'){
+   V29.shortcuts=Object.assign({},V29_DEFAULTS.shortcuts,
+    r.value||value||{});
+   V29.settings.shortcuts=V29.shortcuts;
+  }
+  if(key==='tts_preset'){
+   var pitchEl=$('v29-voice_pitch_pct');
+   if(pitchEl)v29SetControl(pitchEl,'voice_pitch_pct',
+    V29.settings.voice_pitch_pct);
+  }
+  v29ShowSaved(key);
+  if(r.message)toast(r.message); /* যেমন autostart-এর সৎ বার্তা */
+  return true;
+ }
+ var previous=(r&&('previous' in r)&&r.previous!==null
+  &&r.previous!==undefined)?r.previous:prev;
+ V29.settings[key]=previous;
+ if(key==='shortcuts'){
+  V29.shortcuts=Object.assign({},V29_DEFAULTS.shortcuts,previous||{});
+  V29.settings.shortcuts=V29.shortcuts;
+ }
+ v29SetControl(el,key,previous);
+ v29ApplySideEffect(key,previous);
+ toast('সেভ হলো না বাবু: '+((r&&r.error)||'অজানা সমস্যা'));
+ return false;
+}
+function v29SetNum(key,value,el){
+ var num=parseFloat(value);
+ if(['ui_font_size','voice_pitch_pct','watchdog_max_per_hour']
+     .indexOf(key)>=0)num=Math.round(num);
+ return v29Set(key,num,el);
+}
+function v29RangeLabel(el){
+ var key=el.getAttribute('data-key');
+ var lab=$('v29val-'+key);
+ if(lab)lab.textContent=v29FmtVal(el.getAttribute('data-fmt'),el.value);
+ if(key==='ui_font_size')v29ApplyFont(el.value); /* টানলেই দেখা যাক */
+}
+window.v29Set=v29Set;
+window.v29SetNum=v29SetNum;
+window.v29RangeLabel=v29RangeLabel;
+
+/* ---------- 4. সারি বানানোর helper (বিদ্যমান sel()/setrow ধরনে) ---------- */
+function v29Wrap(search,inner){
+ return '<div class="v29-filter" data-search="'
+  +esc(String(search||'').toLowerCase())+'">'+inner+'</div>';
+}
+function v29Row(key,label,sub,control,extra){
+ return v29Wrap(label+' '+(sub||'')+' '+key+' '+(extra||''),
+  '<div class="setrow"><label>'+label
+  +(sub?'<small>'+sub+'</small>':'')+'</label>'+control
+  +'<span class="v29-saved" id="v29saved-'+key+'"></span></div>');
+}
+function v29SelRow(key,label,sub,options,extra,current){
+ var cur=(current!==undefined)?current:V29.settings[key];
+ return v29Row(key,label,sub,
+  sel('v29-'+key,options,cur,"v29Set('"+key+"',this.value,this)"),extra);
+}
+function v29TogRow(key,label,sub,extra){
+ return v29Row(key,label,sub,
+  '<input type="checkbox" class="v29-check" id="v29-'+key+'"'
+  +(V29.settings[key]?' checked':'')
+  +' onchange="v29Set(\''+key+'\',this.checked,this)">',extra);
+}
+function v29TextRow(key,label,sub,placeholder,extra){
+ return v29Row(key,label,sub,
+  '<input type="text" id="v29-'+key+'" value="'
+  +esc(V29.settings[key]||'')+'" placeholder="'+esc(placeholder||'')
+  +'" onchange="v29Set(\''+key+'\',this.value,this)">',extra);
+}
+function v29TimeRow(key,label,sub,extra){
+ return v29Row(key,label,sub,
+  '<input type="time" id="v29-'+key+'" value="'
+  +esc(V29.settings[key]||'')
+  +'" onchange="v29Set(\''+key+'\',this.value,this)">',extra);
+}
+function v29RangeRow(key,label,sub,min,max,step,fmt,extra){
+ var cur=V29.settings[key];
+ return v29Row(key,label,sub,
+  '<span class="v29-rangewrap"><input type="range" id="v29-'+key
+  +'" data-key="'+key+'" data-fmt="'+fmt+'" min="'+min+'" max="'+max
+  +'" step="'+step+'" value="'+esc(cur)
+  +'" oninput="v29RangeLabel(this)" onchange="v29SetNum(\''+key
+  +'\',this.value,this)"><span class="v29-val" id="v29val-'+key+'">'
+  +esc(v29FmtVal(fmt,cur))+'</span></span>',extra);
+}
+function v29Section(id,title,desc,inner,withReset){
+ return '<section class="v29-section" data-section="'+id
+  +'" data-title="'+esc((title+' '+(desc||'')).toLowerCase())+'">'
+  +'<div class="v29-sechead"><h3>'+title
+  +(desc?'<span class="v29-secdesc">'+desc+'</span>':'')+'</h3>'
+  +(withReset===false?''
+    :'<button type="button" class="v29-resetbtn" '
+     +'onclick="v29ResetSection(\''+id+'\')" '
+     +'title="এই বিভাগের সব সেটিং default মানে ফেরত যাবে">'
+     +'↩ default-এ ফেরত</button>')
+  +'</div>'+inner+'</section>';
+}
+function v29Subhead(text,extra){
+ return v29Wrap(text+' '+(extra||''),
+  '<div class="v29-subhead">'+text+'</div>');
+}
+
+/* ---------- 5. বিভাগ অনুযায়ী কার্ড ---------- */
+function v29GeneralHtml(){
+ var inner='<div class="card setgroup" id="set-general">'
+  +v29SelRow('ui_language','ভাষা',
+    'সখীর লেখার ভাষা। এখন মূলত বাংলাই চলবে — English বাছাইটা সেভ থাকবে।',
+    ['বাংলা','English'],'language english')
+  +v29SelRow('ui_theme','থিম',
+    'পর্দার রং। সিস্টেম বাছলে Windows-এর থিম অনুযায়ী নিজে বদলাবে।',
+    [['light','হালকা'],['dark','গাঢ়'],['system','সিস্টেমের মতো']],
+    'theme dark light রং ডার্ক')
+  +v29RangeRow('ui_font_size','লেখার আকার','13 থেকে 20 পর্যন্ত।',
+    13,20,1,'px','font size আকার')
+  +v29SelRow('start_page','শুরুর পেজ',
+    'অ্যাপ খুললেই প্রথমে কোন পেজ দেখাবে।',
+    [['chat','Chat (কথা)'],['feed','Feed'],['ideas','Ideas'],
+     ['goals','Goals'],['library','Library'],['identity','Identity'],
+     ['settings','Settings'],['channels','Channels']],
+    'start page home প্রথম')
+  +v29TogRow('tray_enabled','সিস্টেম tray-তে থাকো',
+    'Window বন্ধ করলেও সখী tray-তে লুকিয়ে থাকবে।','tray')
+  +v29TogRow('autostart_enabled','PC চালু হলেই নিজে চালু হও',
+    'Windows চালু হলেই সখী নিজে থেকে উঠবে।','autostart startup')
+  +'</div>';
+ return v29Section('general','⚙️ সাধারণ',
+  'ভাষা, থিম, শুরুর পেজ আর চালু হওয়ার ধরন',inner);
+}
+
+function v29ModelHtml(){
+ var s=V29.settings,st=(typeof S!=='undefined'&&S.status)||{};
+ var keySet=!!(V29.secrets.gemini_key_set||st.key_set);
+ var modelCur=(s.gemini_model_mode==='auto')?'auto':s.gemini_model;
+ var modelOpts=[['auto','auto (সেরা — quota শেষ হলে নিজে বদলাবে)'],
+  ['gemini-2.5-flash','gemini-2.5-flash'],
+  ['gemini-2.5-flash-lite','gemini-2.5-flash-lite']];
+ if(modelCur&&modelCur!=='auto'
+    &&!modelOpts.some(function(o){return o[0]===modelCur}))
+  modelOpts.push([modelCur,modelCur]);
+ var inner='<div class="card setgroup">'
+  +'<div id="set-brain">'
+  +v29Subhead('🧠 মাথা (Gemini key)','brain key api')
+  +v29Wrap('gemini key বসানো টেস্ট মোছা api',
+    '<p class="muted">'
+    +(keySet
+      ?'✅ ফ্রি Gemini key বসানো আছে — স্মার্ট উত্তর, গলা শোনা (STT) আর ছবি বোঝা চলবে।'
+      :'⚠️ Key বসানো নেই — অফলাইন উত্তর চলবে, কিন্তু গলা শোনা আর স্মার্ট উত্তরের জন্য ফ্রি key লাগবে।')
+    +' Key শুধু এই ল্যাপটপেই থাকে, কখনো দেখানো হয় না। ফ্রি key পাবে Google AI Studio থেকে।</p>'
+    +'<div class="row"><input id="keyInput" type="password" class="grow" '
+    +'placeholder="Gemini key বসাও…" autocomplete="off">'
+    +'<button type="button" class="primary" onclick="saveKey()">সেভ</button>'
+    +'<button type="button" onclick="testKey()">টেস্ট</button>'
+    +(keySet?'<button type="button" class="danger" '
+      +'onclick="clearKey()">key মোছো</button>':'')
+    +'</div><p id="keyOut" class="muted"></p>')
+  +v29SelRow('gemini_model','মডেল',
+    'auto = quota শেষ হলে নিজে অন্য মডেলে যাবে।',modelOpts,
+    'model flash',modelCur)
+  +v29RangeRow('model_temperature','সৃজনশীলতা (temperature)',
+    'কম = স্থির, মাপা উত্তর। বেশি = বৈচিত্র্যময়, কল্পনাপ্রবণ উত্তর।',
+    0,1,0.05,'temp','temperature')
+  +v29SelRow('reply_length','উত্তরের দৈর্ঘ্য','',
+    [['short','ছোট'],['normal','মাঝারি'],['long','লম্বা']],
+    'length দৈর্ঘ্য')
+  +'</div>'
+  +'<div id="set-reply">'
+  +v29Subhead('💬 উত্তর ও সম্বোধন','reply')
+  +v29SelRow('reply_style','উত্তরের ধরন','',
+    ['সংক্ষেপ','স্বাভাবিক','বিস্তারিত'],'style ধরন')
+  +v29SelRow('reply_language','উত্তরের ভাষা','',
+    ['বাংলা','Banglish','English'],'language ভাষা')
+  +v29TextRow('call_name','তোমাকে কী বলে ডাকবে',
+    'ফাঁকা রাখলে বাবু/জামাই জান বলে ডাকবে।','বাবু','name নাম ডাক')
+  +v29TextRow('city','শহর','আবহাওয়ার জন্য।','Kurigram','city শহর আবহাওয়া')
+  +'</div>'
+  +v29Subhead('💭 স্মৃতি','memory স্মৃতি মনে')
+  +v29TogRow('memory_enabled','স্মৃতি চালু রাখো',
+    'বন্ধ থাকলে সখী আগের কথা মনে রেখে উত্তর দেবে না, নতুন তথ্যও জমাবে না।',
+    'memory')
+  +v29Wrap('brain.md নিয়ম পরিচয় identity library সম্পাদনা',
+    '<div class="row" style="margin:8px 0">'
+    +'<button type="button" onclick="showView(\'library\')">'
+    +'🧠 brain.md সম্পাদনা (Library পেজে)</button>'
+    +'<button type="button" onclick="showView(\'identity\')">'
+    +'🌸 পরিচয় পেজে যাও</button></div>'
+    +'<p class="muted">brain.md-তে লেখা স্থায়ী নিয়ম সখী প্রতিবার মানে — '
+    +'ওটা Library পেজে সম্পাদনা করা যায়।</p>')
+  +v29Wrap('স্মৃতি memory facts notes মোছা ভুলে',
+    '<div id="v29MemBox"><p class="muted">স্মৃতি আনছি…</p></div>'
+    +'<div class="row" style="margin-top:10px">'
+    +'<button type="button" onclick="v29LoadMemory()">↻ স্মৃতি আবার আনো</button>'
+    +'<button type="button" class="danger" onclick="v29MemClear()">'
+    +'সব স্মৃতি মুছো</button></div>')
+  +'</div>';
+ return v29Section('model','🧠 মডেল ও বুদ্ধি',
+  'Gemini key, মডেল, উত্তরের ধরন আর স্মৃতি',inner);
+}
+
+function v29VoiceHtml(){
+ var st=(typeof S!=='undefined'&&S.status)||{};
+ var voiceCard='<div class="card setgroup" id="set-voice">'
+  +v29Subhead('🎙️ গলা','voice tts গলা')
+  +v29SelRow('tts_engine','গলার ইঞ্জিন',
+    'Edge → Google → ব্রাউজার, নিজে নিজে fallback।',
+    [['edge','Edge (সেরা)'],['gemini','Gemini'],['browser','ব্রাউজার']],
+    'tts engine')
+  +v29SelRow('tts_voice','Edge গলা','',
+    [['bn-BD-NabanitaNeural','নাবনিতা (নারী)'],
+     ['bn-IN-TanishaaNeural','তানিশা (নারী)'],
+     ['bn-BD-PradeepNeural','প্রদীপ (পুরুষ)']],'voice গলা')
+  +v29SelRow('gemini_voice','Gemini গলা','',
+    ['Aoede','Kore','Leda','Callirrhoe','Puck'],'voice গলা')
+  +v29SelRow('tts_preset','গলার ধরন',
+    'সখী নরম = ধীর, মিষ্টি, আপন (default)। বসালে নিচের pitch-ও সেই অনুযায়ী বসে।',
+    ['সখী নরম','মিষ্টি','স্বাভাবিক','প্রাণবন্ত'],'preset ধরন')
+  +v29RangeRow('voice_rate','গলার গতি','',0.8,1.2,0.02,'pct','rate গতি')
+  +v29RangeRow('voice_pitch_pct','গলার সুর (pitch)',
+    'বেশি = চিকন/উঁচু সুর, কম = ভারী সুর।',-20,20,1,'pitch','pitch সুর')
+  +v29Wrap('গলা টেস্ট test voice শোনো',
+    '<div class="row" style="margin-top:10px">'
+    +'<button type="button" class="primary" onclick="testVoice()">'
+    +'▶ গলা টেস্ট</button>'
+    +'<span class="muted">'+esc(st.voice_engine||'')+'</span></div>')
+  +'</div>';
+ /* #set-mic: micDiagnostic বোতাম ও #diagOut সরাসরি সন্তান —
+    v2.8-এর observer এখানে "পূর্ণ ভয়েস যাচাই" বোতাম বসায়। */
+ var micCard='<div class="card setgroup" id="set-mic">'
+  +v29Subhead('🎤 মাইক','mic microphone মাইক')
+  +v29Row('mic_device_id','কোন মাইক ব্যবহার করবে',
+    'বাছাই করলেই সেভ হবে; পরের কল/ডিক্টেশন থেকে ওই মাইক চলবে। '
+    +'মাইকটা না পেলে সখী নিজে default মাইকে ফিরে যাবে।',
+    '<select id="v29MicSel" onchange="v29Set(\'mic_device_id\','
+    +'this.value,this)"><option value="">সিস্টেমের default মাইক</option>'
+    +'</select>','mic device মাইক বাছাই')
+  +v29Wrap('মাইক তালিকা অনুমতি list permission',
+    '<p class="muted" id="v29MicNote">মাইকের তালিকা আনছি…</p>'
+    +'<div class="row"><button type="button" '
+    +'onclick="v29LoadMics(true)">🎤 তালিকা আনো (অনুমতি চাইবে)</button>'
+    +'</div>')
+  +v29SelRow('voice_mode','কলে কথা বলার ধরন',
+    'হাত-খালি = বললেই সখী শুনবে। চেপে ধরে বলো = বোতাম চেপে ধরে '
+    +'বলতে হবে, ছাড়লেই পাঠাবে (শোরগোলের জায়গায় ভালো)।',
+    [['handsfree','হাত-খালি (বললেই শুনবে)'],
+     ['ptt','চেপে ধরে বলো (push-to-talk)']],'ptt push talk ধরন')
+  +v29TogRow('wake_word','ডাকলেই সাড়া (wake word)',
+    'চালু থাকলে নাম ধরে ডাকলেই সখী শুনতে শুরু করবে।','wake ডাক')
+  +v29TogRow('echo_guard','প্রতিধ্বনি পাহারা (echo guard)',
+    'সখীর নিজের গলা মাইকে ঢুকে যাতে নিজেকেই উত্তর না দেয়।',
+    'echo প্রতিধ্বনি')
+  +v29Wrap('মাইক টেস্ট diagnostic যাচাই',
+    '<p class="muted">কলে গলা না নিলে আগে এই টেস্টটা চালাও — কোন ধাপে '
+    +'আটকাচ্ছে সেটা আলাদা করে দেখাবে।</p>')
+  +'<button type="button" class="primary" '
+  +'onclick="micDiagnostic()">মাইক টেস্ট চালাও</button>'
+  +'<div id="diagOut" class="diag" style="margin-top:10px"></div>'
+  +v29Wrap('windows মাইক অনুমতি privacy',
+    '<p class="muted" style="margin-top:12px"><b>Windows-এ মাইক বন্ধ '
+    +'থাকলে:</b> Settings → Privacy &amp; security → Microphone → '
+    +'তিনটি toggle-ই On করো, বিশেষ করে "Let desktop apps access '
+    +'your microphone"।</p>')
+  +'</div>';
+ return v29Section('voice','🎙️ ভয়েস',
+  'গলা, মাইক বাছাই আর কলে কথা বলার ধরন',voiceCard+micCard);
+}
+
+function v29NotifyHtml(){
+ var st=(typeof S!=='undefined'&&S.status)||{};
+ var sched=(typeof schedText==='function')?schedText(st.scheduled):'';
+ var inner='<div class="card setgroup" id="set-time">'
+  +v29TogRow('notify_task_done','কাজ শেষ হলে জানাও','',
+    'notify task কাজ')
+  +v29TogRow('notify_approval','অনুমতি লাগলে জানাও',
+    'মোছা/পাঠানোর মতো কাজে তোমার অনুমতি চাইলে।','notify approval অনুমতি')
+  +v29TogRow('notify_scheduled','Scheduled কাজের খবর জানাও','',
+    'notify scheduled')
+  +v29TogRow('notify_sound','জানানোর সময় শব্দ করো',
+    'ছোট্ট একটা টুং শব্দ হবে।','sound শব্দ')
+  +v29Wrap('নোটিফিকেশন টেস্ট অনুমতি permission notification',
+    '<div class="row" style="margin:8px 0">'
+    +'<button type="button" onclick="v29TestNotify()">'
+    +'🔔 টেস্ট নোটিফিকেশন পাঠাও</button>'
+    +'<button type="button" onclick="v29NotifPerm()">'
+    +'সিস্টেম নোটিফিকেশনের অনুমতি দাও</button>'
+    +'<span class="muted" id="v29NotifState"></span></div>')
+  +v29Subhead('🌙 বিরক্ত কোরো না (DND)','dnd বিরক্ত')
+  +v29TimeRow('dnd_start','DND শুরু',
+    'এই সময়ে শব্দ আর সিস্টেম নোটিফিকেশন আসবে না; অ্যাপের ভেতরের '
+    +'বার্তা ঠিকই দেখাবে। ফাঁকা = বন্ধ।','dnd')
+  +v29TimeRow('dnd_end','DND শেষ','','dnd')
+  +v29Subhead('⏰ চুপ থাকার সময় ও schedule','quiet schedule সময়')
+  +v29TimeRow('quiet_start','চুপ থাকার সময় শুরু',
+    'এই সময়ে সখী নিজে থেকে খোঁজ নেবে না।','quiet')
+  +v29TimeRow('quiet_end','চুপ থাকার সময় শেষ','','quiet')
+  +v29TogRow('morning_study','সকালের পড়ার খোঁজ','',
+    'morning study সকাল পড়া')
+  +v29Wrap('scheduled কাজ তালিকা',
+    '<p class="muted">Scheduled কাজ অ্যাপ খোলা থাকলেই চলবে — ল্যাপটপ '
+    +'বন্ধ থাকলে চলবে না, এটা সৎ সীমা।</p>'
+    +'<div id="schedList" class="muted">'+esc(sched)+'</div>')
+  +'</div>';
+ return v29Section('notifications','🔔 নোটিফিকেশন',
+  'কখন জানাবে, কখন চুপ থাকবে',inner);
+}
+
+function v29KeyRow(label,set,which,extra){
+ var btn='';
+ if(which==='gemini'||which==='youtube')
+  btn='<button type="button" class="danger" '
+   +(set?'':'disabled style="opacity:.45" ')
+   +'onclick="v29KeyClear(\''+which+'\')">মুছো</button>';
+ else if(which==='telegram')
+  btn='<button type="button" onclick="openSettingsAt(\'phone\')">'
+   +'সেটআপে যাও</button>';
+ else if(which==='whatsapp')
+  btn='<button type="button" onclick="showView(\'channels\')">'
+   +'সেটআপে যাও</button>';
+ return v29Wrap(label+' key token '+(extra||''),
+  '<div class="setrow"><label>'+label+'<small>'
+  +(set?'বসানো আছে (মান দেখানো হয় না)':'বসানো নেই')
+  +'</small></label><span class="v29-statusdot'+(set?' on':'')
+  +'"></span>'+btn+'</div>');
+}
+function v29PrivacyHtml(){
+ var sec=V29.secrets;
+ var inner='<div class="card setgroup" id="set-safe">'
+  +v29Subhead('🛡️ অনুমতি','permission অনুমতি')
+  +v29Wrap('অনুমতি ব্যাখ্যা approvals',
+    '<p class="muted">নিচের toggle চালু থাকলে ওই কাজের আগে সখী '
+    +'তোমার অনুমতি চাইবে (Approvals প্যানেলে আসবে)। বন্ধ করলে '
+    +'না জিজ্ঞেস করেই করবে — সাবধানে বাবু।</p>')
+  +v29TogRow('perm_send','কিছু পাঠানোর আগে অনুমতি চাও',
+    'বার্তা, ইমেইল, পোস্ট — যেকোনো পাঠানো।','perm send পাঠানো')
+  +v29TogRow('perm_delete','মোছার আগে অনুমতি চাও',
+    'ফাইল বা তথ্য মোছা।','perm delete মোছা')
+  +v29TogRow('perm_code','কোড/কমান্ড চালানোর আগে অনুমতি চাও','',
+    'perm code কোড')
+  +v29TogRow('perm_money','টাকা-খরচের আগে অনুমতি চাও','',
+    'perm money টাকা খরচ')
+  +v29TogRow('guest_mode','অতিথি মোড',
+    'স্মৃতি/কথা লুকিয়ে রাখে — অন্য কেউ পর্দা দেখলে কাজে লাগে।',
+    'guest অতিথি')
+  +v29TogRow('voice_guardian','ভয়েস পাহারা',
+    'অচেনা গলা শুনলে সাড়া দেবে না।','voice guardian গলা পাহারা')
+  +v29Subhead('🔑 Key ব্যবস্থাপনা','key token')
+  +v29KeyRow('Gemini key',!!sec.gemini_key_set,'gemini')
+  +v29KeyRow('YouTube key',!!sec.youtube_key_set,'youtube')
+  +v29KeyRow('Telegram bot',!!sec.telegram_configured,'telegram')
+  +v29KeyRow('WhatsApp',!!sec.whatsapp_configured,'whatsapp')
+  +v29Subhead('🔐 PIN বদলাও','pin পিন')
+  +v29Wrap('pin বদল পিন password',
+    '<p class="muted">নতুন PIN ৪ থেকে ৮টা অঙ্কের হতে হবে। বদলালে '
+    +'এই পেজেও নতুন PIN-টাই চলবে।</p>'
+    +'<div class="row"><input id="v29PinCur" type="password" '
+    +'inputmode="numeric" placeholder="বর্তমান PIN" '
+    +'autocomplete="current-password" style="width:170px">'
+    +'<input id="v29PinNew" type="password" inputmode="numeric" '
+    +'placeholder="নতুন PIN (৪–৮ অঙ্ক)" autocomplete="new-password" '
+    +'style="width:190px">'
+    +'<button type="button" class="primary" '
+    +'onclick="v29PinChange()">PIN বদলাও</button></div>')
+  +v29Subhead('💾 তোমার ডেটা','data ডেটা ব্যাকআপ')
+  +v29Wrap('ডেটা রপ্তানি আমদানি export import backup ব্যাকআপ',
+    '<p class="muted">রপ্তানি করা ফাইলে key/token থাকে না। আমদানি '
+    +'করলে বর্তমান তথ্যের উপর ব্যাকআপটা বসবে।</p>'
+    +'<div class="row">'
+    +'<button type="button" class="primary" onclick="v29Export()">'
+    +'⬇ ডেটা রপ্তানি করো</button>'
+    +'<label style="border:1px solid var(--line);border-radius:10px;'
+    +'padding:7px 12px;cursor:pointer;background:var(--panel)">'
+    +'⬆ ডেটা আমদানি করো'
+    +'<input type="file" accept=".json,application/json" '
+    +'style="display:none" onchange="v29ImportFile(this)"></label>'
+    +'<button type="button" onclick="backupExport()">'
+    +'💾 ব্যাকআপ নামাও (আগের পথ)</button></div>')
+  +v29Wrap('সব ডেটা মোছা wipe মুছো danger',
+    '<div class="v29-dangerbox"><h4>⚠️ সব ডেটা মোছা</h4>'
+    +'<p class="muted">কথা, স্মৃতি, নোট, পরিচয় — তোমার সব তথ্য মুছে '
+    +'যাবে। মোছার আগে backups ফোল্ডারে snapshot রাখা হবে, সেখান '
+    +'থেকে ফেরত আনা যাবে। config (key সহ) আর PIN অক্ষত থাকবে। '
+    +'নিশ্চিত হতে নিচে ঠিক <b>মুছো</b> লিখো।</p>'
+    +'<div class="row"><input id="v29WipeText" type="text" '
+    +'placeholder="মুছো লিখো" style="width:170px">'
+    +'<button type="button" class="danger" onclick="v29Wipe()">'
+    +'সব ডেটা মুছো</button></div>'
+    +'<div id="v29WipeOut" style="margin-top:10px"></div></div>')
+  +'</div>';
+ return v29Section('privacy','🛡️ গোপনীয়তা ও অনুমতি',
+  'অনুমতি, PIN, key আর তোমার ডেটা',inner);
+}
+
+function v29ChannelsHtml(){
+ var ch=V29.channels||{},tg=ch.telegram||{},wa=ch.whatsapp||{};
+ var st=(typeof S!=='undefined'&&S.status)||{};
+ var tgConfigured=!!(tg.configured||st.telegram_configured);
+ var inner='<div class="card setgroup" id="set-phone">'
+  +v29Subhead('✈️ Telegram (ফোন remote)','telegram ফোন')
+  +v29Wrap('telegram অবস্থা status',
+    '<p class="muted"><span class="v29-statusdot'
+    +(tgConfigured&&V29.settings.telegram_enabled?' on':'')
+    +'"></span>'+(tgConfigured?'বসানো আছে':'বসানো নেই')
+    +(V29.settings.telegram_enabled?' · চালু':' · বন্ধ')
+    +'। বাইরে থেকে ফোনে সখীকে বলতে Telegram bot লাগবে। Token শুধু '
+    +'এখানেই বসবে, এই ল্যাপটপেই থাকবে। ল্যাপটপ চালু থাকতে হবে।</p>')
+  +v29TogRow('telegram_enabled','Telegram channel চালু রাখো','',
+    'telegram enabled')
+  +v29Wrap('telegram token chat id সেভ',
+    '<div class="row"><input id="tgToken" type="password" class="grow" '
+    +'placeholder="Bot token (বসানো থাকলে খালি রাখো)" '
+    +'autocomplete="off">'
+    +'<input id="tgChat" placeholder="Chat ID" style="width:140px">'
+    +'</div><div class="row" style="margin-top:10px">'
+    +'<button type="button" class="primary" '
+    +'onclick="saveTelegram(true)">সেভ করে চালু করো</button>'
+    +'<button type="button" onclick="saveTelegram(false)">'
+    +'বন্ধ রাখো</button></div>')
+  +v29Wrap('phone qr wifi ফোন',
+    '<div class="row" style="margin-top:14px">'
+    +'<button type="button" onclick="phoneQr()">'
+    +'📱 একই Wi-Fi-তে ফোনে খোলো (QR)</button></div>'
+    +'<div id="qrOut"></div>')
+  +v29Subhead('💬 WhatsApp','whatsapp')
+  +v29Wrap('whatsapp অবস্থা status verified',
+    '<p class="muted"><span class="v29-statusdot'
+    +(wa.configured&&V29.settings.whatsapp_enabled?' on':'')
+    +'"></span>'+(wa.configured?'বসানো আছে':'বসানো নেই')
+    +(wa.verified?' · যাচাই হয়েছে':'')
+    +(V29.settings.whatsapp_enabled?' · চালু':' · বন্ধ')
+    +'। Official Business Cloud API — ধাপে ধাপে add করা, token '
+    +'বসানো আর যাচাই Channels পেজে।</p>')
+  +v29TogRow('whatsapp_enabled','WhatsApp channel চালু রাখো','',
+    'whatsapp enabled')
+  +v29Wrap('whatsapp add channels সেটআপ',
+    '<div class="row" style="margin:8px 0">'
+    +'<button type="button" class="primary" '
+    +'onclick="showView(\'channels\')">WhatsApp add করো</button>'
+    +'<button type="button" onclick="showView(\'channels\')">'
+    +'Channels পেজে যাও</button></div>')
+  +'</div>';
+ return v29Section('channels','💬 চ্যানেল',
+  'Telegram আর WhatsApp-এ সখীর সঙ্গে যোগাযোগ',inner);
+}
+
+function v29ShortcutRowsHtml(){
+ return V29_SHORTCUT_DEFS.map(function(d){
+  var combo=(V29.shortcuts||{})[d.id]||'';
+  return '<div class="setrow"><label>'+d.label
+   +'<small>'+d.hint+'</small></label>'
+   +'<button type="button" class="v29-kbd'+(combo?'':' empty')
+   +'" id="v29kbd-'+d.id+'" onclick="v29ShortcutCapture(\''+d.id
+   +'\',this)" title="চাপ দিয়ে নতুন কী-সমষ্টি বসাও">'
+   +esc(combo||'বসানো নেই — চাপ দিয়ে বসাও')+'</button>'
+   +(combo?'<button type="button" class="danger" '
+     +'onclick="v29ShortcutClear(\''+d.id+'\')">মুছো</button>':'')
+   +'</div>';
+ }).join('');
+}
+function v29ShortcutsHtml(){
+ var inner='<div class="card setgroup" id="set-shortcuts">'
+  +v29Wrap('শর্টকাট shortcut keyboard কী ব্যাখ্যা',
+    '<p class="muted">কোনো সারির বোতামে চাপ দিয়ে তারপর কী-সমষ্টি '
+    +'চাপলেই বসে যাবে (Esc = বাতিল)। ফাঁকা মানে ওই শর্টকাট বন্ধ। '
+    +'আগের <b>Alt+1</b> (বাম মেনু), <b>Alt+2</b> (Main chat কলাম), '
+    +'<b>Alt+3</b> (ডান tray), <b>Ctrl+K</b> (খোঁজ) আর <b>Ctrl+B</b> '
+    +'(বাম মেনু) আগের মতোই চলবে — ওগুলো অন্য কাজে বসানো যাবে না। '
+    +'<span class="v29-saved" id="v29saved-shortcuts"></span></p>')
+  +v29Wrap('শর্টকাট shortcut toggle search settings call new chat প্যানেল',
+    '<div id="v29ShortcutList">'+v29ShortcutRowsHtml()+'</div>')
+  +'</div>';
+ return v29Section('shortcuts','⌨️ শর্টকাট',
+  'কীবোর্ড দিয়ে তাড়াতাড়ি কাজ',inner);
+}
+
+function v29AdvancedHtml(){
+ var inner='<div class="card setgroup" id="set-advanced">'
+  +v29TogRow('watchdog_enabled','পাহারাদার (watchdog)',
+    'অ্যাপ আটকে গেলে নিজে আবার চালু করবে।','watchdog পাহারা')
+  +v29RangeRow('watchdog_max_per_hour','ঘণ্টায় সর্বোচ্চ restart',
+    '0 মানে restart করবে না।',0,10,1,'plain','watchdog restart')
+  +v29TogRow('scout_enabled','Scout (ওয়েব খোঁজ)',
+    'ডান প্যানেলের Scout দিয়ে ওয়েব খুঁজতে পারবে।','scout ওয়েব খোঁজ')
+  +v29TogRow('auto_self_upgrade','নিজে নিজে আপগ্রেড',
+    'নতুন সংস্করণ এলে নিজে বসিয়ে নেবে।','upgrade আপগ্রেড')
+  +v29TogRow('bridge_enabled','Bridge সংযোগ',
+    'বাইরের টুলের সঙ্গে সেতু-সংযোগ চালু থাকবে।','bridge')
+  +v29TogRow('computer_use_enabled','কম্পিউটার ব্যবহার',
+    'সখী স্ক্রিন দেখে মাউস/কীবোর্ড চালাতে পারবে — বুঝে চালু করো বাবু।',
+    'computer use স্ক্রিন')
+  +v29TogRow('away_mode','দূরে আছি মোড',
+    'তুমি না থাকলেও সখী কাজ এগিয়ে রাখবে।','away দূরে')
+  +v29Subhead('🧪 পরীক্ষামূলক','experimental পরীক্ষা')
+  +v29TogRow('exp_compact_chat','ঘন চ্যাট (compact)',
+    'কথার ফাঁক কমিয়ে এক পর্দায় বেশি কথা দেখাবে।','compact ঘন')
+  +v29TogRow('exp_animations','Animation চালু রাখো',
+    'বন্ধ করলে সব নড়াচড়া/transition বন্ধ হয়ে যাবে।',
+    'animation নড়াচড়া')
+  +v29Subhead('📜 লগ','log লগ')
+  +v29Wrap('লগ log error দেখা',
+    '<div class="row"><select id="v29LogName">'
+    +'<option value="changelog">changelog</option>'
+    +'<option value="gemini-error">gemini-error</option>'
+    +'<option value="stt-error">stt-error</option>'
+    +'<option value="voice-error">voice-error</option>'
+    +'<option value="sokhi-app">sokhi-app</option></select>'
+    +'<button type="button" onclick="v29Logs()">লগ দেখো</button></div>'
+    +'<div class="v29-logbox" id="v29LogOut">'
+    +'লগ বেছে "লগ দেখো" চাপো বাবু। key/token থাকলে ঢাকা থাকবে।</div>')
+  +v29Subhead('🩺 Diagnostic','diagnostic রিপোর্ট')
+  +v29Wrap('diagnostic রিপোর্ট report ডাউনলোড',
+    '<div class="row"><button type="button" '
+    +'onclick="v29Diagnostic()">রিপোর্ট বানাও</button>'
+    +'<button type="button" id="v29DiagDl" style="display:none" '
+    +'onclick="v29DiagDownload()">⬇ রিপোর্ট নামাও</button></div>'
+    +'<div class="v29-logbox" id="v29DiagOut">'
+    +'সংস্করণ, সেটিংসের সারাংশ আর health check — key ছাড়া।</div>')
+  +v29Subhead('🧹 পরিষ্কার ও index','cache index')
+  +v29Wrap('cache ক্যাশ index rebuild পরিষ্কার',
+    '<div class="row"><button type="button" '
+    +'onclick="v29CacheClear()">ক্যাশ মুছো</button>'
+    +'<button type="button" onclick="v29IndexRebuild()">'
+    +'খোঁজার index আবার বানাও</button>'
+    +'<span class="muted" id="v29AdvOut"></span></div>')
+  +'</div>';
+ return v29Section('advanced','🛠️ অ্যাডভান্স / ডেভেলপার',
+  'পাহারাদার, পরীক্ষামূলক জিনিস, লগ আর diagnostic',inner);
+}
+
+function v29AboutHtml(){
+ var st=(typeof S!=='undefined'&&S.status)||{};
+ var ver=V29.version||st.version||'2.9.0';
+ var lines=V29.changelog||[];
+ var inner='<div class="card setgroup" id="set-about">'
+  +v29Wrap('সংস্করণ version about সম্পর্কে',
+    '<p style="font-size:16px;margin:4px 0"><b>Sokhi Desktop</b> '
+    +'· ভার্সন v'+esc(ver)+'</p>'
+    +'<p class="muted">তোমার নিজের AI সঙ্গী — সব তথ্য এই ল্যাপটপেই '
+    +'থাকে।</p>')
+  +v29Wrap('আপগ্রেড health check ডাক্তার upgrade',
+    '<div class="row" style="margin:10px 0">'
+    +'<button type="button" onclick="upgradeCheck()">'
+    +'⬆️ আপগ্রেড চেক করো</button>'
+    +'<button type="button" onclick="doctorCheck()">'
+    +'🩺 নিজের ডাক্তার (health check)</button></div>'
+    +'<div id="safeOut"></div>')
+  +v29Subhead('📝 কী বদলেছে (changelog)','changelog বদল')
+  +v29Wrap('changelog বদল ইতিহাস',
+    '<div id="v29ChangelogBox">'
+    +(lines.length
+      ?'<ul class="v29-changelog">'+lines.map(function(ln){
+         return '<li>'+esc(ln)+'</li>'}).join('')+'</ul>'
+      :'<p class="muted">changelog এখনো পাইনি।</p>')
+    +'</div><div class="row" style="margin-top:10px">'
+    +'<button type="button" onclick="v29Changelog()">'
+    +'↻ changelog আবার আনো</button></div>')
+  +'</div>';
+ /* সম্পর্কে বিভাগে রিসেট করার মতো সেটিং নেই — তাই বোতামও নেই */
+ return v29Section('about','🌸 সম্পর্কে',
+  'সংস্করণ, আপগ্রেড আর কী বদলেছে',inner,false);
+}
+
+/* ---------- 6. পুরো পেজ সাজানো + loadSettings override ---------- */
+function v29RenderSettings(err){
+ var wrap=$('settingsWrap');if(!wrap)return;
+ wrap.innerHTML=
+  '<div class="v29-searchbar"><div class="row">'
+  +'<input id="v29Search" type="search" '
+  +'placeholder="🔍 সেটিংস খোঁজো… (যেমন: থিম, মাইক, PIN, শর্টকাট)" '
+  +'value="'+esc(V29.searchQuery||'')+'" '
+  +'oninput="v29Filter(this.value)" autocomplete="off">'
+  +'</div><div class="v29-savedbar" id="v29SavedBar"></div></div>'
+  +(err?'<div class="v29-banner">⚠️ '+esc(err)
+     +' — নিচে শেষ জানা/default মান দেখাচ্ছি; বদলাতে গেলে সেভ '
+     +'নাও হতে পারে। <button type="button" '
+     +'onclick="loadSettings()">আবার চেষ্টা করো</button></div>':'')
+  +v29GeneralHtml()+v29ModelHtml()+v29VoiceHtml()+v29NotifyHtml()
+  +v29PrivacyHtml()+v29ChannelsHtml()+v29ShortcutsHtml()
+  +v29AdvancedHtml()+v29AboutHtml()
+  +'<div id="v29NoResult">কিছু পেলাম না বাবু — অন্য শব্দে খোঁজো।</div>';
+ v29Filter(V29.searchQuery||'');
+ v29UpdateNotifState();
+}
+var _v29OrigLoadSettings=window.loadSettings;
+async function loadSettingsV29(){
+ var wrap=$('settingsWrap');if(!wrap)return;
+ wrap.innerHTML='<div class="card"><p class="muted">'
+  +'সেটিংস আনছি বাবু…</p></div>';
+ if(typeof refreshStatus==='function'){
+  try{await refreshStatus()}catch(e){}
+ }
+ var r=null,err='';
+ try{r=await v29('settings_get')}
+ catch(e){err='সার্ভারের সাথে যোগাযোগ হলো না'}
+ if(r&&r.ok!==false&&r.settings)v29Ingest(r);
+ else err=(r&&r.error)||err||'সেটিংস আনা গেল না';
+ v29RenderSettings(err);
+ v29LoadMics(false);
+ v29LoadMemory();
+}
+window.loadSettings=loadSettingsV29;
+
+async function v29ResetSection(section){
+ var titles={general:'সাধারণ',model:'মডেল ও বুদ্ধি',voice:'ভয়েস',
+  notifications:'নোটিফিকেশন',privacy:'গোপনীয়তা ও অনুমতি',
+  channels:'চ্যানেল',shortcuts:'শর্টকাট',
+  advanced:'অ্যাডভান্স / ডেভেলপার'};
+ if(!confirm((titles[section]||section)
+    +' বিভাগের সব সেটিং default মানে ফেরত যাবে। সত্যি?'))return;
+ var r=null;
+ try{r=await v29('settings_reset',{section:section})}
+ catch(e){r={ok:false,error:'সার্ভারের সাথে যোগাযোগ হলো না'}}
+ if(r&&r.ok){
+  if(r.settings){
+   V29.settings=Object.assign({},V29_DEFAULTS,r.settings);
+   V29.shortcuts=Object.assign({},V29_DEFAULTS.shortcuts,
+    V29.settings.shortcuts||{});
+   V29.settings.shortcuts=V29.shortcuts;
+   v29ApplyAllSettings();
+  }
+  toast('default-এ ফেরত গেছে বাবু ✓');
+  loadSettingsV29();
+ }else toast((r&&r.error)||'রিসেট হলো না বাবু');
+}
+window.v29ResetSection=v29ResetSection;
+
+/* খোঁজা: মিলে যাওয়া সারি/বিভাগ দেখাও, বাকি লুকাও */
+function v29Filter(q){
+ V29.searchQuery=q||'';
+ q=String(q||'').trim().toLowerCase();
+ var anyVisible=false;
+ document.querySelectorAll('.v29-section').forEach(function(sec){
+  var title=sec.getAttribute('data-title')||'';
+  var titleMatch=!!q&&title.indexOf(q)>=0;
+  var vis=0;
+  sec.querySelectorAll('.v29-filter').forEach(function(it){
+   var hay=it.getAttribute('data-search')||'';
+   var show=!q||titleMatch||hay.indexOf(q)>=0;
+   it.classList.toggle('v29-hidden',!show);
+   if(show)vis++;
+  });
+  sec.classList.toggle('v29-hidden',!!q&&vis===0);
+  if(vis)anyVisible=true;
+ });
+ var none=$('v29NoResult');
+ if(none)none.style.display=(q&&!anyVisible)?'block':'none';
+}
+window.v29Filter=v29Filter;
+
+/* ---------- 7. মাইক বাছাই + getMic override + push-to-talk ---------- */
+async function v29LoadMics(requestPerm){
+ var selEl=$('v29MicSel'),note=$('v29MicNote');
+ if(!selEl)return;
+ if(!navigator.mediaDevices
+    ||!navigator.mediaDevices.enumerateDevices){
+  if(note)note.textContent='এই উইন্ডোতে মাইকের তালিকা আনার ব্যবস্থা '
+   +'নেই বাবু — Chrome-এ http://127.0.0.1:8765 খুললে পাওয়া যাবে। '
+   +'ততক্ষণ সিস্টেমের default মাইকই চলবে।';
+  return;
+ }
+ if(requestPerm){
+  try{
+   var stream=await navigator.mediaDevices.getUserMedia({audio:true});
+   stream.getTracks().forEach(function(t){t.stop()});
+  }catch(e){
+   if(note)note.textContent='মাইকের অনুমতি পেলাম না বাবু। '
+    +(typeof micErrorText==='function'?micErrorText(e):'');
+   return;
+  }
+ }
+ try{
+  var devs=await navigator.mediaDevices.enumerateDevices();
+  var mics=devs.filter(function(d){return d.kind==='audioinput'});
+  var usable=mics.filter(function(d){return d.deviceId});
+  var cur=V29.settings.mic_device_id||'';
+  var html='<option value="">সিস্টেমের default মাইক</option>';
+  usable.forEach(function(d,i){
+   html+='<option value="'+esc(d.deviceId)+'"'
+    +(d.deviceId===cur?' selected':'')+'>'
+    +esc(d.label||('মাইক '+(i+1)))+'</option>';
+  });
+  if(cur&&!usable.some(function(d){return d.deviceId===cur}))
+   html+='<option value="'+esc(cur)+'" selected>'
+    +'আগে বাছাই করা মাইক (এখন পাওয়া যাচ্ছে না — default চলবে)'
+    +'</option>';
+  selEl.innerHTML=html;
+  if(note){
+   if(!mics.length)
+    note.textContent='কোনো মাইক পেলাম না বাবু — হেডফোন/মাইক '
+     +'লাগানো আছে কিনা দেখো।';
+   else if(!usable.length||!usable.some(function(d){return d.label}))
+    note.textContent='মাইক আছে, কিন্তু নাম দেখতে অনুমতি লাগবে — '
+     +'"তালিকা আনো" চাপলে অনুমতি চেয়ে নামসহ তালিকা আনবো।';
+   else
+    note.textContent=usable.length+'টা মাইক পেয়েছি। বাছাই করলেই '
+     +'সেভ হয়ে যাবে, পরের কল থেকে ওই মাইক চলবে।';
+  }
+ }catch(e){
+  if(note)note.textContent='মাইকের তালিকা আনা গেল না বাবু ('
+   +((e&&e.name)||'অজানা')+')।';
+ }
+}
+window.v29LoadMics=v29LoadMics;
+
+var _v29OrigGetMic=window.getMic;
+async function getMicV29(){
+ var id=V29.settings.mic_device_id;
+ if(id&&navigator.mediaDevices
+    &&navigator.mediaDevices.getUserMedia){
+  try{
+   return await navigator.mediaDevices.getUserMedia({audio:{
+    echoCancellation:true,noiseSuppression:true,
+    autoGainControl:true,deviceId:{exact:id}}});
+  }catch(e){
+   /* বাছাই করা মাইকটা নেই/ব্যস্ত — default মাইকে ফিরে যাও;
+      অনুমতির সমস্যা হলে মূল getMic-ই সঠিক error দেবে */
+   return _v29OrigGetMic();
+  }
+ }
+ return _v29OrigGetMic();
+}
+if(typeof _v29OrigGetMic==='function')window.getMic=getMicV29;
+
+var _v29OrigStartRec=window.startRec;
+var _v29PttHintAt=0;
+function startRecV29(){
+ if(V29.settings.voice_mode==='ptt'
+    &&!(window.V28&&window.V28.ptt)){
+  /* push-to-talk মোডে VAD নিজে থেকে রেকর্ড শুরু করবে না */
+  var now=Date.now();
+  if(typeof call!=='undefined'&&call.on&&!call.busy
+     &&now-_v29PttHintAt>4000
+     &&typeof setCallState==='function'){
+   _v29PttHintAt=now;
+   setCallState('listening',
+    'চেপে-ধরে-বলো বোতাম চেপে ধরে বলো বাবু');
+  }
+  return;
+ }
+ return _v29OrigStartRec();
+}
+if(typeof _v29OrigStartRec==='function')window.startRec=startRecV29;
+
+/* ---------- 8. শর্টকাট: বসানো, মোছা, প্রয়োগ ---------- */
+function v29ComboFromEvent(e){
+ if(!e.key||['Control','Alt','Shift','Meta'].indexOf(e.key)>=0)
+  return '';
+ var parts=[];
+ if(e.ctrlKey||e.metaKey)parts.push('Ctrl');
+ if(e.altKey)parts.push('Alt');
+ if(e.shiftKey)parts.push('Shift');
+ var key=e.key;
+ if(key===' ')key='Space';
+ else if(key.length===1)key=key.toUpperCase();
+ var isF=/^F\d{1,2}$/.test(key);
+ if(!parts.length&&!isF)return '';
+ if(parts.length===1&&parts[0]==='Shift'&&!isF)return '';
+ parts.push(key);
+ return parts.join('+');
+}
+function v29RenderShortcuts(){
+ var box=$('v29ShortcutList');
+ if(box)box.innerHTML=v29ShortcutRowsHtml();
+}
+var _v29CaptureCleanup=null;
+function v29ShortcutCapture(id,btn){
+ if(_v29CaptureCleanup)_v29CaptureCleanup();
+ var oldText=btn.textContent;
+ btn.classList.add('listening');
+ btn.textContent='কী চাপো… (Esc বাতিল)';
+ function cleanup(){
+  document.removeEventListener('keydown',onKey,true);
+  btn.classList.remove('listening');
+  _v29CaptureCleanup=null;
+ }
+ function onKey(e){
+  e.preventDefault();e.stopPropagation();
+  if(e.key==='Escape'){cleanup();btn.textContent=oldText;return}
+  if(['Control','Alt','Shift','Meta'].indexOf(e.key)>=0)return;
+  var combo=v29ComboFromEvent(e);
+  if(!combo){
+   toast('Ctrl বা Alt সহ চাপো বাবু, নইলে টাইপের সাথে গুলিয়ে যাবে');
+   return;
+  }
+  if(!/^[A-Za-z0-9+,\-_/ ]+$/.test(combo)){
+   toast('এই কী-টা শর্টকাটে চলবে না বাবু — অক্ষর/সংখ্যা দিয়ে চাপো');
+   return;
+  }
+  var reservedOwner=V29_RESERVED[combo.toLowerCase()];
+  if(reservedOwner&&reservedOwner!==id){
+   toast(combo+' আগের কাজেই বাঁধা আছে বাবু — অন্য combo দাও');
+   cleanup();btn.textContent=oldText;return;
+  }
+  var cur=V29.shortcuts||{};
+  for(var k in cur){
+   if(k!==id&&cur[k]
+      &&cur[k].toLowerCase()===combo.toLowerCase()){
+    toast('এই combo-টা ইতিমধ্যে অন্য কাজে বসানো আছে বাবু');
+    cleanup();btn.textContent=oldText;return;
+   }
+  }
+  cleanup();
+  var next=Object.assign({},cur);next[id]=combo;
+  v29Set('shortcuts',next,null).then(function(ok){
+   if(ok)v29RenderShortcuts();
+   else btn.textContent=oldText;
+  });
+ }
+ _v29CaptureCleanup=cleanup;
+ document.addEventListener('keydown',onKey,true);
+}
+async function v29ShortcutClear(id){
+ var next=Object.assign({},V29.shortcuts||{});
+ next[id]='';
+ if(await v29Set('shortcuts',next,null))v29RenderShortcuts();
+}
+window.v29ShortcutCapture=v29ShortcutCapture;
+window.v29ShortcutClear=v29ShortcutClear;
+
+function v29RunShortcut(id){
+ if(id==='toggle_rail'&&typeof togglePanel==='function')
+  togglePanel('rail');
+ else if(id==='toggle_chats'&&typeof togglePanel==='function')
+  togglePanel('chats');
+ else if(id==='toggle_right'&&typeof togglePanel==='function')
+  togglePanel('right');
+ else if(id==='search'&&typeof openSearch==='function')openSearch();
+ else if(id==='settings'&&typeof showView==='function')
+  showView('settings');
+ else if(id==='call'&&typeof openCall==='function')openCall();
+ else if(id==='new_chat'&&typeof newChat==='function')newChat();
+}
+document.addEventListener('keydown',function(e){
+ if(_v29CaptureCleanup)return;
+ var combo=v29ComboFromEvent(e);
+ if(!combo)return;
+ /* Alt+1/2/3, Ctrl+K, Ctrl+B — পুরনো handler-ই করবে, ছোঁব না */
+ if(V29_RESERVED[combo.toLowerCase()])return;
+ var sc=V29.shortcuts||{};
+ for(var id in sc){
+  if(sc[id]&&sc[id].toLowerCase()===combo.toLowerCase()){
+   var tag=(e.target&&e.target.tagName)||'';
+   var typing=(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'
+    ||(e.target&&e.target.isContentEditable));
+   if(typing&&!(e.ctrlKey||e.metaKey||e.altKey))return;
+   e.preventDefault();
+   v29RunShortcut(id);
+   return;
+  }
+ }
+});
+
+/* ---------- 9. নোটিফিকেশন: notify() helper ---------- */
+function v29InWindow(start,end){
+ if(!start||!end)return false;
+ function mins(t){
+  var p=String(t).split(':');
+  return (parseInt(p[0],10)||0)*60+(parseInt(p[1],10)||0);
+ }
+ var s=mins(start),en=mins(end);
+ if(s===en)return false;
+ var now=new Date();
+ var cur=now.getHours()*60+now.getMinutes();
+ return s<en?(cur>=s&&cur<en):(cur>=s||cur<en);
+}
+function v29InDnd(){
+ return v29InWindow(V29.settings.dnd_start,V29.settings.dnd_end);
+}
+function v29Beep(){
+ try{
+  var ctx=(typeof audioCtx!=='undefined'&&audioCtx)||V29._beepCtx;
+  if(!ctx){
+   var Ctx=window.AudioContext||window.webkitAudioContext;
+   if(!Ctx)return;
+   ctx=new Ctx();V29._beepCtx=ctx;
+  }
+  if(ctx.state==='suspended')ctx.resume();
+  var o=ctx.createOscillator(),g=ctx.createGain();
+  o.type='sine';o.frequency.value=880;
+  g.gain.setValueAtTime(0.0001,ctx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.12,ctx.currentTime+0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001,ctx.currentTime+0.35);
+  o.connect(g);g.connect(ctx.destination);
+  o.start();o.stop(ctx.currentTime+0.4);
+ }catch(e){}
+}
+/* kind: 'task_done' | 'approval' | 'scheduled' | অন্য কিছু (সবসময়)।
+   ধরন বন্ধ থাকলে কিছুই হবে না। DND সময়ে শব্দ আর সিস্টেম
+   নোটিফিকেশন বন্ধ, অ্যাপের ভেতরের toast ঠিকই দেখাবে।
+   বিদ্যমান toast() ভাঙা হয়নি — এটা তার উপরেই বসে। */
+function notify(kind,msg,title){
+ var map={task_done:'notify_task_done',
+  approval:'notify_approval',scheduled:'notify_scheduled'};
+ var key=map[kind];
+ if(key&&V29.settings[key]===false)return false;
+ toast(msg);
+ var dnd=v29InDnd();
+ if(!dnd&&V29.settings.notify_sound!==false)v29Beep();
+ if(!dnd&&window.Notification
+    &&Notification.permission==='granted'){
+  try{new Notification(title||'Sokhi',{body:msg})}catch(e){}
+ }
+ return true;
+}
+window.notify=notify;
+window.v29Notify=notify;
+function v29UpdateNotifState(){
+ var el=$('v29NotifState');if(!el)return;
+ if(!window.Notification)
+  el.textContent='এই উইন্ডোতে সিস্টেম নোটিফিকেশন নেই — '
+   +'অ্যাপের ভেতরের বার্তাই আসবে।';
+ else if(Notification.permission==='granted')
+  el.textContent='সিস্টেম নোটিফিকেশন চালু আছে ✓';
+ else if(Notification.permission==='denied')
+  el.textContent='সিস্টেম নোটিফিকেশন বন্ধ করা আছে (ব্রাউজার/Windows '
+   +'সেটিংস থেকে চালু করতে হবে) — অ্যাপের ভেতরের বার্তা আসবে।';
+ else
+  el.textContent='সিস্টেম নোটিফিকেশনের অনুমতি এখনো দেওয়া হয়নি।';
+}
+async function v29NotifPerm(){
+ if(!window.Notification){
+  toast('এই উইন্ডোতে সিস্টেম নোটিফিকেশন নেই বাবু');
+  return;
+ }
+ try{
+  var p=await Notification.requestPermission();
+  toast(p==='granted'?'অনুমতি পেয়েছি বাবু ✓'
+   :'অনুমতি পাইনি — অ্যাপের ভেতরের বার্তাই আসবে');
+ }catch(e){toast('অনুমতি চাইতে পারলাম না বাবু')}
+ v29UpdateNotifState();
+}
+function v29TestNotify(){
+ var shown=notify('task_done',
+  'টেস্ট নোটিফিকেশন বাবু 🌸 এমন করেই জানাবো।','Sokhi');
+ if(!shown)
+  toast('কাজ-শেষের নোটিফিকেশন বন্ধ আছে বাবু — চালু করে আবার দেখো');
+}
+window.v29NotifPerm=v29NotifPerm;
+window.v29TestNotify=v29TestNotify;
+
+/* ---------- 10. স্মৃতি দেখা/মোছা ---------- */
+async function v29LoadMemory(){
+ var box=$('v29MemBox');if(!box)return;
+ box.innerHTML='<p class="muted">স্মৃতি আনছি…</p>';
+ var r=null;
+ try{r=await v29('memory_list')}catch(e){}
+ if(!r||r.ok===false){
+  box.innerHTML='<p class="muted">'
+   +esc((r&&r.error)||'স্মৃতি আনা গেল না বাবু।')+'</p>';
+  return;
+ }
+ V29._facts=r.facts||[];
+ V29._notes=r.learned_notes||[];
+ function listHtml(items,kind,emptyText){
+  if(!items.length)
+   return '<p class="muted">'+emptyText+'</p>';
+  return items.map(function(t,i){
+   return '<div class="v29-memitem"><span class="grow">'
+    +esc(t)+'</span><button type="button" class="danger" '
+    +'onclick="v29MemDelete('+i+',\''+kind+'\')">ভুলে যাও</button>'
+    +'</div>';
+  }).join('');
+ }
+ box.innerHTML=
+  '<div class="v29-subhead">মনে রাখা তথ্য ('+V29._facts.length
+  +')</div>'
+  +listHtml(V29._facts,'fact','কিছু মনে রাখা নেই। চ্যাটে বললেই সখী মনে রাখবে।')
+  +'<div class="v29-subhead">শেখা নোট ('+V29._notes.length+')</div>'
+  +listHtml(V29._notes,'note','শেখা নোট নেই।');
+}
+async function v29MemDelete(index,kind){
+ if(!confirm('এই স্মৃতিটা ভুলে যাবে সখী। সত্যি?'))return;
+ var r=null;
+ try{r=await v29('memory_delete',{index:index,kind:kind})}catch(e){}
+ if(r&&r.ok!==false){toast('ভুলে গেছি বাবু');v29LoadMemory()}
+ else toast((r&&r.error)||'মোছা হলো না বাবু');
+}
+async function v29MemClear(){
+ if(!confirm('সব স্মৃতি (তথ্য আর শেখা নোট) মুছে যাবে। সত্যি?'))
+  return;
+ var r=null;
+ try{r=await v29('memory_clear',{confirm:true})}catch(e){}
+ if(r&&r.ok){
+  toast(r.message||'সব স্মৃতি মুছে ফেললাম বাবু');
+  v29LoadMemory();
+ }else toast((r&&r.error)||'মোছা হলো না বাবু');
+}
+window.v29LoadMemory=v29LoadMemory;
+window.v29MemDelete=v29MemDelete;
+window.v29MemClear=v29MemClear;
+
+/* ---------- 11. ডেটা রপ্তানি/আমদানি/মোছা, PIN, key ---------- */
+function v29Download(filename,text){
+ var blob=new Blob([text],{type:'application/json'});
+ var a=document.createElement('a');
+ a.href=URL.createObjectURL(blob);
+ a.download=filename;
+ document.body.appendChild(a);
+ a.click();
+ setTimeout(function(){
+  URL.revokeObjectURL(a.href);a.remove();
+ },400);
+}
+async function v29Export(){
+ toast('ডেটা গোছাচ্ছি বাবু…');
+ var r=null;
+ try{r=await v29('data_export')}catch(e){}
+ if(r&&r.ok&&r.bundle){
+  v29Download(r.filename||'sokhi-data.json',
+   JSON.stringify(r.bundle,null,2));
+  toast('ডেটা নেমে গেছে বাবু (key ছাড়া) ✓');
+ }else toast((r&&r.error)||'রপ্তানি হলো না বাবু');
+}
+function v29ImportFile(input){
+ var file=input.files&&input.files[0];
+ if(!file)return;
+ var reader=new FileReader();
+ reader.onload=async function(){
+  var bundle=null;
+  try{bundle=JSON.parse(String(reader.result||''))}
+  catch(e){
+   toast('ফাইলটা পড়া গেল না বাবু — ঠিক ব্যাকআপ JSON ফাইল দাও');
+   input.value='';return;
+  }
+  if(!confirm('এই ব্যাকআপ ফেরত আনলে বর্তমান তথ্যের উপর বসবে। '
+      +'সত্যি আনবে?')){
+   input.value='';return;
+  }
+  var r=null;
+  try{r=await v29('data_import',{bundle:bundle})}catch(e){}
+  input.value='';
+  if(r&&r.ok){
+   toast(r.message||'ব্যাকআপ ফেরত এসেছে বাবু ✓');
+   loadSettingsV29();
+  }else toast((r&&r.error)||'আমদানি হলো না বাবু');
+ };
+ reader.onerror=function(){
+  toast('ফাইলটা পড়া গেল না বাবু');input.value='';
+ };
+ reader.readAsText(file);
+}
+async function v29Wipe(){
+ var input=$('v29WipeText'),out=$('v29WipeOut');
+ var text=input?input.value.trim():'';
+ if(text!=='মুছো'){
+  toast('নিশ্চিত হতে ঠিক "মুছো" লিখো বাবু — নইলে কিছুই মুছব না');
+  if(input)input.focus();
+  return;
+ }
+ if(!confirm('সত্যিই সব ডেটা মুছবে? মোছার আগে snapshot থাকবে, '
+     +'তবু ভেবে নাও বাবু।'))return;
+ var r=null;
+ try{r=await v29('data_wipe',{confirm_text:'মুছো'})}catch(e){}
+ if(r&&r.ok){
+  if(input)input.value='';
+  if(out)out.innerHTML='<p>'+esc(r.message||'মুছে ফেললাম বাবু।')
+   +'</p><button type="button" onclick="location.reload()">'
+   +'পেজ আবার লোড করো</button>';
+  toast('ডেটা মুছে ফেললাম বাবু');
+ }else toast((r&&r.error)||'মোছা হলো না বাবু');
+}
+function v29BnDigits(text){
+ var bn='০১২৩৪৫৬৭৮৯';
+ return String(text||'').split('').map(function(ch){
+  var i=bn.indexOf(ch);
+  return i>=0?String(i):ch;
+ }).join('');
+}
+async function v29PinChange(){
+ var curEl=$('v29PinCur'),newEl=$('v29PinNew');
+ var cur=curEl?curEl.value.trim():'';
+ var nw=newEl?newEl.value.trim():'';
+ if(!cur||!nw){toast('বর্তমান আর নতুন PIN দুটোই দাও বাবু');return}
+ if(!/^\d{4,8}$/.test(v29BnDigits(nw))){
+  toast('নতুন PIN ৪ থেকে ৮টা অঙ্কের হতে হবে বাবু');return;
+ }
+ var r=null;
+ try{r=await v29('pin_change',{current:cur,new:nw})}catch(e){}
+ if(r&&r.ok){
+  /* এই পেজের PIN-ও নতুনটা করে দাও, নইলে পরের ডাকেই আটকাবে */
+  try{localStorage.setItem('sokhi_pin',v29BnDigits(nw))}catch(e){}
+  if(curEl)curEl.value='';
+  if(newEl)newEl.value='';
+  toast(r.message||'PIN বদলে ফেললাম বাবু ✓');
+ }else toast((r&&r.error)||'PIN বদলানো হলো না বাবু');
+}
+async function v29KeyClear(which){
+ var label=(which==='gemini')?'Gemini':'YouTube';
+ if(!confirm(label+' key মুছে ফেলবে?'))return;
+ var r=null;
+ try{r=await v29('key_clear',{which:which})}catch(e){}
+ if(r&&r.ok){
+  toast(r.message||(label+' key মুছে ফেললাম বাবু'));
+  loadSettingsV29();
+  if(typeof refreshStatus==='function')refreshStatus();
+ }else toast((r&&r.error)||'key মোছা হলো না বাবু');
+}
+window.v29Export=v29Export;
+window.v29ImportFile=v29ImportFile;
+window.v29Wipe=v29Wipe;
+window.v29PinChange=v29PinChange;
+window.v29KeyClear=v29KeyClear;
+
+/* ---------- 12. লগ / diagnostic / cache / index / changelog ---------- */
+async function v29Logs(){
+ var selEl=$('v29LogName'),out=$('v29LogOut');
+ if(!out)return;
+ out.textContent='লগ আনছি বাবু…';
+ var r=null;
+ try{r=await v29('logs_get',{name:selEl?selEl.value:''})}catch(e){}
+ if(!r||r.ok===false){
+  out.textContent=(r&&r.error)||'লগ আনা গেল না বাবু।';
+  return;
+ }
+ if(selEl&&r.name)selEl.value=r.name;
+ var lines=r.lines||[];
+ out.textContent=(r.message?r.message+'\n':'')
+  +(lines.length?lines.join('\n'):'(লগ খালি)');
+ out.scrollTop=out.scrollHeight;
+}
+async function v29Diagnostic(){
+ var out=$('v29DiagOut'),dl=$('v29DiagDl');
+ if(!out)return;
+ out.textContent='রিপোর্ট বানাচ্ছি বাবু…';
+ var r=null;
+ try{r=await v29('diagnostic')}catch(e){}
+ if(!r||r.ok===false||!r.report){
+  out.textContent=(r&&r.error)||'রিপোর্ট বানানো গেল না বাবু।';
+  return;
+ }
+ V29._diag=(typeof r.report==='string')
+  ?r.report:JSON.stringify(r.report,null,2);
+ out.textContent=V29._diag;
+ if(dl)dl.style.display='';
+}
+function v29DiagDownload(){
+ if(!V29._diag){toast('আগে রিপোর্ট বানাও বাবু');return}
+ v29Download('sokhi-diagnostic.json',V29._diag);
+ toast('রিপোর্ট নেমে গেছে বাবু ✓');
+}
+async function v29CacheClear(){
+ var out=$('v29AdvOut');
+ if(out)out.textContent='ক্যাশ মুছছি…';
+ var r=null;
+ try{r=await v29('cache_clear')}catch(e){}
+ var msg=(r&&(r.message||r.error))||'ক্যাশ মোছা হলো না বাবু';
+ if(out)out.textContent=msg;
+ toast(msg);
+}
+async function v29IndexRebuild(){
+ var out=$('v29AdvOut');
+ if(out)out.textContent='index বানাচ্ছি, একটু সময় লাগতে পারে…';
+ var r=null;
+ try{r=await v29('index_rebuild')}catch(e){}
+ var msg=(r&&(r.message||r.error))||'index বানানো হলো না বাবু';
+ if(out)out.textContent=msg;
+ toast(msg);
+}
+async function v29Changelog(){
+ var box=$('v29ChangelogBox');
+ if(box)box.innerHTML='<p class="muted">changelog আনছি…</p>';
+ var r=null;
+ try{r=await v29('changelog_get')}catch(e){}
+ var lines=(r&&r.lines)||[];
+ if(r&&r.ok!==false)V29.changelog=lines;
+ if(!box)return;
+ box.innerHTML=lines.length
+  ?'<ul class="v29-changelog">'+lines.map(function(ln){
+     return '<li>'+esc(ln)+'</li>'}).join('')+'</ul>'
+  :'<p class="muted">'
+   +esc((r&&r.error)||'changelog পাইনি বাবু।')+'</p>';
+}
+window.v29Logs=v29Logs;
+window.v29Diagnostic=v29Diagnostic;
+window.v29DiagDownload=v29DiagDownload;
+window.v29CacheClear=v29CacheClear;
+window.v29IndexRebuild=v29IndexRebuild;
+window.v29Changelog=v29Changelog;
+
+/* ---------- 13. প্রথম লোড: থিম/ফন্ট/start_page প্রয়োগ ---------- */
+document.addEventListener('click',function(e){
+ var t=e.target;
+ if(t&&t.closest&&t.closest('.navitem,.chanitem,.chatitem'))
+  V29.userNavigated=true;
+},true);
+async function v29Boot(){
+ /* cache থেকে সঙ্গে সঙ্গে থিম/ফন্ট — পর্দা ঝলকাবে না */
+ try{
+  var cachedTheme=localStorage.getItem('sokhi_theme');
+  if(cachedTheme)v29ApplyTheme(cachedTheme);
+  var cachedFont=localStorage.getItem('sokhi_font');
+  if(cachedFont)v29ApplyFont(cachedFont);
+ }catch(e){}
+ if(typeof pin==='function'&&!pin())return; /* PIN gate আগে */
+ var r=null;
+ try{r=await v29('settings_get')}catch(e){}
+ if(!r||r.ok===false||!r.settings)return;
+ v29Ingest(r);
+ var sp=V29.settings.start_page;
+ if(sp&&sp!=='chat'&&!V29.userNavigated
+    &&typeof S!=='undefined'&&S.view==='chat'
+    &&typeof showView==='function')
+  showView(sp);
+}
+v29Boot();
+})();
+
+/* =====================================================================
+   Desktop Sokhi v2.9.0 — frontend দ্বিতীয় অংশ (js_v29b.js)
+   মনিরের আইডিয়া ১–১২-এর UI: গলার ইমোশন, পর্দা দেখে সাহায্য, পড়ার
+   সঙ্গী, ভিডিও স্ক্রিপ্ট, Telegram অবস্থা, নামাজ মনে করানো, খরচ,
+   সার্কুলারের ছবি পড়া, টাইপিং, ঘুম/রুটিন, গল্প শোনানো, ফাইল গোছানো।
+
+   বসানোর নিয়ম (integrate-এর জন্য):
+   - এই JS পেজের মূল script-এ js_v29.js-এর পরে, init অংশের আগে বসবে
+     (api(), esc(), toast(), $(), speak(), showView() তখন তৈরি থাকে)।
+   - css_v29b.css মূল <style>-এ বসবে; না বসলেও এই JS নিজে একই নিয়ম
+     inject করে, তাই UI ভাঙবে না।
+   - সার্ভারে /api/v29b route + whitelist লাগবে:
+     v29b(action,data) = api('/api/v29b',{action:action,data:data})
+
+   সেটিংস পেজের সাথে সম্পর্ক:
+   - js_v29.js (অ্যাডভান্স সেটিংস) এই ফাইল ছোঁয় না, এটাও সেটা ছোঁয় না।
+   - এই অংশ নিজের আলাদা section (#v29bSection) MutationObserver +
+     ১ সেকেন্ড interval fallback দিয়ে #settingsWrap-এর শেষে বসায়
+     (v28-এর ধরন)। settings আবার render হলে section মুছে গেলে আবার
+     বসে; তখন লেখা ফর্মের মান আর আগের ফলাফল V29B state থেকে ফিরে
+     আসে, যাতে পড়ার প্রশ্ন/স্ক্রিপ্ট হারিয়ে না যায়।
+   - ডান panel (#right)-এ ছোট quick কার্ডও বসে (গল্প/পর্দা/নামাজ/
+     আজকের হিসাব + সেটিংসে যাওয়ার বোতাম)।
+   - সব বোতাম সত্যি API ডাকে; ভুয়া ফল দেখানো হয় না। সার্ভার যে
+     field-ই পাঠাক, defensive renderer সেটা বাংলায় সাজিয়ে দেখায়।
+   - secret জাতীয় field (token/key/secret/password/pin/chat_id…)
+     কখনো পর্দায় দেখানো হয় না; কাঁচা JSON-ও দেখানো হয় না।
+   - পেজ খোলার পর prayer_check / routine_check মাঝে মাঝে ডাকা হয়;
+     toast শুধু তখনই, যখন সার্ভার notify/toast/remind/due বলে।
+     একই বার্তা বারবার toast হয় না।
+   ===================================================================== */
+(function(){
+'use strict';
+if(window.__sokhiV29bLoaded)return;
+window.__sokhiV29bLoaded=true;
+
+/* ---------- backend চুক্তি ---------- */
+function v29b(action,data){return api('/api/v29b',{action:action,data:data||{}})}
+window.v29b=v29b;
+
+var V29B={
+ fields:{},          /* ফর্মের মান (settings re-render-এও থাকে) */
+ outs:{},            /* কার্ডের ফলাফলের HTML cache */
+ loadedAt:{},        /* শেষ কখন কোন তথ্য আনা হয়েছে */
+ scripts:[],         /* আগের ভিডিও স্ক্রিপ্টের তালিকা */
+ storyText:'',       /* শেষ গল্প (আবার শোনানোর জন্য) */
+ scriptText:'',      /* শেষ স্ক্রিপ্ট (কপির জন্য) */
+ organizeReady:false,/* preview হয়েছে কিনা — তার আগে apply নয় */
+ pollSeen:{},        /* একই মনে-করানো বার্তা বারবার নয় */
+ ensuring:false
+};
+window.V29B=V29B;
+
+/* ---------- ছোট helper ---------- */
+function v29bBn(n){
+ return String(n).replace(/[0-9]/g,function(d){return '০১২৩৪৫৬৭৮৯'[+d]});
+}
+function v29bNum(v){
+ if(v==null||v==='')return '';
+ var n=Number(v);
+ if(isNaN(n))return String(v);
+ return v29bBn(n.toLocaleString('en-IN'));
+}
+function v29bVal(id){
+ var e=$(id);
+ if(e)return e.type==='checkbox'?e.checked:e.value;
+ return V29B.fields[id];
+}
+function v29bSetOut(key,html){
+ V29B.outs[key]=html;
+ var boxes=document.querySelectorAll('[data-v29b-out="'+key+'"]');
+ for(var i=0;i<boxes.length;i++)boxes[i].innerHTML=html;
+}
+function v29bBusy(btn,on){
+ if(!btn)return;
+ if(on){btn.disabled=true;btn.dataset.v29bOld=btn.textContent;
+  btn.textContent='⏳ '+btn.textContent.replace(/^⏳ /,'');}
+ else{btn.disabled=false;
+  if(btn.dataset.v29bOld)btn.textContent=btn.dataset.v29bOld;}
+}
+async function v29bCall(action,data){
+ try{return await v29b(action,data||{})}
+ catch(e){
+  if(e&&e.message==='pin')throw e;
+  return {ok:false,error:'সার্ভারের সাথে যোগাযোগ হলো না বাবু — '+
+   'অ্যাপটা চলছে কিনা আর আপগ্রেড হয়েছে কিনা দেখো।'};
+ }
+}
+function v29bFailed(r){
+ return !r||r.ok===false||!!r.error;
+}
+function v29bErrText(r,fallback){
+ var e=(r&&(r.error||r.message))||fallback||'হলো না বাবু, আবার চেষ্টা করো।';
+ return String(e);
+}
+function v29bNeedConfirm(r){
+ return !!(r&&(r.need_confirm||r.needs_confirm||r.confirm_required));
+}
+function v29bMaybeSpeak(r){
+ if(r&&r.speak&&typeof speak==='function'){
+  var t=r.speak_text||r.text||r.story||r.message||'';
+  if(t)speak(String(t));
+  return true;
+ }
+ return false;
+}
+
+/* ---------- style (css_v29b.css না বসলেও যেন চলে; একই নিয়ম সেখানেও) ---------- */
+function v29bInjectStyle(){
+ if($('v29bStyle'))return;
+ var st=document.createElement('style');st.id='v29bStyle';
+ st.textContent=
+ '.v29b-head{margin:26px 0 4px;font-size:17px}'+
+ '.v29b-sub{margin:0 0 14px}'+
+ '.v29b-card h3{font-size:15px;letter-spacing:0;text-transform:none;color:var(--txt)}'+
+ '.v29b-card input,.v29b-card select,.v29b-card textarea{background:var(--panel2,#fff)}'+
+ '.v29b-out{margin-top:10px}'+
+ '.v29b-box{max-height:340px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;'+
+ 'font-size:14px;line-height:1.75;background:var(--panel2,#fdf6f8);'+
+ 'border:1px solid var(--line,#eee);border-radius:10px;padding:11px 13px;margin-top:8px}'+
+ '.v29b-box ul{margin:6px 0;padding-left:20px;white-space:normal}'+
+ '.v29b-box li{margin:3px 0}'+
+ '.v29b-kv{display:flex;gap:8px;justify-content:space-between;padding:5px 0;'+
+ 'border-bottom:1px dashed var(--line,#eee);white-space:normal}'+
+ '.v29b-kv:last-child{border-bottom:none}'+
+ '.v29b-kv b{text-align:right}'+
+ '.v29b-deadline{background:var(--soft,#f9e8ee);border:1px solid var(--accent,#c2527a);'+
+ 'border-radius:10px;padding:9px 12px;margin-top:8px;font-weight:700;white-space:normal}'+
+ '.v29b-opt{display:block;width:100%;text-align:left;margin:6px 0;white-space:normal}'+
+ '.v29b-thumb{max-width:220px;max-height:220px;border-radius:10px;'+
+ 'border:1px solid var(--line,#eee);margin-top:8px;display:block}'+
+ '.v29b-mini{font-size:13.5px;line-height:1.8}'+
+ '.v29b-quick{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}';
+ document.head.appendChild(st);
+}
+
+/* ---------- সার্ভারের উত্তর বাংলায় সাজানো (defensive renderer) ----------
+   Backend ঠিক কোন field পাঠাবে তা এই ফাইল ধরে নেয় না: পরিচিত নাম
+   বাংলায় বদলে দেখায়, অজানা scalar-ও দেখায়, তালিকা তালিকা হিসেবে
+   দেখায় — কিন্তু secret জাতীয় field আর কাঁচা JSON কখনো নয়। */
+var V29B_LABELS={
+ deadline:'শেষ তারিখ',last_date:'শেষ তারিখ',deadline_date:'শেষ তারিখ',
+ apply_deadline:'আবেদনের শেষ তারিখ',exam_date:'পরীক্ষার তারিখ',
+ next_prayer:'পরের ওয়াক্ত',prayer:'ওয়াক্ত',prayer_name:'ওয়াক্ত',name:'নাম',
+ time:'সময়',at:'সময়',date:'তারিখ',countdown:'বাকি আছে',remaining:'বাকি আছে',
+ minutes_before:'কত মিনিট আগে মনে করাবে',enabled:'চালু আছে',
+ running:'চলছে',configured:'বসানো আছে',connected:'যোগ আছে',
+ username:'Bot-এর নাম',bot_name:'Bot-এর নাম',bot_username:'Bot-এর নাম',
+ wpm:'গতি (WPM)',best:'সেরা গতি (WPM)',best_bn:'বাংলায় সেরা (WPM)',
+ best_en:'ইংরেজিতে সেরা (WPM)',best_wpm:'সেরা গতি (WPM)',
+ accuracy:'নির্ভুলতা',count:'মোট',total:'মোট',today_total:'আজকের মোট',
+ month_total:'এই মাসের মোট',total_minutes:'মোট মিনিট',minutes:'মিনিট',
+ subject:'বিষয়',topic:'বিষয়',note:'নোট',amount:'টাকা',item:'কীসে',
+ type:'ধরন',score:'নম্বর',correct:'ঠিক হয়েছে',emotion:'ইমোশন',
+ sleep_time:'ঘুমের সময়',wake_time:'ওঠার সময়',style:'ধরন',mood:'মেজাজ',
+ title:'শিরোনাম',target:'জায়গা',moved:'সরানো হয়েছে',files_count:'ফাইল',
+ posts:'পদ',post_count:'পদ সংখ্যা',fee:'ফি',age:'বয়স',district:'জেলা',
+ qualification:'যোগ্যতা',website:'ওয়েবসাইট',url:'লিংক',
+ is_correct:'ঠিক হয়েছে',correct_option:'সঠিক উত্তর',
+ today_total_minutes:'আজ মোট পড়া (মিনিট)',month_expense:'এ মাসে খরচ',
+ month_income:'এ মাসে আয়',days_left:'আর বাকি (দিন)',source:'উৎস',
+ bn:'বাংলা',en:'ইংরেজি',lang:'ভাষা',ts:'সময়',
+ tts_preset:'গলার ধরন',tts_rate:'গলার গতি',tts_pitch:'গলার সুর',
+ voice_rate:'বলার গতি',link:'লিংক'
+};
+var V29B_TEXT_KEYS=['text','message','summary','result','story','script',
+ 'explanation','answer_text','detail','feedback','question','content'];
+var V29B_LIST_KEYS=['items','entries','rows','list','scripts','commands',
+ 'plan','moves','files','times','history','results','subjects',
+ 'categories','options','prayers','expenses','logs','days'];
+function v29bSecretKey(k){
+ return /token|secret|password|passwd|api_?key|pin|chat_?id|credential|auth/i.test(k);
+}
+function v29bPickText(r){
+ if(!r||typeof r!=='object')return '';
+ for(var i=0;i<V29B_TEXT_KEYS.length;i++){
+  var v=r[V29B_TEXT_KEYS[i]];
+  if(typeof v==='string'&&v.trim())return v;
+ }
+ return '';
+}
+function v29bScalarText(k,v){
+ if(typeof v==='boolean')return v?'হ্যাঁ ✅':'না';
+ if(typeof v==='number'){
+  if(/amount|total|fee|taka|price|cost/.test(k))return v29bNum(v)+' টাকা';
+  return v29bNum(v);
+ }
+ return String(v);
+}
+function v29bItemHtml(it){
+ if(it==null)return '';
+ if(typeof it!=='object')return esc(String(it));
+ var head=it.title||it.name||it.item||it.subject||it.topic||it.command||
+  it.prayer||it.file||it.filename||'';
+ var bits=[];
+ ['amount','minutes','time','date','wpm','count','total','type','note',
+  'description','desc','from','to','folder','category'].forEach(function(k){
+  var v=it[k];
+  if(v==null||v===''||typeof v==='object')return;
+  if(k==='from'&&it.to)return; /* নিচে একসাথে */
+  if(k==='to'&&it.from){bits.push(esc(it.from)+' → '+esc(it.to));return}
+  bits.push(esc(V29B_LABELS[k]||k)+': '+esc(v29bScalarText(k,v)));
+ });
+ if(!head&&!bits.length){
+  /* অজানা আকারের item: secret বাদে scalar গুলোই দেখাও */
+  Object.keys(it).forEach(function(k){
+   if(v29bSecretKey(k)||typeof it[k]==='object')return;
+   bits.push(esc(V29B_LABELS[k]||k)+': '+esc(v29bScalarText(k,it[k])));
+  });
+ }
+ return (head?'<b>'+esc(head)+'</b>':'')+
+  (bits.length?(head?' — ':'')+bits.join(' · '):'');
+}
+function v29bListHtml(list,label){
+ if(!Array.isArray(list)||!list.length)return '';
+ var shown=list.slice(0,50);
+ var html=(label?'<div><b>'+esc(label)+'</b></div>':'')+'<ul>'+
+  shown.map(function(it){return '<li>'+v29bItemHtml(it)+'</li>'}).join('')+
+  '</ul>';
+ if(list.length>50)html+='<div class="muted">…আরও '+
+  v29bBn(list.length-50)+'টা আছে, প্রথম ৫০টা দেখালাম।</div>';
+ return html;
+}
+/* r = সার্ভারের উত্তর; opts.hide = যেসব key আলাদা করে দেখানো হয়েছে */
+function v29bResultHtml(r,opts){
+ opts=opts||{};
+ if(!r||typeof r!=='object')
+  return '<div class="v29b-box">সার্ভার থেকে উত্তর আসেনি বাবু।</div>';
+ var hide={ok:1,speak:1,need_confirm:1,needs_confirm:1,confirm_required:1};
+ (opts.hide||[]).forEach(function(k){hide[k]=1});
+ var parts=[];
+ var text=v29bPickText(r);
+ if(text){
+  var shown=text.length>20000?text.slice(0,20000)+
+   '\n…(লেখা অনেক বড়, প্রথম অংশ দেখালাম)':text;
+  parts.push(esc(shown));
+  V29B_TEXT_KEYS.forEach(function(k){hide[k]=1});
+ }
+ /* শেষ তারিখ আলাদা করে চোখে পড়ার মতো */
+ ['deadline','last_date','deadline_date','apply_deadline'].forEach(function(k){
+  if(r[k]!=null&&r[k]!==''&&typeof r[k]!=='object'){
+   parts.push('<div class="v29b-deadline">📅 '+
+    esc(V29B_LABELS[k]||'শেষ তারিখ')+': '+esc(String(r[k]))+'</div>');
+   hide[k]=1;
+  }
+ });
+ var kv=[];
+ Object.keys(r).forEach(function(k){
+  if(hide[k]||v29bSecretKey(k))return;
+  var v=r[k];
+  if(v==null||v==='')return;
+  if(Array.isArray(v))return; /* নিচে তালিকা হিসেবে */
+  if(typeof v==='object'){
+   /* এক ধাপ ভেতরের object (যেমন today/month/next): scalar গুলো দেখাও */
+   Object.keys(v).forEach(function(k2){
+    if(v29bSecretKey(k2)||v[k2]==null||v[k2]===''||
+       typeof v[k2]==='object')return;
+    kv.push('<div class="v29b-kv"><span>'+
+     esc((V29B_LABELS[k]||k)+' · '+(V29B_LABELS[k2]||k2))+
+     '</span><b>'+esc(v29bScalarText(k2,v[k2]))+'</b></div>');
+   });
+   return;
+  }
+  if(String(v).length>300)return; /* বড় লেখা উপরে text হিসেবেই আসে */
+  kv.push('<div class="v29b-kv"><span>'+esc(V29B_LABELS[k]||k)+
+   '</span><b>'+esc(v29bScalarText(k,v))+'</b></div>');
+ });
+ if(kv.length)parts.push(kv.join(''));
+ V29B_LIST_KEYS.forEach(function(k){
+  if(hide[k]||!Array.isArray(r[k])||!r[k].length)return;
+  parts.push(v29bListHtml(r[k],
+   {commands:'কমান্ডের তালিকা',scripts:'আগের স্ক্রিপ্ট',
+    plan:'গোছানোর পরিকল্পনা',moves:'যা যা সরবে',
+    times:'ওয়াক্তের সময়',prayers:'ওয়াক্তের সময়'}[k]||''));
+ });
+ if(!parts.length)
+  return '<div class="v29b-box">'+
+   esc(opts.empty||'হয়ে গেছে বাবু ✅')+'</div>';
+ return '<div class="v29b-box">'+parts.join('\n')+'</div>';
+}
+V29B._renderHtml=v29bResultHtml; /* পরীক্ষার জন্য */
+function v29bShowError(key,r,fallback,quiet){
+ var msg=v29bErrText(r,fallback);
+ if(key)v29bSetOut(key,'<div class="v29b-box">⚠️ '+esc(msg)+'</div>');
+ if(!quiet)toast(msg);
+ return msg;
+}
+
+/* ---------- ১. গলার ইমোশন ---------- */
+/* মানগুলো backend-এর _V29B_EMOTIONS/_ALIASES-এর সঙ্গে মেলানো:
+   স্বাভাবিক/খুশি/যত্ন/মিষ্টি/শান্ত/শাসন (excited/sad backend চেনে না) */
+var V29B_EMOTIONS=[
+ ['normal','স্বাভাবিক'],['happy','খুশি 😊'],['caring','যত্নশীল 💗'],
+ ['sweet','মিষ্টি 🍯'],['calm','শান্ত'],['scold','মিষ্টি শাসন']
+];
+var V29B_EMOTION_LINES={
+ normal:'আসসালামু আলাইকুম বাবু, আমি সখী। এই গলায়ই কথা বলবো ইনশাআল্লাহ।',
+ happy:'বাবু বাবু! আজ মনটা খুব খুশি খুশি লাগছে, তুমি পাশে আছো বলে!',
+ caring:'শোনো বাবু, খাইছো তো? পানি খাও, একটু জিরিয়ে নাও, আমি আছি তো।',
+ calm:'আস্তে আস্তে বাবু, সব ঠিক হয়ে যাবে ইনশাআল্লাহ। মন শান্ত রাখো।',
+ sweet:'বাবু গো, তোমার পাশে থাকলেই মনটা মিষ্টি হয়ে যায়।',
+ scold:'এই ফাত্রা লোক, পড়তে বসো বলছি! তারপর আবার আদর করে দেবো।'
+};
+async function v29bEmotionSet(btn){
+ var emotion=v29bVal('v29bEmotion')||'normal';
+ v29bBusy(btn,true);
+ var r=await v29bCall('voice_emotion_set',{emotion:emotion});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('emotion',r,
+  'ইমোশনটা সেভ হলো না বাবু।');return}
+ v29bSetOut('emotion',v29bResultHtml(r,{empty:'ইমোশন সেভ হয়ে গেছে বাবু ✅'}));
+ toast('গলার ইমোশন সেভ হয়ে গেছে বাবু 💗 শুনে দেখো');
+ /* টেস্ট শোনা: সার্ভার লাইন দিলে সেটা, নইলে এই ইমোশনের নমুনা লাইন */
+ if(typeof speak==='function'){
+  speak(String(r.speak_text||r.sample||r.test_text||
+   V29B_EMOTION_LINES[emotion]||V29B_EMOTION_LINES.normal));
+ }
+}
+
+/* ---------- ২. পর্দা দেখে সাহায্য (অনুমতি confirm সহ) ---------- */
+async function v29bScreenExplain(btn,confirmed){
+ v29bBusy(btn,true);
+ if(!confirmed)
+  v29bSetOut('screen','<div class="v29b-box">দেখছি বাবু…</div>');
+ var question=String(v29bVal('v29bScreenQuestion')||'').trim();
+ var r=await v29bCall('screen_explain',
+  {confirm:!!confirmed,question:question});
+ v29bBusy(btn,false);
+ if(v29bNeedConfirm(r)){
+  var msg=r.message||r.text||
+   'তোমার পর্দায় এখন যা আছে, সেটা দেখে বুঝিয়ে দেবো। অনুমতি দেবে বাবু?';
+  v29bSetOut('screen','<div class="v29b-box">🖥️ '+esc(msg)+
+   '<div class="row" style="margin-top:10px">'+
+   '<button class="primary" type="button" data-v29b-act="screen-confirm">'+
+   'হ্যাঁ, পর্দা দেখো</button>'+
+   '<button type="button" data-v29b-act="screen-cancel">না, থাক</button>'+
+   '</div></div>');
+  return;
+ }
+ if(v29bFailed(r)){v29bShowError('screen',r,
+  'পর্দা দেখে বুঝিয়ে দিতে পারলাম না বাবু।');return}
+ v29bSetOut('screen',v29bResultHtml(r,
+  {empty:'পর্দায় বোঝানোর মতো কিছু পেলাম না বাবু।'}));
+ v29bMaybeSpeak(r);
+}
+
+/* ---------- ৩. পড়ার সঙ্গী ---------- */
+async function v29bStudyToday(quiet){
+ var r=await v29bCall('study_today',{});
+ V29B.loadedAt.study=Date.now();
+ if(v29bFailed(r)){v29bShowError('studyToday',r,
+  'আজকের পড়ার হিসাব আনতে পারলাম না বাবু।',quiet);return r}
+ v29bSetOut('studyToday',v29bResultHtml(r,
+  {empty:'আজ এখনো পড়া লেখা হয়নি বাবু — পড়া শেষে এখানে লিখে রাখো।'}));
+ return r;
+}
+async function v29bStudyWeek(btn){
+ v29bBusy(btn,true);
+ var r=await v29bCall('study_week',{});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('studyWeek',r,
+  'সপ্তাহের হিসাব আনতে পারলাম না বাবু।');return}
+ v29bSetOut('studyWeek',v29bResultHtml(r,
+  {empty:'এই সপ্তাহে পড়ার হিসাব নেই বাবু।'}));
+}
+async function v29bStudyLog(btn){
+ var subject=String(v29bVal('v29bStudySubject')||'').trim();
+ var minutes=parseInt(v29bVal('v29bStudyMinutes'),10);
+ var note=String(v29bVal('v29bStudyNote')||'').trim();
+ if(!subject){toast('কী পড়লে সেটা লিখে দাও বাবু');return}
+ if(!minutes||minutes<1){toast('কত মিনিট পড়লে সেটা লিখে দাও বাবু');return}
+ v29bBusy(btn,true);
+ var r=await v29bCall('study_log',
+  {subject:subject,minutes:minutes,note:note});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('studyLog',r,
+  'পড়ার হিসাবটা লিখতে পারলাম না বাবু।');return}
+ v29bSetOut('studyLog',v29bResultHtml(r,
+  {empty:'লিখে রাখলাম বাবু ✅ মাশাআল্লাহ, এভাবেই এগিয়ে যাও।'}));
+ toast('পড়ার হিসাব লিখে রাখলাম বাবু ✅');
+ var noteEl=$('v29bStudyNote');if(noteEl)noteEl.value='';
+ V29B.fields.v29bStudyNote='';
+ v29bStudyToday(true);
+}
+async function v29bStudyQuiz(btn){
+ var topic=String(v29bVal('v29bQuizTopic')||'').trim();
+ v29bBusy(btn,true);
+ v29bSetOut('quiz','<div class="v29b-box">প্রশ্ন বানাচ্ছি বাবু…</div>');
+ var r=await v29bCall('study_quiz',{topic:topic});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('quiz',r,
+  'প্রশ্ন ধরতে পারলাম না বাবু।');return}
+ var q=r.question||r.text||r.message||'';
+ var options=r.options||r.choices||[];
+ var html='<div class="v29b-box"><b>❓ প্রশ্ন:</b> '+esc(q||'প্রশ্নটা আসেনি বাবু।');
+ if(Array.isArray(options)&&options.length){
+  html+='<div style="margin-top:8px">'+options.map(function(o,i){
+   var label=typeof o==='object'?(o.text||o.label||o.value||''):o;
+   var val=typeof o==='object'?(o.value!=null?o.value:label):o;
+   return '<button type="button" class="v29b-opt" data-v29b-act="quiz-option"'+
+    ' data-v29b-value="'+esc(String(val))+'">'+
+    esc('কখগঘঙচ'[i]||String(i+1))+'. '+esc(String(label))+'</button>';
+  }).join('')+'</div>';
+ }
+ html+='</div>';
+ v29bSetOut('quiz',html);
+ v29bSetOut('quizResult','');
+ var ans=$('v29bQuizAnswer');if(ans)ans.focus();
+}
+async function v29bStudyAnswer(btn){
+ var answer=String(v29bVal('v29bQuizAnswer')||'').trim();
+ if(!answer){toast('উত্তরটা লিখে দাও বাবু');return}
+ v29bBusy(btn,true);
+ var r=await v29bCall('study_answer',{answer:answer});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('quizResult',r,
+  'উত্তরটা যাচাই করতে পারলাম না বাবু।');return}
+ var head='';
+ var isRight=(r.is_correct!==undefined?r.is_correct:r.correct);
+ if(isRight===true)head='🎉 ঠিক হয়েছে বাবু! মাশাআল্লাহ।\n';
+ else if(isRight===false)head='হলো না বাবু, মন খারাপ কোরো না — বুঝিয়ে দিচ্ছি।\n';
+ v29bSetOut('quizResult','<div class="v29b-box">'+esc(head)+'</div>'+
+  v29bResultHtml(r,{hide:['correct','is_correct','correct_answer',
+   'correct_option','score'],empty:'উত্তর পেয়ে গেছি বাবু ✅'}));
+ v29bMaybeSpeak(r);
+}
+
+/* ---------- ৪. ভিডিও স্ক্রিপ্ট ---------- */
+async function v29bVideoScriptsList(quiet){
+ var r=await v29bCall('video_scripts_list',{});
+ V29B.loadedAt.scripts=Date.now();
+ if(v29bFailed(r)){v29bShowError('scriptList',r,
+  'আগের স্ক্রিপ্টের তালিকা আনতে পারলাম না বাবু।',quiet);return}
+ var list=r.scripts||r.items||r.list||[];
+ V29B.scripts=Array.isArray(list)?list:[];
+ if(!V29B.scripts.length){
+  v29bSetOut('scriptList','<p class="muted">আগের কোনো স্ক্রিপ্ট নেই বাবু — '+
+   'প্রথমটা বানিয়ে ফেলো ইনশাআল্লাহ।</p>');return;
+ }
+ v29bSetOut('scriptList','<div class="v29b-box"><b>আগের স্ক্রিপ্ট ('+
+  v29bBn(V29B.scripts.length)+'টা)</b><ul>'+
+  V29B.scripts.slice(0,30).map(function(s,i){
+   var title=typeof s==='object'?(s.title||s.topic||s.name||'স্ক্রিপ্ট'):s;
+   var when=typeof s==='object'?(s.date||s.created_at||s.time||''):'';
+   return '<li><button type="button" class="ghost" style="padding:2px 4px"'+
+    ' data-v29b-act="script-item" data-v29b-idx="'+i+'">🎬 '+
+    esc(String(title))+'</button>'+
+    (when?' <span class="muted">'+esc(String(when))+'</span>':'')+'</li>';
+  }).join('')+'</ul></div>');
+}
+async function v29bVideoScript(btn){
+ var topic=String(v29bVal('v29bScriptTopic')||'').trim();
+ var style=v29bVal('v29bScriptStyle')||'গল্পধাঁচে';
+ if(!topic){toast('ভিডিওর বিষয়টা লিখে দাও বাবু');return}
+ v29bBusy(btn,true);
+ v29bSetOut('script','<div class="v29b-box">স্ক্রিপ্ট বানাচ্ছি বাবু, একটু সময় দাও…</div>');
+ var r=await v29bCall('video_script',{topic:topic,style:style});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('script',r,
+  'স্ক্রিপ্টটা বানাতে পারলাম না বাবু।');return}
+ V29B.scriptText=String(r.script||r.text||r.content||'');
+ v29bSetOut('script',v29bResultHtml(r,{empty:'স্ক্রিপ্ট তৈরি বাবু ✅'})+
+  (V29B.scriptText?'<div class="row" style="margin-top:8px">'+
+   '<button type="button" data-v29b-act="script-copy">📋 স্ক্রিপ্ট কপি করো</button>'+
+   '</div>':''));
+ toast('স্ক্রিপ্ট তৈরি বাবু 🎬');
+ v29bVideoScriptsList(true);
+}
+
+/* ---------- ৫. Telegram অবস্থা ---------- */
+async function v29bTelegramStatus(btn,quiet){
+ v29bBusy(btn,true);
+ var r=await v29bCall('telegram_status_full',{});
+ v29bBusy(btn,false);
+ V29B.loadedAt.telegram=Date.now();
+ if(v29bFailed(r)){v29bShowError('telegram',r,
+  'Telegram-এর অবস্থা আনতে পারলাম না বাবু।',quiet);return}
+ var html=v29bResultHtml(r,{empty:'Telegram-এর খবর পেলাম না বাবু।'});
+ if(!Array.isArray(r.commands)||!r.commands.length)
+  html+='<p class="muted">কমান্ডের তালিকা সার্ভার থেকে আসেনি বাবু — '+
+   'bot চালু থাকলে ফোন থেকে /help লিখে দেখতে পারো।</p>';
+ v29bSetOut('telegram',html);
+}
+
+/* ---------- ৬. নামাজ ---------- */
+async function v29bPrayerNext(quiet){
+ var r=await v29bCall('prayer_next',{});
+ V29B.loadedAt.prayer=Date.now();
+ if(v29bFailed(r)){v29bShowError('prayer',r,
+  'পরের ওয়াক্তের সময় আনতে পারলাম না বাবু।',quiet);return r}
+ v29bSetOut('prayer',v29bResultHtml(r,
+  {empty:'পরের ওয়াক্তের সময় পেলাম না বাবু।'}));
+ /* সার্ভার বর্তমান সেটিং পাঠালে toggle/মিনিট সেটাই দেখাক */
+ if(typeof r.enabled==='boolean'){
+  var t=$('v29bPrayerOn');
+  if(t)t.checked=r.enabled;
+  V29B.fields.v29bPrayerOn=r.enabled;
+ }
+ if(r.minutes_before!=null){
+  var m=$('v29bPrayerMinutes');
+  if(m)m.value=r.minutes_before;
+  V29B.fields.v29bPrayerMinutes=String(r.minutes_before);
+ }
+ return r;
+}
+async function v29bPrayerReminderSet(btn){
+ var enabled=!!v29bVal('v29bPrayerOn');
+ var minutes=parseInt(v29bVal('v29bPrayerMinutes'),10);
+ if(isNaN(minutes)||minutes<0)minutes=10;
+ if(minutes>60)minutes=60; /* backend-এর সীমা ০–৬০ */
+ v29bBusy(btn,true);
+ var r=await v29bCall('prayer_reminder_set',
+  {enabled:enabled,minutes_before:minutes});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('prayerSet',r,
+  'নামাজের মনে-করানো সেভ হলো না বাবু।');return}
+ v29bSetOut('prayerSet',v29bResultHtml(r,{empty:enabled?
+  'ঠিক আছে বাবু, ওয়াক্তের '+v29bBn(minutes)+' মিনিট আগে মনে করিয়ে দেবো ইনশাআল্লাহ 🕌':
+  'নামাজের মনে-করানো বন্ধ রাখলাম বাবু।'}));
+ toast(enabled?'নামাজের মনে-করানো চালু হলো বাবু 🕌':
+  'নামাজের মনে-করানো বন্ধ হলো বাবু');
+}
+
+/* ---------- ৭. খরচ ---------- */
+async function v29bExpenseSummary(quiet){
+ var today=await v29bCall('expense_today',{});
+ var month=await v29bCall('expense_month',{});
+ V29B.loadedAt.expense=Date.now();
+ var html='';
+ if(v29bFailed(today)&&v29bFailed(month)){
+  v29bShowError('expense',today,
+   'খরচের হিসাব আনতে পারলাম না বাবু।',quiet);return;
+ }
+ if(!v29bFailed(today))
+  html+='<div><b>আজকের হিসাব</b></div>'+
+   v29bResultHtml(today,{empty:'আজ এখনো খরচ লেখা হয়নি বাবু।'});
+ if(!v29bFailed(month))
+  html+='<div style="margin-top:10px"><b>এই মাসের হিসাব</b></div>'+
+   v29bResultHtml(month,{empty:'এই মাসে খরচের হিসাব নেই বাবু।'});
+ v29bSetOut('expense',html);
+}
+async function v29bExpenseAdd(btn){
+ var item=String(v29bVal('v29bExpenseItem')||'').trim();
+ var amount=parseFloat(v29bVal('v29bExpenseAmount'));
+ var type=v29bVal('v29bExpenseType')||'expense';
+ if(!item){toast('কীসে খরচ হলো সেটা লিখে দাও বাবু');return}
+ if(!amount||amount<=0){toast('কত টাকা সেটা ঠিক করে লিখে দাও বাবু');return}
+ v29bBusy(btn,true);
+ var r=await v29bCall('expense_add',
+  {item:item,amount:amount,type:type});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('expenseAdd',r,
+  'খরচটা লিখতে পারলাম না বাবু।');return}
+ v29bSetOut('expenseAdd',v29bResultHtml(r,
+  {empty:'লিখে রাখলাম বাবু ✅'}));
+ toast(type==='income'?'আয়টা লিখে রাখলাম বাবু ✅':
+  'খরচটা লিখে রাখলাম বাবু ✅');
+ ['v29bExpenseItem','v29bExpenseAmount'].forEach(function(id){
+  var e=$(id);if(e)e.value='';V29B.fields[id]='';
+ });
+ v29bExpenseSummary(true);
+}
+
+/* ---------- ৮. সার্কুলারের ছবি পড়া ---------- */
+var V29B_CIRCULAR_IMAGE='';
+function v29bCircularPick(input){
+ var file=input&&input.files&&input.files[0];
+ if(!file)return;
+ if(!/^image\//.test(file.type||'')){
+  toast('ছবির ফাইল দাও বাবু (JPG/PNG)');return;
+ }
+ if(file.size>8*1024*1024){
+  toast('ছবিটা অনেক বড় বাবু — ছোট করে বা screenshot নিয়ে দাও');return;
+ }
+ var reader=new FileReader();
+ reader.onload=function(){
+  V29B_CIRCULAR_IMAGE=String(reader.result||'');
+  v29bSetOut('circularPreview',
+   '<img class="v29b-thumb" alt="সার্কুলারের ছবি" src="'+
+   V29B_CIRCULAR_IMAGE+'">'+
+   '<p class="muted">ছবি তৈরি বাবু — এখন "ছবি পড়ে বুঝিয়ে দাও" চাপ দাও।</p>');
+ };
+ reader.onerror=function(){
+  toast('ছবিটা পড়তে পারলাম না বাবু, আবার বেছে দাও');
+ };
+ reader.readAsDataURL(file);
+}
+async function v29bCircularRead(btn){
+ if(!V29B_CIRCULAR_IMAGE){
+  toast('আগে সার্কুলারের ছবিটা বেছে দাও বাবু');return;
+ }
+ v29bBusy(btn,true);
+ v29bSetOut('circular',
+  '<div class="v29b-box">ছবিটা পড়ছি বাবু, একটু সময় দাও…</div>');
+ var r=await v29bCall('circular_read',{image:V29B_CIRCULAR_IMAGE});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('circular',r,
+  'সার্কুলারটা পড়তে পারলাম না বাবু — ছবিটা পরিষ্কার করে আবার দাও।');return}
+ v29bSetOut('circular',v29bResultHtml(r,
+  {hide:['record','saved','reminder_proposal','reminder_added'],
+   empty:'ছবি থেকে কিছু বুঝতে পারলাম না বাবু — পরিষ্কার ছবি দাও।'}));
+ toast('সার্কুলার পড়া হয়ে গেছে বাবু 📄');
+ v29bMaybeSpeak(r);
+}
+
+/* ---------- ৯. টাইপিং ---------- */
+async function v29bTypingBest(quiet){
+ var r=await v29bCall('typing_best',{});
+ V29B.loadedAt.typing=Date.now();
+ if(v29bFailed(r)){v29bShowError('typing',r,
+  'টাইপিংয়ের হিসাব আনতে পারলাম না বাবু।',quiet);return}
+ var has=r.best!=null||r.best_bn!=null||r.best_en!=null||r.wpm!=null||
+  v29bPickText(r);
+ v29bSetOut('typing',v29bResultHtml(r,{hide:['link'],empty:has?'সেরা গতি দেখালাম বাবু ⌨️':
+  'এখনো টাইপিং পরীক্ষা দেওয়া হয়নি বাবু — নিচের বোতামে পরীক্ষা দাও ইনশাআল্লাহ।'}));
+}
+
+/* ---------- ১০. ঘুম / রুটিন ---------- */
+async function v29bRoutineSet(btn){
+ var sleep=String(v29bVal('v29bSleepTime')||'').trim();
+ var wake=String(v29bVal('v29bWakeTime')||'').trim();
+ var enabled=!!v29bVal('v29bRoutineOn');
+ if(enabled&&(!sleep||!wake)){
+  toast('ঘুম আর ওঠার সময় দুটোই বেছে দাও বাবু');return;
+ }
+ v29bBusy(btn,true);
+ var r=await v29bCall('routine_set',
+  {sleep_time:sleep,wake_time:wake,enabled:enabled});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('routine',r,
+  'রুটিনটা সেভ হলো না বাবু।');return}
+ v29bSetOut('routine',v29bResultHtml(r,{empty:enabled?
+  'ঠিক আছে বাবু — ঘুম '+v29bBn(sleep)+', ওঠা '+v29bBn(wake)+
+  '। সময় হলে মনে করিয়ে দেবো ইনশাআল্লাহ 🌙':
+  'রুটিনের মনে-করানো বন্ধ রাখলাম বাবু।'}));
+ toast(enabled?'রুটিন সেভ হয়ে গেছে বাবু 🌙':'রুটিন বন্ধ হলো বাবু');
+}
+async function v29bRoutineCheck(btn,quiet){
+ v29bBusy(btn,true);
+ var r=await v29bCall('routine_check',{});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){
+  if(!quiet)v29bShowError('routine',r,
+   'রুটিন যাচাই করতে পারলাম না বাবু।');
+  return r;
+ }
+ if(!quiet)
+  v29bSetOut('routine',v29bResultHtml(r,
+   {empty:'রুটিন ঠিকঠাক আছে বাবু ✅'}));
+ return r;
+}
+
+/* ---------- ১১. গল্প শোনাও ---------- */
+async function v29bStoryTell(btn){
+ var topic=String(v29bVal('v29bStoryTopic')||'').trim();
+ var mood=v29bVal('v29bStoryMood')||'খুশি';
+ v29bBusy(btn,true);
+ v29bSetOut('story','<div class="v29b-box">গল্প ভাবছি বাবু…</div>');
+ var r=await v29bCall('story_tell',{topic:topic,mood:mood});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('story',r,
+  'গল্পটা বানাতে পারলাম না বাবু।');return}
+ V29B.storyText=String(r.story||r.text||r.content||r.message||'');
+ v29bSetOut('story',v29bResultHtml(r,{empty:'গল্প তৈরি বাবু 📖'})+
+  (V29B.storyText?'<div class="row" style="margin-top:8px">'+
+   '<button type="button" data-v29b-act="story-replay">🔊 আবার শোনাও</button>'+
+   '<button type="button" data-v29b-act="story-stop">⏹️ থামাও</button>'+
+   '</div>':''));
+ if(!v29bMaybeSpeak(r)&&V29B.storyText&&typeof speak==='function'){
+  /* গল্প কার্ডের বোতাম মানেই শুনতে চাওয়া — সার্ভার speak না বললেও শোনাই */
+  speak(V29B.storyText);
+ }
+}
+
+/* ---------- ১২. ফাইল গোছানো (preview → confirm → apply) ---------- */
+async function v29bOrganizePreview(btn){
+ var target=v29bVal('v29bOrganizeTarget')||'downloads';
+ v29bBusy(btn,true);
+ v29bSetOut('organize',
+  '<div class="v29b-box">পরিকল্পনা বানাচ্ছি বাবু — এখনো কিছু সরাচ্ছি না…</div>');
+ var r=await v29bCall('organize_preview',{target:target});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){
+  V29B.organizeReady=false;
+  v29bShowError('organize',r,'গোছানোর পরিকল্পনা বানাতে পারলাম না বাবু।');
+  return;
+ }
+ V29B.organizeReady=true;
+ v29bSetOut('organize',v29bResultHtml(r,
+  {empty:'গোছানোর মতো ফাইল পেলাম না বাবু — জায়গাটা পরিষ্কারই আছে ✅'})+
+  '<div class="row" style="margin-top:10px">'+
+  '<button class="primary" type="button" data-v29b-act="organize-apply">'+
+  '✅ হ্যাঁ, এভাবেই গোছাও</button>'+
+  '<button type="button" data-v29b-act="organize-cancel">না, থাক</button>'+
+  '</div><p class="muted">তুমি "হ্যাঁ" না বললে কোনো ফাইল সরবে না বাবু।</p>');
+}
+async function v29bOrganizeApply(btn){
+ if(!V29B.organizeReady){
+  toast('আগে পরিকল্পনাটা দেখে নাও বাবু');return;
+ }
+ v29bBusy(btn,true);
+ var r=await v29bCall('organize_apply',{confirm:true});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('organize',r,
+  'ফাইল গোছাতে পারলাম না বাবু।');return}
+ V29B.organizeReady=false;
+ v29bSetOut('organize',v29bResultHtml(r,
+  {empty:'গোছানো হয়ে গেছে বাবু ✅'}));
+ toast('ফাইল গোছানো হয়ে গেছে বাবু ✅');
+}
+
+/* ---------- মাঝে মাঝে যাচাই: নামাজ / রুটিন (সার্ভার বললেই toast) ---------- */
+async function v29bPollOne(action){
+ var r;
+ try{r=await v29bCall(action,{})}catch(e){return}
+ if(!r||typeof r!=='object')return;
+ var shouldTell=r.notify===true||r.toast===true||r.remind===true||
+  r.due===true;
+ if(!shouldTell)return; /* সার্ভার না বললে চুপ */
+ var msg=String(r.message||r.text||r.reminder||'');
+ if(!msg)return;
+ var key=action+'|'+msg;
+ if(V29B.pollSeen[key])return; /* একই কথা বারবার নয় */
+ V29B.pollSeen[key]=Date.now();
+ toast(msg);
+ if(r.speak&&typeof speak==='function')speak(msg);
+}
+function v29bPoll(){
+ if(document.hidden)return;
+ v29bPollOne('prayer_check');
+ v29bPollOne('routine_check');
+}
+
+/* ---------- কার্ডের HTML (ফর্মের মান + আগের ফলাফল state থেকে ফেরে) ---------- */
+function v29bF(id,def){
+ var v=V29B.fields[id];
+ return v==null?(def==null?'':def):v;
+}
+function v29bOut(key){
+ return '<div class="v29b-out" data-v29b-out="'+key+'">'+
+  (V29B.outs[key]||'')+'</div>';
+}
+function v29bText(id,placeholder,def,type,extra){
+ return '<input id="'+id+'" class="grow" type="'+(type||'text')+
+  '" placeholder="'+esc(placeholder)+'" value="'+
+  esc(String(v29bF(id,def)))+'" '+(extra||'')+'>';
+}
+function v29bSelect(id,options,def){
+ var cur=String(v29bF(id,def));
+ return '<select id="'+id+'">'+options.map(function(o){
+  return '<option value="'+esc(o[0])+'"'+
+   (o[0]===cur?' selected':'')+'>'+esc(o[1])+'</option>';
+ }).join('')+'</select>';
+}
+function v29bCheck(id,label,def){
+ return '<label style="display:flex;gap:8px;align-items:center">'+
+  '<input id="'+id+'" type="checkbox" style="width:20px;height:20px;'+
+  'accent-color:var(--accent)"'+(v29bF(id,def)?' checked':'')+'> '+
+  esc(label)+'</label>';
+}
+function v29bBtn(act,label,primary){
+ return '<button type="button"'+(primary?' class="primary"':'')+
+  ' data-v29b-act="'+act+'">'+label+'</button>';
+}
+function v29bCard(title,desc,inner){
+ return '<div class="card v29b-card"><h3>'+title+'</h3>'+
+  (desc?'<p class="muted">'+desc+'</p>':'')+inner+'</div>';
+}
+
+function v29bSectionHtml(){
+ var h='';
+ h+='<h2 class="v29b-head">🌟 সখীর নতুন ক্ষমতা (v2.9)</h2>'+
+  '<p class="muted v29b-sub">বাবু, এগুলো তোমারই আইডিয়া — গলা, পড়া, '+
+  'নামাজ, খরচ, গল্প, সব এক জায়গায়। যা চাপবে সেটাই সত্যি হবে '+
+  'ইনশাআল্লাহ।</p>';
+
+ /* ১. গলার ইমোশন */
+ h+=v29bCard('১. 🎙️ গলার ইমোশন',
+  'কোন মেজাজে কথা বলবো বেছে দাও বাবু — সেভ করে শুনিয়েও দেবো।',
+  '<div class="row">'+v29bSelect('v29bEmotion',V29B_EMOTIONS,'normal')+
+  v29bBtn('emotion-set','সেভ করে শোনাও',true)+'</div>'+v29bOut('emotion'));
+
+ /* ২. পর্দা দেখে সাহায্য */
+ h+=v29bCard('২. 🖥️ পর্দা দেখে সাহায্য',
+  'পর্দায় যা আছে দেখে বুঝিয়ে দেবো। তুমি অনুমতি না দিলে ছবি তুলবো না।',
+  '<div class="row">'+
+  v29bText('v29bScreenQuestion','কী জানতে চাও লিখতে পারো (না লিখলেও চলবে)')+
+  v29bBtn('screen-explain','পর্দা দেখে বুঝিয়ে দাও',true)+'</div>'+
+  v29bOut('screen'));
+
+ /* ৩. পড়ার সঙ্গী */
+ h+=v29bCard('৩. 📚 পড়ার সঙ্গী',
+  'পড়া শেষে হিসাব লিখে রাখো, আর মাঝে মাঝে প্রশ্ন ধরে যাচাই করো বাবু।',
+  '<div class="row">'+
+  v29bText('v29bStudySubject','কী পড়লে? যেমন: বাংলা সন্ধি')+
+  '<input id="v29bStudyMinutes" type="number" min="1" max="600" '+
+  'style="width:110px" placeholder="মিনিট" value="'+
+  esc(String(v29bF('v29bStudyMinutes','')))+'">'+
+  v29bText('v29bStudyNote','নোট (ইচ্ছে হলে)')+
+  v29bBtn('study-log','পড়া লিখে রাখো',true)+'</div>'+
+  v29bOut('studyLog')+
+  '<div class="row" style="margin-top:10px">'+
+  v29bBtn('study-today','আজকের হিসাব')+
+  v29bBtn('study-week','সপ্তাহের হিসাব')+'</div>'+
+  v29bOut('studyToday')+v29bOut('studyWeek')+
+  '<div class="row" style="margin-top:12px">'+
+  v29bText('v29bQuizTopic','কোন বিষয়ে প্রশ্ন ধরবো? (খালি রাখলেও চলবে)')+
+  v29bBtn('quiz-ask','❓ প্রশ্ন ধরো',true)+'</div>'+
+  v29bOut('quiz')+
+  '<div class="row" style="margin-top:8px">'+
+  v29bText('v29bQuizAnswer','উত্তর লেখো — ক, খ, গ বা ঘ')+
+  v29bBtn('quiz-answer','উত্তর দাও',true)+'</div>'+
+  v29bOut('quizResult'));
+
+ /* ৪. ভিডিও স্ক্রিপ্ট */
+ h+=v29bCard('৪. 🎬 ভিডিও স্ক্রিপ্ট',
+  'বিষয় দিলেই গল্প নগরী / মুন্নার গল্পের ধরনে স্ক্রিপ্ট বানিয়ে দেবো বাবু।',
+  '<div class="row">'+
+  v29bText('v29bScriptTopic','ভিডিওর বিষয়, যেমন: মায়ের দোয়া')+
+  v29bSelect('v29bScriptStyle',
+   [['গল্পধাঁচে','গল্পধাঁচে'],['আবেগী','আবেগী'],['মজার','মজার'],
+    ['তথ্যমূলক','তথ্যমূলক'],['শিক্ষণীয়','শিক্ষণীয়']],'গল্পধাঁচে')+
+  v29bBtn('script-make','স্ক্রিপ্ট বানাও',true)+'</div>'+
+  v29bOut('script')+
+  '<div class="row" style="margin-top:10px">'+
+  v29bBtn('script-list','আগের স্ক্রিপ্ট দেখো')+'</div>'+
+  v29bOut('scriptList'));
+
+ /* ৫. Telegram অবস্থা */
+ h+=v29bCard('৫. ✈️ Telegram অবস্থা',
+  'ফোন থেকে আমাকে চালানোর bot-টা চলছে কিনা, কমান্ড কী কী — সব এখানে।',
+  '<div class="row">'+v29bBtn('telegram-status','অবস্থা দেখো',true)+
+  '</div>'+v29bOut('telegram'));
+
+ /* ৬. নামাজ */
+ h+=v29bCard('৬. 🕌 নামাজ মনে করানো',
+  'পরের ওয়াক্ত কখন, আর ওয়াক্তের আগে মনে করিয়ে দেবো কিনা বাবু।',
+  v29bOut('prayer')+
+  '<div class="row" style="margin-top:10px">'+
+  v29bCheck('v29bPrayerOn','ওয়াক্তের আগে মনে করিয়ে দাও',true)+
+  '<label>কত মিনিট আগে '+
+  '<input id="v29bPrayerMinutes" type="number" min="0" max="60" '+
+  'style="width:80px" value="'+
+  esc(String(v29bF('v29bPrayerMinutes','10')))+'"></label>'+
+  v29bBtn('prayer-set','সেভ করো',true)+
+  v29bBtn('prayer-next','পরের ওয়াক্ত দেখো')+'</div>'+
+  v29bOut('prayerSet'));
+
+ /* ৭. খরচ */
+ h+=v29bCard('৭. 💸 খরচের হিসাব',
+  'খরচ/আয় লিখে রাখো বাবু, আজ আর এই মাসের হিসাব আমি গুছিয়ে দেবো।',
+  '<div class="row">'+
+  v29bText('v29bExpenseItem','কীসে? যেমন: চা, বাস ভাড়া')+
+  '<input id="v29bExpenseAmount" type="number" min="0" step="any" '+
+  'style="width:120px" placeholder="টাকা" value="'+
+  esc(String(v29bF('v29bExpenseAmount','')))+'">'+
+  v29bSelect('v29bExpenseType',
+   [['expense','খরচ'],['income','আয়']],'expense')+
+  v29bBtn('expense-add','লিখে রাখো',true)+'</div>'+
+  v29bOut('expenseAdd')+
+  '<div class="row" style="margin-top:10px">'+
+  v29bBtn('expense-summary','আজ + এই মাসের হিসাব')+'</div>'+
+  v29bOut('expense'));
+
+ /* ৮. সার্কুলারের ছবি */
+ h+=v29bCard('৮. 📄 সার্কুলারের ছবি পড়া',
+  'নিয়োগ বিজ্ঞপ্তির ছবি দাও বাবু — পদ, ফি, যোগ্যতা আর শেষ তারিখ '+
+  'বুঝিয়ে দেবো। ফি দেওয়ার আগে অফিসিয়াল নোটিশে মিলিয়ে নিও কিন্তু।',
+  '<div class="row">'+
+  '<input id="v29bCircularFile" type="file" accept="image/*" class="grow">'+
+  v29bBtn('circular-read','ছবি পড়ে বুঝিয়ে দাও',true)+'</div>'+
+  v29bOut('circularPreview')+v29bOut('circular'));
+
+ /* ৯. টাইপিং */
+ h+=v29bCard('৯. ⌨️ টাইপিং গতি',
+  'তোমার সেরা গতি এখানে বাবু — গ্রেড-১৬ টাইপিস্ট পদের জন্য কাজে লাগবে।',
+  v29bOut('typing')+
+  '<div class="row" style="margin-top:10px">'+
+  v29bBtn('typing-open','⌨️ টাইপিং পরীক্ষা দাও (/typing)',true)+
+  v29bBtn('typing-best','সেরা গতি আবার দেখো')+'</div>');
+
+ /* ১০. ঘুম / রুটিন */
+ h+=v29bCard('১০. 🌙 ঘুম / রুটিন',
+  'ঘুম আর ওঠার সময় বেঁধে দাও বাবু, সময় হলে মিষ্টি করে মনে করিয়ে দেবো।',
+  '<div class="row">'+
+  '<label>ঘুম <input id="v29bSleepTime" type="time" value="'+
+  esc(String(v29bF('v29bSleepTime','23:00')))+'"></label>'+
+  '<label>ওঠা <input id="v29bWakeTime" type="time" value="'+
+  esc(String(v29bF('v29bWakeTime','05:00')))+'"></label>'+
+  v29bCheck('v29bRoutineOn','মনে করিয়ে দাও',true)+
+  v29bBtn('routine-set','রুটিন সেভ করো',true)+
+  v29bBtn('routine-check','এখন যাচাই করো')+'</div>'+
+  v29bOut('routine'));
+
+ /* ১১. গল্প শোনাও */
+ h+=v29bCard('১১. 📖 গল্প শোনাও',
+  'মন চাইলে একটা গল্প শুনিয়ে দিই বাবু — বিষয় আর মেজাজ বেছে দাও।',
+  '<div class="row">'+
+  v29bText('v29bStoryTopic','কী নিয়ে গল্প? (খালি রাখলে আমি বেছে নেবো)')+
+  v29bSelect('v29bStoryMood',
+   [['খুশি','খুশি 😊'],['শান্ত','শান্ত'],['আবেগী','আবেগী 💗'],
+    ['মজার','মজার'],['শিক্ষণীয়','শিক্ষণীয়']],'খুশি')+
+  v29bBtn('story-tell','গল্প শোনাও',true)+'</div>'+
+  v29bOut('story'));
+
+ /* ১২. ফাইল গোছানো */
+ h+=v29bCard('১২. 🗂️ ফাইল গোছানো',
+  'আগে পরিকল্পনা দেখাবো বাবু — তুমি "হ্যাঁ" না বললে কোনো ফাইল সরবে না।',
+  '<div class="row">'+
+  v29bSelect('v29bOrganizeTarget',
+   [['downloads','Downloads ফোল্ডার'],['desktop','Desktop'],
+    ['documents','Documents ফোল্ডার']],'downloads')+
+  v29bBtn('organize-preview','পরিকল্পনা দেখাও',true)+'</div>'+
+  v29bOut('organize'));
+
+ return h;
+}
+
+/* ---------- ডান panel-এর quick কার্ড ---------- */
+function v29bQuickHtml(){
+ return '<h3>🌟 সখীর নতুন ক্ষমতা</h3>'+
+  '<div class="v29b-quick">'+
+  v29bBtn('quick-story','📖 গল্প শোনাও')+
+  v29bBtn('quick-screen','🖥️ পর্দা দেখো')+
+  v29bBtn('quick-prayer','🕌 পরের নামাজ')+
+  v29bBtn('quick-expense','💸 আজকের হিসাব')+
+  v29bBtn('goto-settings','সবগুলো দেখো →',true)+
+  '</div>'+v29bOut('quick');
+}
+async function v29bQuickStory(btn){
+ v29bBusy(btn,true);
+ v29bSetOut('quick','<div class="v29b-box v29b-mini">গল্প ভাবছি বাবু…</div>');
+ var r=await v29bCall('story_tell',{topic:'',mood:'খুশি'});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('quick',r,'গল্পটা বানাতে পারলাম না বাবু।');return}
+ V29B.storyText=String(r.story||r.text||r.content||r.message||'');
+ v29bSetOut('quick',v29bResultHtml(r,{empty:'গল্প তৈরি বাবু 📖'}));
+ if(!v29bMaybeSpeak(r)&&V29B.storyText&&typeof speak==='function')
+  speak(V29B.storyText);
+}
+async function v29bQuickScreen(btn,confirmed){
+ v29bBusy(btn,true);
+ var r=await v29bCall('screen_explain',{confirm:!!confirmed,question:''});
+ v29bBusy(btn,false);
+ if(v29bNeedConfirm(r)){
+  var msg=r.message||r.text||
+   'তোমার পর্দায় এখন যা আছে, সেটা দেখে বুঝিয়ে দেবো। অনুমতি দেবে বাবু?';
+  v29bSetOut('quick','<div class="v29b-box v29b-mini">🖥️ '+esc(msg)+
+   '<div class="row" style="margin-top:8px">'+
+   '<button class="primary" type="button" '+
+   'data-v29b-act="quick-screen-confirm">হ্যাঁ, পর্দা দেখো</button>'+
+   '<button type="button" data-v29b-act="quick-cancel">না, থাক</button>'+
+   '</div></div>');
+  return;
+ }
+ if(v29bFailed(r)){v29bShowError('quick',r,
+  'পর্দা দেখে বুঝিয়ে দিতে পারলাম না বাবু।');return}
+ v29bSetOut('quick',v29bResultHtml(r,
+  {empty:'পর্দায় বোঝানোর মতো কিছু পেলাম না বাবু।'}));
+ v29bMaybeSpeak(r);
+}
+async function v29bQuickSimple(btn,action,fallback){
+ v29bBusy(btn,true);
+ var r=await v29bCall(action,{});
+ v29bBusy(btn,false);
+ if(v29bFailed(r)){v29bShowError('quick',r,fallback);return}
+ v29bSetOut('quick',v29bResultHtml(r,{empty:'খবর পেলাম না বাবু।'}));
+}
+
+/* ---------- বোতামের কাজ (একটাই delegated handler; re-render-এও থাকে) ---------- */
+function v29bCopyText(text){
+ function done(){toast('কপি হয়ে গেছে বাবু 📋')}
+ function fallback(){
+  var ta=document.createElement('textarea');
+  ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.select();
+  try{document.execCommand('copy');done()}
+  catch(e){toast('কপি হলো না বাবু — লেখাটা ধরে নিজে কপি করে নাও')}
+  document.body.removeChild(ta);
+ }
+ if(navigator.clipboard&&navigator.clipboard.writeText)
+  navigator.clipboard.writeText(text).then(done,fallback);
+ else fallback();
+}
+function v29bScriptItem(idx){
+ var s=V29B.scripts[idx];
+ if(!s){toast('স্ক্রিপ্টটা পেলাম না বাবু, তালিকা আবার আনো');return}
+ var text=typeof s==='object'?
+  String(s.script||s.text||s.content||s.message||''):String(s);
+ var title=typeof s==='object'?(s.title||s.topic||s.name||'স্ক্রিপ্ট'):'স্ক্রিপ্ট';
+ if(!text){
+  toast('এই স্ক্রিপ্টের লেখা তালিকায় আসেনি বাবু — নতুন করে বানিয়ে নাও');
+  return;
+ }
+ V29B.scriptText=text;
+ v29bSetOut('script','<div class="v29b-box"><b>🎬 '+esc(String(title))+
+  '</b>\n'+esc(text)+'</div>'+
+  '<div class="row" style="margin-top:8px">'+
+  '<button type="button" data-v29b-act="script-copy">'+
+  '📋 স্ক্রিপ্ট কপি করো</button></div>');
+ var sec=$('v29bSection');
+ if(sec)sec.scrollIntoView({behavior:'smooth',block:'start'});
+}
+function v29bOnClick(e){
+ var btn=e.target&&e.target.closest?
+  e.target.closest('[data-v29b-act]'):null;
+ if(!btn)return;
+ var act=btn.getAttribute('data-v29b-act');
+ switch(act){
+  case 'emotion-set':v29bEmotionSet(btn);break;
+  case 'screen-explain':v29bScreenExplain(btn,false);break;
+  case 'screen-confirm':v29bScreenExplain(btn,true);break;
+  case 'screen-cancel':
+   v29bSetOut('screen','<div class="v29b-box">ঠিক আছে বাবু, পর্দা '+
+    'দেখলাম না। দরকার হলে আবার বোলো।</div>');break;
+  case 'study-log':v29bStudyLog(btn);break;
+  case 'study-today':
+   v29bBusy(btn,true);
+   v29bStudyToday(false).then(function(){v29bBusy(btn,false)});break;
+  case 'study-week':v29bStudyWeek(btn);break;
+  case 'quiz-ask':v29bStudyQuiz(btn);break;
+  case 'quiz-answer':v29bStudyAnswer(btn);break;
+  case 'quiz-option':{
+   var val=btn.getAttribute('data-v29b-value')||'';
+   var ans=$('v29bQuizAnswer');
+   if(ans)ans.value=val;
+   V29B.fields.v29bQuizAnswer=val;
+   v29bStudyAnswer(btn);
+   break}
+  case 'script-make':v29bVideoScript(btn);break;
+  case 'script-list':
+   v29bBusy(btn,true);
+   v29bVideoScriptsList(false).then(function(){v29bBusy(btn,false)});
+   break;
+  case 'script-item':
+   v29bScriptItem(parseInt(btn.getAttribute('data-v29b-idx'),10));break;
+  case 'script-copy':
+   if(V29B.scriptText)v29bCopyText(V29B.scriptText);
+   else toast('কপি করার মতো স্ক্রিপ্ট নেই বাবু');break;
+  case 'telegram-status':v29bTelegramStatus(btn,false);break;
+  case 'prayer-next':
+   v29bBusy(btn,true);
+   v29bPrayerNext(false).then(function(){v29bBusy(btn,false)});break;
+  case 'prayer-set':v29bPrayerReminderSet(btn);break;
+  case 'expense-add':v29bExpenseAdd(btn);break;
+  case 'expense-summary':
+   v29bBusy(btn,true);
+   v29bExpenseSummary(false).then(function(){v29bBusy(btn,false)});break;
+  case 'circular-read':v29bCircularRead(btn);break;
+  case 'typing-best':
+   v29bBusy(btn,true);
+   v29bTypingBest(false).then(function(){v29bBusy(btn,false)});break;
+  case 'typing-open':
+   window.open('/typing','_blank');
+   toast('টাইপিং পরীক্ষার পেজ খুললাম বাবু ⌨️');break;
+  case 'routine-set':v29bRoutineSet(btn);break;
+  case 'routine-check':v29bRoutineCheck(btn,false);break;
+  case 'story-tell':v29bStoryTell(btn);break;
+  case 'story-replay':
+   if(V29B.storyText&&typeof speak==='function')speak(V29B.storyText);
+   else toast('আগে একটা গল্প শোনো বাবু');break;
+  case 'story-stop':
+   if(typeof stopSpeaking==='function')stopSpeaking();
+   if(window.speechSynthesis)speechSynthesis.cancel();
+   toast('থামিয়ে দিলাম বাবু');break;
+  case 'organize-preview':v29bOrganizePreview(btn);break;
+  case 'organize-apply':v29bOrganizeApply(btn);break;
+  case 'organize-cancel':
+   V29B.organizeReady=false;
+   v29bSetOut('organize','<div class="v29b-box">ঠিক আছে বাবু, কোনো '+
+    'ফাইল সরালাম না।</div>');break;
+  case 'quick-story':v29bQuickStory(btn);break;
+  case 'quick-screen':v29bQuickScreen(btn,false);break;
+  case 'quick-screen-confirm':v29bQuickScreen(btn,true);break;
+  case 'quick-cancel':v29bSetOut('quick','');break;
+  case 'quick-prayer':
+   v29bQuickSimple(btn,'prayer_next',
+    'পরের ওয়াক্তের সময় আনতে পারলাম না বাবু।');break;
+  case 'quick-expense':
+   v29bQuickSimple(btn,'expense_today',
+    'আজকের হিসাব আনতে পারলাম না বাবু।');break;
+  case 'goto-settings':
+   if(typeof showView==='function')showView('settings');
+   setTimeout(function(){
+    v29bEnsure();
+    var sec=$('v29bSection');
+    if(sec)sec.scrollIntoView({behavior:'smooth',block:'start'});
+   },400);
+   break;
+ }
+}
+function v29bOnField(e){
+ var el=e.target;
+ if(!el||!el.id||el.id.indexOf('v29b')!==0)return;
+ if(el.id==='v29bCircularFile'){v29bCircularPick(el);return}
+ V29B.fields[el.id]=el.type==='checkbox'?el.checked:el.value;
+}
+function v29bOnKey(e){
+ if(e.key!=='Enter'||!e.target||!e.target.id)return;
+ var map={v29bQuizAnswer:'quiz-answer',v29bExpenseAmount:'expense-add',
+  v29bStudyMinutes:'study-log',v29bScriptTopic:'script-make',
+  v29bStoryTopic:'story-tell',v29bQuizTopic:'quiz-ask'};
+ var act=map[e.target.id];
+ if(!act)return;
+ e.preventDefault();
+ v29bOnField(e);
+ var btn=document.querySelector('[data-v29b-act="'+act+'"]');
+ if(btn)btn.click();
+}
+
+/* ---------- section বসানো: MutationObserver + ১ সেকেন্ড interval ----------
+   js_v29.js-এর সেটিংস পেজ loadSettings দিয়ে আবার render হলে
+   #v29bSection মুছে যায়; তখন এখান থেকে আবার বসে (ফর্মের মান আর
+   ফলাফল V29B state থেকে ফিরে আসে)। নিজের বসানোতেই observer
+   আবার ডাকে, কিন্তু section থাকলে ensure সঙ্গে সঙ্গে ফেরে। */
+function v29bRefreshStale(){
+ var now=Date.now(),stale=120000;
+ function due(key){
+  if(now-(V29B.loadedAt[key]||0)<stale)return false;
+  V29B.loadedAt[key]=now; /* একই তথ্য দুবার আনা নয় */
+  return true;
+ }
+ if(due('study'))v29bStudyToday(true);
+ if(due('prayer'))v29bPrayerNext(true);
+ if(due('expense'))v29bExpenseSummary(true);
+ if(due('typing'))v29bTypingBest(true);
+ if(due('telegram'))v29bTelegramStatus(null,true);
+ if(due('scripts'))v29bVideoScriptsList(true);
+}
+function v29bEnsure(){
+ if(V29B.ensuring)return;
+ V29B.ensuring=true;
+ try{
+  v29bInjectStyle();
+  var wrap=$('settingsWrap');
+  if(wrap&&!$('v29bSection')){
+   var sec=document.createElement('div');
+   sec.id='v29bSection';
+   sec.innerHTML=v29bSectionHtml();
+   wrap.appendChild(sec);
+  }
+  /* তথ্য শুধু সেটিংস পেজ খোলা থাকলেই আনা হয় (পেজ লোডে নয়);
+     stale-যাচাই থাকায় প্রতি সেকেন্ডে ডাক যায় না */
+  var vs=$('view-settings');
+  if(wrap&&(!vs||(vs.classList&&vs.classList.contains('on'))))
+   v29bRefreshStale();
+  var right=$('right');
+  if(right&&!$('v29bQuick')){
+   var q=document.createElement('div');
+   q.id='v29bQuick';q.className='rcard';
+   q.innerHTML=v29bQuickHtml();
+   right.appendChild(q);
+  }
+ }catch(err){
+  /* UI বসাতে গিয়ে মূল পেজ ভাঙবে না; পরের interval-এ আবার চেষ্টা */
+ }
+ V29B.ensuring=false;
+}
+window.v29bEnsure=v29bEnsure;
+
+document.addEventListener('click',v29bOnClick);
+document.addEventListener('input',v29bOnField);
+document.addEventListener('change',v29bOnField);
+document.addEventListener('keydown',v29bOnKey);
+
+(function v29bWatch(){
+ var wrap=$('settingsWrap');
+ if(wrap&&window.MutationObserver){
+  var obs=new MutationObserver(function(){v29bEnsure()});
+  obs.observe(wrap,{childList:true,subtree:true});
+ }
+ setInterval(v29bEnsure,1000); /* fallback (v28-এর ধরন) */
+ v29bEnsure();
+ /* নামাজ/রুটিন যাচাই: পেজ খোলার একটু পরে, তারপর প্রতি মিনিটে;
+    toast শুধু সার্ভার notify/toast/remind/due বললেই (v29bPoll) */
+ setTimeout(v29bPoll,8000);
+ setInterval(v29bPoll,60000);
+})();
+})();
+
 /* ---------- init ---------- */
 function bootStep(t){var b=$('bootStep');if(b)b.textContent=t}
 function bootDone(){var b=$('bootSplash');if(b)b.remove()}
@@ -30672,7 +36996,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 _payload = {}
             return self._json(v27_wa_receive(_payload))
-        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26", "/api/v27", "/api/v28", "/api/whatsapp/webhook"):
+        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26", "/api/v27", "/api/v28", "/api/v29", "/api/v29b", "/api/whatsapp/webhook"):
             return self._json({"error": "not found"}, 404)
         if not self._pin_ok():
             return self._json({"error": "pin"}, 403)
@@ -30749,6 +37073,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/v28":
             return self._json(v28_api(data.get("action"),
                                       data.get("data") or {}))
+        if self.path == "/api/v29":
+            return self._json(v29_api(data.get("action"),
+                                      data.get("data") or {}))
+        if self.path == "/api/v29b":
+            return self._json(v29b_api(data.get("action"),
+                                       data.get("data") or {}))
         if self.path == "/api/stt":
             return self._json(stt_transcribe(data.get("audio"),
                                              data.get("mime")))
@@ -31119,7 +37449,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 
 
 def main():
@@ -31189,6 +37519,7 @@ def main():
         register_capability("v270-whatsapp-panels", "v2.7: Channels-এ WhatsApp add (official Business Cloud API: token/phone-number-id Settings ক্ষেত্র, Meta যাচাই, webhook verify+signature, আসা বার্তা inbox/ডায়েরি/task-এ, উত্তর খসড়া Approvals gate-এ, click-to-chat/WhatsApp Web; personal unofficial automation নেই — ban ঝুঁকি স্পষ্ট, বসানো না হলে সৎ অবস্থা) + বাম section/Main chat কলাম/ডান tray hide-show toggle (বোতাম + Alt+1/2/3, অবস্থা persist, ছোট window-তে overlay)")
         log_change("আপগ্রেড: v2.7.0 — WhatsApp channel (official পথ, খসড়া-অনুমতি) + প্যানেল hide/show")
         register_capability("v280-voice-avatar-scout", "v2.8: লাইভ কল ভয়েস ফিক্স (AudioContext resume, adaptive VAD + noise floor, লাইভ level meter, push-to-talk, কল খুললেই গলায় সালাম, ধাপে ধাপে বাংলা diagnostic, Settings-এ পূর্ণ ভয়েস যাচাই ৫ ধাপ) + কথা-বলা avatar (শুনলে সবুজ আভা/শুনছি ইশারা, বললে ঠোঁট নড়ে, ভাবলে হলুদ, HUD ring) + Scout ওয়েব খোঁজা+স্কোর ১-১০ (DuckDuckGo ফ্রি, gov.bd বোনাস) ও খসড়া Approvals gate-এ + ব্রাউজার পেজ পড়া (private IP ব্লক, ফরম দেখা, পাঠানো নয়) + অটো-রিস্টার্ট watchdog (exe mux পথে, tray Quit-এ ফিরবে না, ঘণ্টায় সর্বোচ্চ ৩ বার, ডায়েরি লগ)")
+        register_capability("v290-advanced-settings", "v2.9: অ্যাডভান্স সেটিংস (Muse-ধাঁচে ৯ বিভাগ: সাধারণ/মডেল/ভয়েস/নোটিফিকেশন/গোপনীয়তা/চ্যানেল/শর্টকাট/অ্যাডভান্স/সম্পর্কে, সেটিংস খোঁজা, সাথে সাথে সেভ+ভুলে আগের মানে ফেরত, থিম হালকা/গাঢ়/সিস্টেম, temperature/উত্তরের দৈর্ঘ্য/স্মৃতি toggle সত্যি কার্যকর, PIN বদল, ডেটা রপ্তানি/আমদানি/মোছা snapshot-সহ, লগ/diagnostic key ছাড়া, cache/index, autostart)")
         log_change("আপগ্রেড: v2.8.0 — ভয়েস ফিক্স + কথা-বলা avatar + Scout খোঁজা/স্কোর + ব্রাউজার পড়া + অটো-রিস্টার্ট")
         register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
         log_change("আপগ্রেড: v2.6.0 — সাব-এজেন্ট টিম + skills + দ্রুত খোলা")
