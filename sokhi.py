@@ -79,6 +79,13 @@ PIN_FILE = DATA / "pin.txt"
 PORT = 8765
 TOAST_QUEUE = DATA / "toast_queue"
 EXPENSES_FILE = DATA / "expenses.json"
+_SERVER_BOOT_TS = time.time()  # v2.11: /api/healthz uptime-এর ভিত্তি
+
+
+def _server_child():
+    """v2.11: UI supervisor server-কে আলাদা child process হিসেবে
+    চালালে True (SOKHI_SERVER_CHILD=1); সরাসরি চালালে False।"""
+    return os.environ.get("SOKHI_SERVER_CHILD") == "1"
 
 
 def queue_toast(title, message):
@@ -27364,7 +27371,7 @@ def _v29_log(text):
 
 
 def _v29_version():
-    return str(_v29_g("APP_VERSION") or "2.10.0")
+    return str(_v29_g("APP_VERSION") or "2.11.0")
 
 
 def _v29_bool_value(value):
@@ -31467,7 +31474,7 @@ async function saveSetting(key,value){
 }
 async function refreshStatus(){
  try{S.status=await api('/api/status');
-  $('logoVer').textContent='v'+(S.status.version||'2.5.0');
+  $('logoVer').textContent='v'+(S.status.version||'2.11.0');
   $('brainState').textContent=S.status.key_set?'🧠 স্মার্ট মাথা চালু':'🧠 অফলাইন (key নেই)';
   $('tgDot').className='dot'+(S.status.telegram_enabled?' on':'');
   renderIdentity();
@@ -31545,7 +31552,7 @@ async function loadSettings(){
  '<div class="row" style="margin-top:12px"><button onclick="upgradeCheck()">⬆️ আপগ্রেড চেক করো</button>'+
  '<button onclick="doctorCheck()">🩺 নিজের ডাক্তার (health check)</button>'+
  '<button onclick="backupExport()">💾 ব্যাকআপ নামাও</button>'+
- '<span class="muted">ভার্সন v'+esc(st.version||'2.5.0')+'</span></div>'+
+ '<span class="muted">ভার্সন v'+esc(st.version||'2.11.0')+'</span></div>'+
  '<div id="safeOut" style="margin-top:10px"></div></div>';
 }
 function schedText(s){
@@ -33887,7 +33894,7 @@ function v29AdvancedHtml(){
 
 function v29AboutHtml(){
  var st=(typeof S!=='undefined'&&S.status)||{};
- var ver=V29.version||st.version||'2.10.0';
+ var ver=V29.version||st.version||'2.11.0';
  var lines=V29.changelog||[];
  var inner='<div class="card setgroup" id="set-about">'
   +v29Wrap('সংস্করণ version about সম্পর্কে',
@@ -37113,6 +37120,13 @@ class Handler(BaseHTTPRequestHandler):
         return self.headers.get("X-PIN", "") == get_pin()
 
     def do_GET(self):
+        # v2.11: হালকা healthz — PIN ছাড়া, কোনো গোপন তথ্য বা ভারী
+        # হিসাব নয়; UI supervisor শুধু server বেঁচে আছে কিনা দেখে।
+        if self.path.split("?", 1)[0] == "/api/healthz":
+            return self._json({"ok": True, "version": APP_VERSION,
+                               "pid": os.getpid(),
+                               "uptime": int(max(0.0, time.time()
+                                                 - _SERVER_BOOT_TS))})
         # --- v1.8.0 #47: inline chart SVG (query string থাকে, তাই parse করে)
         _parsed = urllib.parse.urlparse(self.path)
         if _parsed.path == "/api/whatsapp/webhook":
@@ -37773,7 +37787,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.10.0"
+APP_VERSION = "2.11.0"
 
 
 def main():
@@ -37848,6 +37862,8 @@ def main():
         register_capability("v280-voice-avatar-scout", "v2.8: লাইভ কল ভয়েস ফিক্স (AudioContext resume, adaptive VAD + noise floor, লাইভ level meter, push-to-talk, কল খুললেই গলায় সালাম, ধাপে ধাপে বাংলা diagnostic, Settings-এ পূর্ণ ভয়েস যাচাই ৫ ধাপ) + কথা-বলা avatar (শুনলে সবুজ আভা/শুনছি ইশারা, বললে ঠোঁট নড়ে, ভাবলে হলুদ, HUD ring) + Scout ওয়েব খোঁজা+স্কোর ১-১০ (DuckDuckGo ফ্রি, gov.bd বোনাস) ও খসড়া Approvals gate-এ + ব্রাউজার পেজ পড়া (private IP ব্লক, ফরম দেখা, পাঠানো নয়) + অটো-রিস্টার্ট watchdog (exe mux পথে, tray Quit-এ ফিরবে না, ঘণ্টায় সর্বোচ্চ ৩ বার, ডায়েরি লগ)")
         register_capability("v2100-performance", "v2.10: performance-only — single-instance launcher, onedir exe, boot stagger, panels stale-while-revalidate, conversations/memory/pin/version cache, gzip+ETag/304, body cap, page lazy/dedupe/fragment render; upgrade fix: daily label আলাদা, core তুলনা শুধু APP_VERSION, এক লাফে সর্বশেষ")
         log_change("আপগ্রেড: v2.10.0 — not responding কমানো (launcher single-instance + onedir, boot stagger, cache, gzip/ETag, lazy page) + আপগ্রেড আটকে যাওয়া ঠিক (daily version আর core আপগ্রেড আটকাবে না)")
+        register_capability("v2110-separate-process", "v2.11: UI/server আলাদা process — UI supervisor server child (SOKHI_SERVER_CHILD=1) পাহারা দিয়ে প্রয়োজনে restart করে ও Bangla অবস্থা banner দেখায়; server-এ PIN-ছাড়া হালকা GET /api/healthz (শুধু ok/version/pid/uptime); child মোডে browser খোলে না, v28 watchdog চলে না, print/log-এ PIN ছাপা হয় না")
+        log_change("আপগ্রেড: v2.11.0 — UI/server আলাদা process + supervisor restart + Bangla অবস্থা banner + PIN-ছাড়া হালকা /api/healthz; সরাসরি python sokhi.py চালালে আগের আচরণ অক্ষত")
         register_capability("v290-advanced-settings", "v2.9: অ্যাডভান্স সেটিংস (Muse-ধাঁচে ৯ বিভাগ: সাধারণ/মডেল/ভয়েস/নোটিফিকেশন/গোপনীয়তা/চ্যানেল/শর্টকাট/অ্যাডভান্স/সম্পর্কে, সেটিংস খোঁজা, সাথে সাথে সেভ+ভুলে আগের মানে ফেরত, থিম হালকা/গাঢ়/সিস্টেম, temperature/উত্তরের দৈর্ঘ্য/স্মৃতি toggle সত্যি কার্যকর, PIN বদল, ডেটা রপ্তানি/আমদানি/মোছা snapshot-সহ, লগ/diagnostic key ছাড়া, cache/index, autostart)")
         log_change("আপগ্রেড: v2.8.0 — ভয়েস ফিক্স + কথা-বলা avatar + Scout খোঁজা/স্কোর + ব্রাউজার পড়া + অটো-রিস্টার্ট")
         register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
@@ -37877,6 +37893,11 @@ def main():
                  (15, v21_telegram_start), (30, v21_scheduler_start),
                  (45, v28_watchdog_start),
                  (90, lambda: _kick_daily_release(force=True))]
+        if _server_child():
+            # v2.11: child মোডে v28 watchdog নয় — UI process-এর
+            # supervisor-ই server পাহারা দিয়ে restart করবে।
+            _plan = [_item for _item in _plan
+                     if _item[1] is not v28_watchdog_start]
         _t0 = time.time()
         for _at, _fn in _plan:
             _wait = _at - (time.time() - _t0)
@@ -37895,12 +37916,16 @@ def main():
     print("-" * 58)
     print(f"  ল্যাপটপে খোলো : http://localhost:{PORT}")
     print(f"  ফোন থেকে খোলো : http://{local_ip()}:{PORT}   (একই Wi-Fi)")
-    print(f"  PIN (গোপন রাখো): {pin}")
+    if not _server_child():
+        # v2.11: child মোডে print log ফাইলে যায় — PIN ছাপা নয়।
+        print(f"  PIN (গোপন রাখো): {pin}")
     print("=" * 58)
-    try:
-        webbrowser.open(f"http://localhost:{PORT}")
-    except Exception:
-        pass
+    if not _server_child():
+        # v2.11: child মোডে UI নিজেই window খোলে — browser নয়।
+        try:
+            webbrowser.open(f"http://localhost:{PORT}")
+        except Exception:
+            pass
     _SokhiHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 
