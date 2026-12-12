@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableExtensions
-title Sokhi App Build v2.12.0 (safe build)
+title Sokhi App Build v2.13.0 (safe build)
 set "EXITCODE=0"
 set "NOPAUSE=0"
 if /I "%~1"=="--no-pause" set "NOPAUSE=1"
 cd /d "%~dp0"
 echo ================================================
-echo   Sokhi App v2.12.0 - safe rebuild of Sokhi.exe
+echo   Sokhi App v2.13.0 - safe rebuild of Sokhi.exe
 echo   First time may take a few minutes. Please wait.
 echo ================================================
 echo.
@@ -50,7 +50,7 @@ echo Step 2 of 4: Building a fresh Sokhi.exe in dist folder...
 echo (Your current Sokhi.exe is not touched yet.)
 set "ICONARG="
 if exist "sokhi.ico" set "ICONARG=--icon sokhi.ico"
-%PYCMD% -m PyInstaller --noconfirm --clean --onedir --windowed --name Sokhi %ICONARG% --collect-all webview --hidden-import edge_tts --hidden-import edge_tts.__main__ --hidden-import segno --hidden-import pystray._win32 sokhi_app.py >> build-log.txt 2>&1
+%PYCMD% -m PyInstaller --noconfirm --clean --onedir --windowed --name Sokhi %ICONARG% --collect-all webview --collect-all PIL --collect-all segno --collect-all edge_tts --collect-submodules html --collect-submodules http --collect-submodules urllib --collect-submodules xml --collect-submodules email --collect-submodules encodings --hidden-import html --hidden-import html.entities --hidden-import html.parser --hidden-import http.client --hidden-import http.server --hidden-import urllib.error --hidden-import urllib.parse --hidden-import urllib.request --hidden-import xml.etree.ElementTree --hidden-import email --hidden-import encodings --hidden-import base64 --hidden-import collections --hidden-import copy --hidden-import csv --hidden-import ctypes --hidden-import datetime --hidden-import gzip --hidden-import hashlib --hidden-import hmac --hidden-import importlib.util --hidden-import io --hidden-import ipaddress --hidden-import json --hidden-import math --hidden-import pathlib --hidden-import platform --hidden-import random --hidden-import re --hidden-import secrets --hidden-import shutil --hidden-import socket --hidden-import struct --hidden-import subprocess --hidden-import threading --hidden-import unicodedata --hidden-import wave --hidden-import webbrowser --hidden-import winreg --hidden-import zlib --hidden-import edge_tts --hidden-import edge_tts.__main__ --hidden-import segno --hidden-import pystray._win32 sokhi_app.py >> build-log.txt 2>&1
 if errorlevel 1 goto BUILD_FAIL
 if not exist "dist\Sokhi\Sokhi.exe" goto DIST_EXE_MISSING
 if not exist "dist\Sokhi\_internal" goto DIST_INTERNAL_MISSING
