@@ -1,9 +1,9 @@
 @echo off
 setlocal
-title Sokhi Update v2.5.0 - one click
+title Sokhi Update v2.6.0 - one click
 echo ================================================
-echo   Sokhi Desktop - one click update to v2.5.0
-echo   Fresh look + live call voice fix
+echo   Sokhi Desktop - one click update to v2.6.0
+echo   Sub-agent team + faster opening
 echo ================================================
 echo.
 echo BEFORE YOU CONTINUE:
@@ -34,16 +34,16 @@ if %NEWSIZE% LSS 500000 (
   pause
   exit /b 1
 )
-findstr /C:"2.5.0" sokhi_new.py >nul
+findstr /C:"2.6.0" sokhi_new.py >nul
 if errorlevel 1 (
-  echo ERROR: Downloaded file is not v2.5.0. Nothing was changed.
+  echo ERROR: Downloaded file is not v2.6.0. Nothing was changed.
   del sokhi_new.py
   pause
   exit /b 1
 )
 if not exist "backups\code" mkdir "backups\code"
-copy /Y "sokhi.py" "backups\code\sokhi-before-2.5.0.py" >nul
-if exist "sokhi_app.py" copy /Y "sokhi_app.py" "backups\code\sokhi_app-before-2.5.0.py" >nul
+copy /Y "sokhi.py" "backups\code\sokhi-before-2.6.0.py" >nul
+if exist "sokhi_app.py" copy /Y "sokhi_app.py" "backups\code\sokhi_app-before-2.6.0.py" >nul
 copy /Y "sokhi_new.py" "sokhi.py" >nul
 if errorlevel 1 (
   echo ERROR: Could not replace sokhi.py. Is Sokhi still running?
@@ -55,12 +55,12 @@ copy /Y "sokhi_app_new.py" "sokhi_app.py" >nul
 copy /Y "build-sokhi-exe-new.bat" "build-sokhi-exe.bat" >nul
 del sokhi_new.py sokhi_app_new.py build-sokhi-exe-new.bat
 echo.
-echo SUCCESS: Sokhi files updated to v2.5.0.
+echo SUCCESS: Sokhi files updated to v2.6.0.
 echo Your data folder was not touched.
 echo.
-echo IMPORTANT for the live call microphone fix:
+echo IMPORTANT for the faster opening + mic fix:
 echo   Now double-click build-sokhi-exe.bat ONCE.
-echo   It rebuilds Sokhi.exe with the mic permission fix.
+echo   It rebuilds Sokhi.exe with the fast-open window + mic fix.
 echo   Then open Sokhi from the Desktop icon.
 echo.
 pause
