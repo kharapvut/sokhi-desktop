@@ -331,6 +331,8 @@ def get_config():
     cfg.setdefault("image_model", "")
     cfg.setdefault("mini_presence_style", "orb")
     cfg.setdefault("mini_presence_always", False)
+    cfg.setdefault("watchdog_enabled", True)
+    cfg.setdefault("scout_enabled", True)
     if not (cfg.get("update_url") or "").strip():  # v2.2: ঠিকানা ফাঁকা থাকলে নিজে থেকে বসাও
         cfg["update_url"] = "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/manifest.json"
     if not CONFIG_FILE.exists():
@@ -13612,6 +13614,13 @@ def handle_message(text):
             cfg = get_config(); cfg["call_name"] = ""; save_config(cfg)
             return "ঠিক আছে, আজ থেকে আর কোনো নামে ডাকব না — শুধু তুমি বলেই কথা বলব।"
 
+        # --- v2.8 Scout খোঁজা / ভয়েস যাচাই
+        try:
+            _v28 = v28_handle(text, low)
+        except Exception:
+            _v28 = None
+        if _v28:
+            return _v28
         # --- v2.7 WhatsApp channel অবস্থা
         try:
             _v27 = v27_handle(text, low)
@@ -25169,6 +25178,1558 @@ def v27_status_heavy():
             "voice_edge": False, "warming": True}
 
 
+# =====================================================================
+# v2.8.0 — Voice diag + Scout (ওয়েব খোঁজা ও স্কোর) + নিরাপদ Browser-read
+#          + অটো-রিস্টার্ট watchdog + হালকা perf তথ্য।
+# এই ফাইলটা sokhi.py-র ভেতরে HTML-এর ঠিক আগে বসানো হয়, তাই
+# sokhi.py-র বিদ্যমান global ব্যবহার করে: get_config(), save_config(),
+# DATA, log_change(), v2_diary_add(), load_json(), save_json(),
+# now_str(), _edge_available(), tts_engine_status(), v2_mic_diagnostic(),
+# _v21_pending_load()/_v21_pending_save() (Approvals gate), PORT, BASE।
+# নিজের import সব stdlib, alias দিয়ে — নামের সংঘর্ষ এড়াতে।
+#
+# সৎ নীতি (v2.7-এর মতোই):
+# - ফ্রি-first: DuckDuckGo HTML (key লাগে না), Claude API নয়।
+# - token/key কখনো উত্তরে বা লগে ফেরত যায় না — শুধু "বসানো আছে কিনা"।
+# - Scout খসড়া Approvals gate-এ থাকে; অনুমতির পরও খসড়া প্রস্তুত
+#   থাকে, নিজে থেকে কিছু পাঠানো হয় না (auto-send নেই)।
+# - Browser-read শুধু পড়ে: POST/ক্লিক/লগইন/ফরম পূরণ নয়;
+#   private/local ঠিকানা ব্লক (SSRF রোধ)।
+# - Watchdog: মূল process মরে গেলেই কেবল পুনরায় চালু, ঘণ্টায় সর্বোচ্চ
+#   ৩ বার; ইচ্ছা করে বন্ধ করলে data/.sokhi-quit flag থাকলে চালু নয়।
+#   Sokhi.exe (frozen) হলে watchdog বাদ — সৎভাবে log করে বলা হয়।
+# =====================================================================
+import ctypes as _v28_ctypes
+import html as _v28_html
+import html.parser as _v28_html_parser
+import ipaddress as _v28_ipaddress
+import json as _v28_json
+import os as _v28_os
+import re as _v28_re
+import socket as _v28_socket
+import subprocess as _v28_subprocess
+import sys as _v28_sys
+import threading as _v28_threading
+import time as _v28_time
+import urllib.error as _v28_urlerror
+import urllib.parse as _v28_urlparse
+import urllib.request as _v28_urlrequest
+from pathlib import Path as _V28Path
+
+_V28_BOOT_TS = _v28_time.time()
+_V28_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+           "AppleWebKit/537.36 (KHTML, like Gecko) "
+           "Chrome/124.0 Safari/537.36")
+_V28_TEST_HOOK = None        # test: fn(url, headers) -> str/bytes (Scout)
+_V28_BROWSER_TEST_HOOK = None  # test: fn(url, headers) -> html বা
+                               # (final_url, html[, content_type])
+_V28_LAST_SCOUT = {"query": "", "items": []}
+_V28_WATCHDOG = {"started": False, "mode": "বন্ধ", "pid": 0, "port": 0,
+                 "detail": "watchdog এখনো চালু হয়নি।", "proc_pid": 0}
+_V28_WATCHDOG_INTERVAL = 5.0     # সেকেন্ড; test-এ ছোট করা যায়
+_V28_WATCHDOG_PORT_WAIT = 30.0   # restart-এর পর port ওঠার অপেক্ষা
+_V28_RESTART_MAX_PER_HOUR = 3
+
+
+# ---------------------------------------------------------------- helpers
+def _v28_g(name, default=None):
+    """sokhi.py-র global নিরাপদে — না থাকলে default (test stub-এও চলে)।"""
+    try:
+        return globals().get(name, default)
+    except Exception:
+        return default
+
+
+def _v28_data():
+    data = _v28_g("DATA")
+    if data is not None:
+        try:
+            return _V28Path(str(data))
+        except Exception:
+            pass
+    return _V28Path(__file__).resolve().parent / "data"
+
+
+def _v28_cfg():
+    fn = _v28_g("get_config")
+    if callable(fn):
+        try:
+            cfg = fn()
+            return cfg if isinstance(cfg, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _v28_now():
+    fn = _v28_g("now_str")
+    if callable(fn):
+        try:
+            return str(fn())
+        except Exception:
+            pass
+    return _v28_time.strftime("%d %B %Y, %I:%M %p")
+
+
+def _v28_diary(what, result=""):
+    fn = _v28_g("v2_diary_add")
+    if callable(fn):
+        try:
+            fn(str(what)[:200], str(result)[:200])
+        except Exception:
+            pass
+
+
+def _v28_log(text):
+    fn = _v28_g("log_change")
+    if callable(fn):
+        try:
+            fn(_v28_sanitize(str(text))[:300])
+        except Exception:
+            pass
+
+
+def _v28_load_json(path, default):
+    fn = _v28_g("load_json")
+    if callable(fn):
+        try:
+            return fn(path, default)
+        except Exception:
+            pass
+    try:
+        return _v28_json.loads(
+            _V28Path(str(path)).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _v28_save_json(path, obj):
+    fn = _v28_g("save_json")
+    if callable(fn):
+        try:
+            fn(path, obj)
+            return True
+        except Exception:
+            pass
+    try:
+        p = _V28Path(str(path))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_v28_json.dumps(obj, ensure_ascii=False, indent=2),
+                     encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def _v28_sanitize(text):
+    """key/token জাতীয় কিছু লেখা থেকে মুছে দেয় — উত্তরে/লগে যাওয়ার আগে।"""
+    out = str(text or "")
+    try:
+        cfg = _v28_cfg()
+        for key in ("gemini_api_key", "whatsapp_token",
+                    "whatsapp_app_secret", "telegram_bot_token",
+                    "n8n_bridge_token", "youtube_api_key"):
+            value = str(cfg.get(key) or "").strip()
+            if len(value) >= 6 and value in out:
+                out = out.replace(value, "[গোপন]")
+    except Exception:
+        pass
+    out = _v28_re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[গোপন]", out)
+    out = _v28_re.sub(r"(?i)(api[_-]?key|access[_-]?token|token|secret|"
+                      r"authorization|password)\s*[:=]\s*\S+",
+                      r"\1=[গোপন]", out)
+    out = _v28_re.sub(r"(?i)bearer\s+\S+", "Bearer [গোপন]", out)
+    out = _v28_re.sub(r"\b[0-9a-fA-F]{40,}\b", "[গোপন]", out)
+    return out
+
+
+def _v28_clean_text(raw):
+    text = _v28_re.sub(r"<[^>]+>", " ", str(raw or ""))
+    text = _v28_html.unescape(text)
+    return _v28_re.sub(r"\s+", " ", text).strip()
+
+
+# ============================================================ ১. voice diag
+def _v28_stt_last_error():
+    """data/stt-error.log-এর শেষ লাইন (key ছাড়া), না থাকলে ''।"""
+    try:
+        path = _v28_data() / "stt-error.log"
+        if not path.exists():
+            return ""
+        lines = [ln.strip() for ln in
+                 path.read_text(encoding="utf-8",
+                                errors="ignore").splitlines()
+                 if ln.strip()]
+        if not lines:
+            return ""
+        return _v28_sanitize(lines[-1])[:300]
+    except Exception:
+        return ""
+
+
+def v28_voice_diag():
+    """সার্ভার দিকের ভয়েস যাচাই — প্রতিটা check-এ কী আটকাচ্ছে আর
+    কী করতে হবে, সব বাংলায়। key নিজে কখনো ফেরত যায় না।"""
+    cfg = _v28_cfg()
+    checks = []
+
+    def add(name, ok, detail):
+        checks.append({"name": name, "ok": bool(ok),
+                       "detail": _v28_sanitize(detail)})
+
+    # --- Gemini key (app-উইন্ডোর মাইক/STT-র জন্য লাগে)
+    key_set = bool(str(cfg.get("gemini_api_key") or "").strip())
+    if key_set:
+        add("Gemini key", True,
+            "key বসানো আছে (key নিজে দেখানো হয় না)। App-উইন্ডোতে "
+            "মাইক (Gemini STT) চলার কথা; তবু না চললে ইন্টারনেট আর "
+            "Windows-এর microphone অনুমতি দেখো।")
+    else:
+        add("Gemini key", False,
+            "key বসানো নেই — তাই app-উইন্ডোতে (WebView2) মাইক চলবে "
+            "না, কারণ সেখানে Chrome-এর Web Speech থাকে না। করণীয়: "
+            "সেটিংসে ফ্রি Gemini key বসাও, অথবা Chrome browser-এ "
+            "Sokhi খুলে মাইক ব্যবহার করো (সেখানে key লাগে না)।")
+
+    # --- মাইক config-এ বন্ধ কিনা
+    mic_off = cfg.get("mic_enabled") is False or str(
+        cfg.get("voice_input") or "").lower() in ("off", "none",
+                                                  "disabled")
+    if mic_off:
+        add("মাইক সেটিং", False,
+            "config-এ মাইক বন্ধ করা আছে (mic_enabled/voice_input) — "
+            "এটাই আটকাচ্ছে। করণীয়: সেটিংসে মাইক চালু করো।")
+    else:
+        add("মাইক সেটিং", True,
+            "config-এ মাইক বন্ধ করা নেই। তবে browser/Windows-এর "
+            "microphone অনুমতি সার্ভার থেকে দেখা যায় না — মাইক "
+            "টেস্ট বোতামে একবার বলেই যাচাই হবে।")
+
+    # --- মাইকের পথ (বিদ্যমান diagnostic থাকলে)
+    mic_fn = _v28_g("v2_mic_diagnostic")
+    if callable(mic_fn):
+        try:
+            diag = mic_fn()
+            if isinstance(diag, dict):
+                path_bn = {"app-gemini": "App voice (Gemini) — "
+                           "app-উইন্ডোতেও চলবে",
+                           "browser": "Browser voice (Web Speech) — "
+                           "শুধু Chrome-এ চলবে",
+                           "none": "মাইক বন্ধ"}.get(
+                               str(diag.get("path") or ""),
+                               str(diag.get("path") or "অজানা"))
+                add("মাইকের পথ", bool(diag.get("ok")),
+                    "চলার কথা যে পথে: %s। %s"
+                    % (path_bn,
+                       "না চললে Windows Settings → Privacy & security "
+                       "→ Microphone অনুমতি আর Chrome-এর site "
+                       "microphone অনুমতি Allow আছে কিনা দেখো।"
+                       if diag.get("ok") else
+                       "করণীয়: সেটিংসে মাইক চালু করো।"))
+        except Exception:
+            pass
+
+    # --- edge-tts
+    edge_fn = _v28_g("_edge_available")
+    edge_ok = False
+    if callable(edge_fn):
+        try:
+            edge_ok = bool(edge_fn())
+        except Exception:
+            edge_ok = False
+    if edge_ok:
+        add("Edge গলা (edge-tts)", True,
+            "edge-tts পাওয়া গেছে — আসল বাংলা গলায় বলতে পারবো।")
+    else:
+        add("Edge গলা (edge-tts)", False,
+            "edge-tts পাওয়া যাচ্ছে না — Google/ব্রাউজারের গলায় "
+            "নেমে যাবো, গলা বদলে শোনাবে। করণীয়: ইন্টারনেট চালু "
+            "রেখে Sokhi আবার খোলো (নিজে থেকে একবার বসানোর চেষ্টা "
+            "করে), তবু না হলে start-sokhi.bat আবার চালাও।")
+
+    # --- TTS engine অবস্থা
+    engine = str(cfg.get("tts_engine") or "edge").strip().lower()
+    status_fn = _v28_g("tts_engine_status")
+    status_text = ""
+    if callable(status_fn):
+        try:
+            status_text = str(status_fn() or "")
+        except Exception:
+            status_text = ""
+    if engine not in ("edge", "gemini", "browser"):
+        add("কণ্ঠের ইঞ্জিন", False,
+            "config-এ tts_engine-এর মান '%s' — এটা চেনা মান নয়। "
+            "করণীয়: সেটিংসে Edge/Gemini/ব্রাউজার থেকে একটা বেছে দাও।"
+            % engine[:30])
+    elif engine == "gemini" and not key_set:
+        add("কণ্ঠের ইঞ্জিন", False,
+            "Gemini গলা বেছে দেওয়া, কিন্তু Gemini key নেই — তাই "
+            "Edge/Google গলা চলবে। করণীয়: ফ্রি key বসাও, নয়তো "
+            "সেটিংসে Edge গলা বেছে দাও। অবস্থা: %s" % status_text)
+    elif "শেষ আশ্রয়" in status_text or "fallback" in status_text:
+        add("কণ্ঠের ইঞ্জিন", False,
+            "এখন fallback গলায় আছি: %s। করণীয়: edge-tts আর "
+            "ইন্টারনেট ঠিক হলে আসল গলা ফিরবে।" % status_text)
+    else:
+        add("কণ্ঠের ইঞ্জিন", True,
+            "বেছে দেওয়া ইঞ্জিন: %s। অবস্থা: %s"
+            % (engine, status_text or "এই সেশনে এখনো বলিনি"))
+
+    # --- গলার গতি
+    try:
+        rate = float(cfg.get("voice_rate", 0.95))
+        rate_ok = 0.7 <= rate <= 1.4
+    except Exception:
+        rate, rate_ok = cfg.get("voice_rate"), False
+    if rate_ok:
+        add("গলার গতি (voice_rate)", True,
+            "voice_rate = %s — স্বাভাবিক সীমার মধ্যে আছে।" % rate)
+    else:
+        add("গলার গতি (voice_rate)", False,
+            "voice_rate-এর মান '%s' স্বাভাবিক সীমার (0.7–1.4) "
+            "বাইরে — গলা বেশি দ্রুত/ধীর শোনাতে পারে। করণীয়: "
+            "সেটিংসের গতি স্লাইডার মাঝামাঝি রাখো।"
+            % str(rate)[:20])
+
+    # --- STT শেষ error
+    last_err = _v28_stt_last_error()
+    if last_err:
+        hint = ("Gemini-র ফ্রি লিমিট (quota) শেষ হলে কিছুক্ষণ পরে "
+                "আবার বলো।" if "429" in last_err else
+                "ইন্টারনেট আর Gemini key ঠিক আছে কিনা দেখে আবার "
+                "মাইক টেস্ট করো।")
+        add("মাইক শোনা (STT) শেষ error", False,
+            "শেষবার শুনতে গিয়ে error হয়েছিল: %s। করণীয়: %s "
+            "(পুরোনো error হলে এখন ঠিকও থাকতে পারে — মাইক টেস্টেই "
+            "নিশ্চিত হওয়া যাবে।)" % (last_err, hint))
+    else:
+        add("মাইক শোনা (STT) শেষ error", True,
+            "STT-র কোনো error লগে নেই — শেষবার শোনায় সমস্যা "
+            "রেকর্ড হয়নি।")
+
+    bad = [c for c in checks if not c["ok"]]
+    ok = not bad
+    if ok:
+        summary = ("বাবু, ভয়েসের সব যাচাই ঠিক আছে গো (%d/%d) — মাইক "
+                   "আর গলা দুটোই চলার কথা। তবু শব্দ না এলে "
+                   "Windows-এর speaker/microphone অনুমতিটা দেখো।"
+                   % (len(checks), len(checks)))
+    else:
+        summary = ("বাবু, ভয়েস যাচাইয়ে %d/%d ঠিক আছে; আটকাচ্ছে: %s। "
+                   "নিচের প্রতিটা check-এ করণীয় লেখা আছে গো।"
+                   % (len(checks) - len(bad), len(checks),
+                      ", ".join(c["name"] for c in bad)))
+    return {"ok": ok, "checks": checks, "summary": summary,
+            "blocking": [c["name"] for c in bad],
+            "config": {"mic_enabled": not mic_off,
+                       "tts_engine": engine,
+                       "voice_rate": cfg.get("voice_rate", 0.95),
+                       "gemini_key_set": key_set,
+                       "edge_tts": edge_ok}}
+
+
+# ============================================================ ২. Scout খোঁজা
+def _v28_ddg_unwrap(href):
+    """DuckDuckGo-র redirect লিংক থেকে আসল URL বের করে।"""
+    url = _v28_html.unescape(str(href or "")).strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    try:
+        parts = _v28_urlparse.urlparse(url)
+        qs = _v28_urlparse.parse_qs(parts.query)
+        if qs.get("uddg"):
+            url = qs["uddg"][0]
+    except Exception:
+        pass
+    return url.strip()
+
+
+def _v28_url_ok(url):
+    try:
+        parts = _v28_urlparse.urlparse(str(url or ""))
+        return parts.scheme in ("http", "https") and bool(parts.netloc)
+    except Exception:
+        return False
+
+
+def _v28_parse_ddg(html_text):
+    """DDG html পেজ থেকে [{title,url,snippet}] — বিজ্ঞাপন বাদে।"""
+    items = []
+    seen = set()
+    anchors = list(_v28_re.finditer(
+        r'<a\b[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>'
+        r'(.*?)</a>', html_text, _v28_re.S | _v28_re.I))
+    if not anchors:  # href আগে, class পরে — দুই ক্রমই সামলাও
+        anchors = list(_v28_re.finditer(
+            r'<a\b[^>]*href="([^"]+)"[^>]*class="[^"]*result__a[^"]*"'
+            r'[^>]*>(.*?)</a>', html_text, _v28_re.S | _v28_re.I))
+    for i, match in enumerate(anchors):
+        url = _v28_ddg_unwrap(match.group(1))
+        title = _v28_clean_text(match.group(2))
+        if not title or not _v28_url_ok(url):
+            continue
+        host = _v28_urlparse.urlparse(url).netloc.lower()
+        if "duckduckgo.com" in host:      # বিজ্ঞাপন/নিজের লিংক
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        end = (anchors[i + 1].start() if i + 1 < len(anchors)
+               else len(html_text))
+        chunk = html_text[match.end():end]
+        snippet = ""
+        sm = _v28_re.search(
+            r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>',
+            chunk, _v28_re.S | _v28_re.I)
+        if sm:
+            snippet = _v28_clean_text(sm.group(1))
+        items.append({"title": title[:300], "url": url,
+                      "snippet": snippet[:600]})
+    return items
+
+
+def _v28_scout_score(item, keywords):
+    """স্কোর ১–১০ + কেন (বাংলায়)। keyword মিল, সরকারি ডোমেইন,
+    সাল (2026/2027), snippet-এর দৈর্ঘ্য — সব মিলিয়ে।"""
+    title = str(item.get("title") or "")
+    snippet = str(item.get("snippet") or "")
+    url = str(item.get("url") or "")
+    host = _v28_urlparse.urlparse(url).netloc.lower()
+    hay_title = title.lower()
+    hay_all = (title + " " + snippet + " " + url).lower()
+    score = 3.0
+    why = []
+    hits = []
+    for kw in keywords or []:
+        word = str(kw or "").strip().lower()
+        if word and word in hay_all and word not in hits:
+            hits.append(word)
+    if hits:
+        score += min(3.0, 1.0 * len(hits))
+        why.append("keyword মিলেছে: " + ", ".join(hits[:5]))
+        if any(h in hay_title for h in hits):
+            score += 0.5
+            why.append("শিরোনামেই keyword আছে")
+    else:
+        why.append("keyword সরাসরি মেলেনি")
+    if host.endswith(".gov.bd") or host == "gov.bd":
+        score += 2.5
+        why.append("সরকারি (.gov.bd) সাইট — সবচেয়ে ভরসার")
+    elif host.endswith(".gov"):
+        score += 2.0
+        why.append("সরকারি (.gov) সাইট")
+    elif host.endswith((".ac.bd", ".edu.bd", ".edu")):
+        score += 1.5
+        why.append("শিক্ষাপ্রতিষ্ঠানের সাইট")
+    years = set(_v28_re.findall(r"\b(202[5-9])\b", hay_all))
+    if years & {"2026", "2027"}:
+        score += 1.5
+        why.append("সাম্প্রতিক সালের উল্লেখ (%s)"
+                   % "/".join(sorted(years & {"2026", "2027"})))
+    elif "2025" in years:
+        score += 0.5
+        why.append("2025 সালের উল্লেখ")
+    if len(snippet) >= 160:
+        score += 1.0
+        why.append("বিস্তারিত বিবরণ আছে")
+    elif len(snippet) >= 80:
+        score += 0.5
+        why.append("মোটামুটি বিবরণ আছে")
+    elif len(snippet) < 30:
+        score -= 0.5
+        why.append("বিবরণ খুব ছোট")
+    if url.lower().startswith("https://"):
+        score += 0.5
+        why.append("https নিরাপদ লিংক")
+    score = round(max(1.0, min(10.0, score)), 1)
+    return score, " · ".join(why)
+
+
+def _v28_keywords(query, given):
+    words = []
+    if isinstance(given, (list, tuple)):
+        words = [str(w).strip() for w in given if str(w).strip()]
+    elif isinstance(given, str) and given.strip():
+        words = [w.strip() for w in _v28_re.split(r"[,;]", given)
+                 if w.strip()]
+    if not words:
+        words = [w for w in _v28_re.split(r"\s+", str(query or ""))
+                 if len(w) >= 3]
+    out = []
+    for word in words:
+        if word.lower() not in [o.lower() for o in out]:
+            out.append(word[:60])
+    return out[:12]
+
+
+def v28_scout_search(data):
+    """Scout ধরনের ওয়েব খোঁজা + স্কোর। ফ্রি পথ: DuckDuckGo HTML।
+    data={query, keywords:[], limit} → স্কোর অনুযায়ী সাজানো তালিকা।"""
+    data = data if isinstance(data, dict) else {}
+    query = str(data.get("query") or "").strip()[:300]
+    if not query:
+        return {"ok": False, "items": [], "query": "",
+                "error": "কী খুঁজবো সেটা লিখে দাও গো — যেমন: "
+                         "সার্কুলার খোঁজো অফিস সহায়ক নিয়োগ 2026"}
+    try:
+        limit = int(data.get("limit") or 10)
+    except Exception:
+        limit = 10
+    limit = max(1, min(20, limit))
+    keywords = _v28_keywords(query, data.get("keywords"))
+    url = ("https://html.duckduckgo.com/html/?q="
+           + _v28_urlparse.quote_plus(query))
+    headers = {"User-Agent": _V28_UA,
+               "Accept-Language": "bn-BD,bn;q=0.9,en;q=0.8"}
+    try:
+        if _V28_TEST_HOOK is not None:
+            raw = _V28_TEST_HOOK(url, headers)
+            html_text = (raw.decode("utf-8", errors="ignore")
+                         if isinstance(raw, bytes) else str(raw or ""))
+        else:
+            req = _v28_urlrequest.Request(url, headers=headers)
+            with _v28_urlrequest.urlopen(req, timeout=15) as resp:
+                html_text = resp.read(2_000_000).decode(
+                    "utf-8", errors="ignore")
+    except Exception as exc:
+        return {"ok": False, "items": [], "query": query,
+                "error": "ওয়েবে খুঁজতে পারলাম না গো (%s) — ইন্টারনেট "
+                         "সংযোগটা দেখে আবার চেষ্টা করো। মিথ্যে ফল "
+                         "বানিয়ে দিচ্ছি না।" % type(exc).__name__}
+    items = _v28_parse_ddg(html_text)
+    scored = []
+    for pos, item in enumerate(items):
+        score, why = _v28_scout_score(item, keywords)
+        scored.append({"title": item["title"], "url": item["url"],
+                       "snippet": item["snippet"], "score": score,
+                       "why": why, "_pos": pos})
+    scored.sort(key=lambda x: (-x["score"], x["_pos"]))
+    for item in scored:
+        item.pop("_pos", None)
+    scored = scored[:limit]
+    _V28_LAST_SCOUT["query"] = query
+    _V28_LAST_SCOUT["items"] = scored
+    if not scored:
+        return {"ok": True, "items": [], "query": query,
+                "message": "খুঁজলাম গো, কিন্তু পরিষ্কার কিছু পেলাম না "
+                           "— শব্দ বদলে আবার বলো (যেমন পদের নাম + "
+                           "নিয়োগ + সাল)।"}
+    return {"ok": True, "items": scored, "query": query,
+            "keywords": keywords,
+            "message": "%dটা ফল পেয়েছি, স্কোর অনুযায়ী সাজিয়ে "
+                       "দিলাম গো।" % len(scored)}
+
+
+# ==================================================== ৩. Scout খসড়া + gate
+def _v28_pending_backend():
+    """বিদ্যমান Approvals gate (_v21_pending_*) থাকলে সেটাই,
+    না থাকলে নিজের data/v28_pending.json।"""
+    if callable(_v28_g("_v21_pending_load")) and \
+            callable(_v28_g("_v21_pending_save")):
+        return "approvals"
+    return "own"
+
+
+def _v28_pending_load_all():
+    if _v28_pending_backend() == "approvals":
+        try:
+            items = _v28_g("_v21_pending_load")()
+            return [p for p in items if isinstance(p, dict)] \
+                if isinstance(items, list) else []
+        except Exception:
+            return []
+    items = _v28_load_json(_v28_data() / "v28_pending.json", [])
+    if isinstance(items, dict):
+        items = items.get("pending") or []
+    return [p for p in items if isinstance(p, dict)] \
+        if isinstance(items, list) else []
+
+
+def _v28_pending_save_all(items):
+    if _v28_pending_backend() == "approvals":
+        try:
+            # বিদ্যমান তালিকা ছোট করি না — অন্যের pending মুছবে না।
+            _v28_g("_v21_pending_save")(items)
+            return True
+        except Exception:
+            return False
+    return _v28_save_json(_v28_data() / "v28_pending.json",
+                          {"pending": items[-100:]})
+
+
+def _v28_is_scout(record):
+    return isinstance(record, dict) and (
+        str(record.get("kind") or "") == "scout"
+        or str(record.get("id") or "").startswith("scout-"))
+
+
+def _v28_new_scout_id(existing):
+    base = "scout-" + _v28_time.strftime("%Y%m%d%H%M%S")
+    candidate, n = base, 2
+    taken = {str(x) for x in existing or []}
+    while candidate in taken:
+        candidate = "%s-%d" % (base, n)
+        n += 1
+    return candidate
+
+
+def v28_scout_draft(data):
+    """বাছাই করা item থেকে খসড়া বানিয়ে approval gate-এ রাখে।
+    নিজে থেকে কিছু পাঠায় না। data={item:{...}} বা সরাসরি item,
+    সঙ্গে query/note থাকতে পারে।"""
+    data = data if isinstance(data, dict) else {}
+    item = data.get("item") if isinstance(data.get("item"), dict) \
+        else data
+    title = str(item.get("title") or "").strip()[:300]
+    url = str(item.get("url") or "").strip()[:1000]
+    snippet = str(item.get("snippet") or "").strip()[:1000]
+    query = str(data.get("query") or item.get("query") or "").strip()
+    note = str(data.get("note") or "").strip()[:500]
+    if not title and not url:
+        return {"ok": False,
+                "error": "কোন ফলটার খসড়া রাখবো বুঝলাম না গো — "
+                         "আগে খুঁজে তালিকা থেকে একটা বেছে দাও।"}
+    if url and not _v28_url_ok(url):
+        return {"ok": False,
+                "error": "লিংকটা ঠিক মনে হচ্ছে না গো (শুধু http/https "
+                         "লিংক রাখি) — আসল লিংকটা দাও।"}
+    try:
+        score = float(item.get("score"))
+    except Exception:
+        score = None
+    why = str(item.get("why") or "").strip()[:300]
+    draft_lines = [
+        "Scout খসড়া — %s" % (title or url),
+        "তৈরি: %s" % _v28_now(),
+    ]
+    if query:
+        draft_lines.append("খোঁজা হয়েছিল: %s" % query)
+    if url:
+        draft_lines.append("লিংক: %s" % url)
+    if score is not None:
+        draft_lines.append("স্কোর: %s/10%s"
+                           % (score, (" — " + why) if why else ""))
+    if snippet:
+        draft_lines += ["", "যা পাওয়া গেছে (snippet থেকে):", snippet]
+    if note:
+        draft_lines += ["", "তোমার নোট: " + note]
+    draft_lines += [
+        "",
+        "পরের ধাপ (নিজে যাচাই করে তারপর):",
+        "১. অফিসিয়াল নোটিশ/পোর্টালে পদের নাম, সংখ্যা আর যোগ্যতা মেলাও।",
+        "২. আবেদনের শেষ তারিখ আর ফি অফিসিয়াল সূত্রে নিশ্চিত করো।",
+        "৩. Diploma/HSC-সমমান আর জেলার শর্ত মিললে তবেই আবেদন/ফি।",
+        "",
+        "নোট: এই খসড়া নিজে থেকে কোথাও পাঠানো হয়নি — অনুমতি "
+        "দিলেও খসড়া প্রস্তুত থাকবে, পাঠানো তোমার হাতে।",
+    ]
+    draft = "\n".join(draft_lines)
+    pending = _v28_pending_load_all()
+    pid = _v28_new_scout_id([p.get("id") for p in pending])
+    saved_path = ""
+    try:
+        folder = _v28_data() / "scout_drafts"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / ("%s.md" % pid)
+        path.write_text("# " + draft + "\n", encoding="utf-8")
+        saved_path = str(path)
+    except Exception:
+        saved_path = ""
+    wait_status = str(_v28_g("V21_STATUS_WAIT") or "অপেক্ষা")
+    record = {
+        "id": pid,
+        "topic": "Scout খসড়া: %s" % (title or url)[:160],
+        "send_to": "নিজের জন্য (Scout)",
+        "saved_path": saved_path,
+        "kind": "scout",
+        "draft": draft,
+        "title": title, "url": url, "snippet": snippet,
+        "score": score, "why": why, "query": query,
+        "status": wait_status,
+        "created": _v28_now(),
+        "sent": False,
+    }
+    pending.append(record)
+    if not _v28_pending_save_all(pending):
+        return {"ok": False,
+                "error": "খসড়াটা gate-এ সেভ করতে পারলাম না গো — "
+                         "data ফোল্ডারে লেখার অনুমতি আছে কিনা দেখো।"}
+    _v28_diary("Scout খসড়া gate-এ: %s" % (title or url)[:80],
+               "অনুমতির অপেক্ষায় (%s), কিছু পাঠানো হয়নি" % pid)
+    return {"ok": True, "id": pid, "status": wait_status,
+            "sent": False, "saved_path": saved_path,
+            "gate": _v28_pending_backend(),
+            "message": "খসড়া বানিয়ে Approvals gate-এ রাখলাম গো "
+                       "(%s)। নিজে থেকে কিছু পাঠাইনি — অনুমতি দিলে "
+                       "খসড়া প্রস্তুত থাকবে, পাঠানো তোমার হাতে।" % pid}
+
+
+def v28_pending_list():
+    """Scout খসড়ার তালিকা (নতুন আগে)।"""
+    items = [p for p in _v28_pending_load_all() if _v28_is_scout(p)]
+    items.reverse()
+    return {"ok": True, "items": items[:50], "count": len(items),
+            "gate": _v28_pending_backend()}
+
+
+def v28_pending_decide(data):
+    """approve = খসড়া প্রস্তুত থাকে (auto-send নয়);
+    reject = বাতিল। data={id, decision: approve/reject}।"""
+    data = data if isinstance(data, dict) else {}
+    pid = str(data.get("id") or "").strip()
+    decision = str(data.get("decision") or data.get("action")
+                   or "").strip().lower()
+    if data.get("approve") is True:
+        decision = "approve"
+    if decision in ("approve", "approved", "yes", "অনুমোদন",
+                    "অনুমতি", "হ্যাঁ"):
+        decision = "approve"
+    elif decision in ("reject", "rejected", "no", "বাতিল", "না"):
+        decision = "reject"
+    else:
+        return {"ok": False, "id": pid, "sent": False,
+                "error": "অনুমোদন নাকি বাতিল — সেটা পরিষ্কার করে "
+                         "বলো গো।"}
+    if not pid:
+        return {"ok": False, "id": "", "sent": False,
+                "error": "কোন খসড়াটা, তার নম্বরটা (id) দাও গো।"}
+    pending = _v28_pending_load_all()
+    record = None
+    for item in pending:
+        if str(item.get("id")) == pid and _v28_is_scout(item):
+            record = item
+            break
+    if record is None:
+        return {"ok": False, "id": pid, "sent": False,
+                "error": "এই নম্বরের Scout খসড়া gate-এ পেলাম না গো।"}
+    current = str(record.get("status") or "")
+    if decision == "approve" and current == "বাতিল":
+        return {"ok": False, "id": pid, "status": current,
+                "sent": False,
+                "error": "এটা আগেই বাতিল করা গো — বাতিল খসড়া "
+                         "অনুমোদন করলাম না। নতুন করে খসড়া রাখো।"}
+    new_status = ("অনুমোদিত-খসড়া-প্রস্তুত" if decision == "approve"
+                  else "বাতিল")
+    record["status"] = new_status
+    record["updated"] = _v28_now()
+    record["sent"] = False
+    if not _v28_pending_save_all(pending):
+        return {"ok": False, "id": pid, "sent": False,
+                "error": "সিদ্ধান্তটা সেভ করতে পারলাম না গো।"}
+    _v28_diary("Scout খসড়া %s: %s"
+               % ("অনুমোদিত" if decision == "approve" else "বাতিল",
+                  str(record.get("title") or pid)[:80]),
+               "%s, নিজে পাঠানো হয়নি" % pid)
+    if decision == "approve":
+        message = ("অনুমোদন পেলাম গো — খসড়াটা প্রস্তুত করে রাখলাম"
+                   "%s। সৎভাবে বলি: আমি নিজে থেকে কোথাও পাঠাইনি "
+                   "(auto-send নেই) — লিংক/খসড়া দেখে তুমি নিজে "
+                   "পরের ধাপ নিও।"
+                   % ((": " + record["saved_path"])
+                      if record.get("saved_path") else ""))
+    else:
+        message = "বাতিল করে দিলাম গো — কোথাও কিছু পাঠানো হয়নি।"
+    return {"ok": True, "id": pid, "status": new_status,
+            "sent": False, "saved_path": record.get("saved_path", ""),
+            "draft": record.get("draft", ""), "message": message}
+
+
+# ===================================================== ৪. নিরাপদ browser-read
+class _V28Blocked(Exception):
+    pass
+
+
+def _v28_host_block_reason(host, resolve=True):
+    """private/local ঠিকানা হলে বাংলা কারণ, নইলে ''।"""
+    name = str(host or "").strip().lower().rstrip(".")
+    if not name:
+        return "ঠিকানায় host নেই।"
+    if name in ("localhost",) or name.endswith(
+            (".localhost", ".local", ".internal", ".home", ".lan")):
+        return "এটা local/private ঠিকানা (%s) — নিরাপত্তার জন্য " \
+               "পড়ি না।" % name
+    if "." not in name and ":" not in name:
+        return "এটা এক-শব্দের local নাম (%s) — বাইরের ওয়েব ঠিকানা " \
+               "দাও।" % name
+    # সংখ্যা-আকারের host: আসল IP না হলে ছদ্ম-রূপ ধরে ব্লক
+    # (যেমন 2130706433, 0x7f000001, 0177.0.0.1 = 127.0.0.1)
+    if _v28_re.fullmatch(r"[0-9.]+", name) or \
+            _v28_re.fullmatch(r"0x[0-9a-f]+", name):
+        try:
+            ip = _v28_ipaddress.ip_address(name)
+        except Exception:
+            return "সংখ্যা-আকারের সন্দেহজনক ঠিকানা (%s) — ব্লক " \
+                   "করলাম।" % name
+        return _v28_ip_block_reason(ip)
+    try:
+        ip = _v28_ipaddress.ip_address(name)
+        return _v28_ip_block_reason(ip)
+    except Exception:
+        pass
+    if resolve:
+        try:
+            infos = _v28_socket.getaddrinfo(name, None)
+        except Exception:
+            return ("ঠিকানাটা খুঁজে পেলাম না (%s) — বানান আর "
+                    "ইন্টারনেট দেখো।" % name)
+        for info in infos:
+            try:
+                ip = _v28_ipaddress.ip_address(info[4][0])
+            except Exception:
+                continue
+            reason = _v28_ip_block_reason(ip)
+            if reason:
+                return ("এই নামটা private/local ঠিকানায় যায় (%s) — "
+                        "নিরাপত্তার জন্য ব্লক করলাম।" % name)
+    return ""
+
+
+def _v28_ip_block_reason(ip):
+    if (ip.is_private or ip.is_loopback or ip.is_link_local
+            or ip.is_reserved or ip.is_multicast
+            or ip.is_unspecified):
+        return "এটা private/local IP (%s) — নিরাপত্তার জন্য পড়ি " \
+               "না।" % ip
+    return ""
+
+
+def _v28_check_read_url(url, resolve=True):
+    """(ok, বাংলা error) — শুধু http/https, credential ছাড়া,
+    private/local ব্লক।"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "কোন পেজটা পড়বো, তার লিংকটা দাও গো।"
+    try:
+        parts = _v28_urlparse.urlparse(raw)
+    except Exception:
+        return False, "লিংকটা বুঝতে পারলাম না গো।"
+    if parts.scheme not in ("http", "https"):
+        return False, ("শুধু http/https পেজ পড়ি গো — '%s' ধরনের "
+                       "লিংক পড়ি না।" % (parts.scheme or "অজানা"))
+    if parts.username or parts.password:
+        return False, ("লিংকের ভেতরে password-জাতীয় তথ্য আছে — "
+                       "নিরাপত্তার জন্য এটা খুললাম না।")
+    reason = _v28_host_block_reason(parts.hostname or "",
+                                    resolve=resolve)
+    if reason:
+        return False, reason
+    return True, ""
+
+
+class _V28RedirectHandler(_v28_urlrequest.HTTPRedirectHandler):
+    """Redirect-ও একই নিরাপত্তা যাচাই পেরিয়ে যাবে।"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        ok, error = _v28_check_read_url(newurl, resolve=True)
+        if not ok:
+            raise _V28Blocked(error)
+        return _v28_urlrequest.HTTPRedirectHandler.redirect_request(
+            self, req, fp, code, msg, headers, newurl)
+
+
+class _V28PageParser(_v28_html_parser.HTMLParser):
+    def __init__(self, base_url):
+        _v28_html_parser.HTMLParser.__init__(self, convert_charrefs=True)
+        self.base_url = base_url
+        self.title_parts = []
+        self.text_parts = []
+        self.links = []
+        self.forms = []
+        self._skip = 0
+        self._in_title = False
+        self._form = None
+        self._link = None
+
+    def handle_starttag(self, tag, attrs):
+        attr = {str(k).lower(): (v or "") for k, v in attrs}
+        if tag in ("script", "style", "noscript", "svg", "iframe"):
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if tag == "title":
+            self._in_title = True
+        elif tag == "form":
+            self._form = {
+                "action": _v28_urlparse.urljoin(
+                    self.base_url, attr.get("action", "")),
+                "method": (attr.get("method") or "GET").upper()[:10],
+                "fields": []}
+        elif tag in ("input", "select", "textarea", "button") \
+                and self._form is not None:
+            name = attr.get("name", "").strip()
+            if name and len(self._form["fields"]) < 50:
+                ftype = attr.get("type", "").strip().lower()
+                if not ftype:
+                    ftype = {"input": "text", "button": "submit"}.get(
+                        tag, tag)
+                self._form["fields"].append(
+                    {"name": name[:80], "type": ftype[:30]})
+        elif tag == "a":
+            self._link = {"href": attr.get("href", ""), "parts": []}
+        elif tag in ("p", "div", "br", "li", "tr", "h1", "h2", "h3",
+                     "h4", "h5", "h6"):
+            self.text_parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "svg", "iframe"):
+            if self._skip:
+                self._skip -= 1
+            return
+        if self._skip:
+            return
+        if tag == "title":
+            self._in_title = False
+        elif tag == "form" and self._form is not None:
+            if len(self.forms) < 20:
+                self.forms.append(self._form)
+            self._form = None
+        elif tag == "a" and self._link is not None:
+            href = _v28_urlparse.urljoin(self.base_url,
+                                         self._link["href"].strip())
+            text = _v28_re.sub(r"\s+", " ",
+                               "".join(self._link["parts"])).strip()
+            if _v28_url_ok(href) and len(self.links) < 30:
+                if href not in [ln["url"] for ln in self.links]:
+                    self.links.append({"text": text[:160],
+                                       "url": href})
+            self._link = None
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+            return
+        if data.strip():
+            self.text_parts.append(data)
+            if self._link is not None:
+                self._link["parts"].append(data)
+
+
+def v28_browser_read(data):
+    """নিরাপদ পেজ পড়া — শুধু GET পড়া; ফরম দেখা যায়, পূরণ/পাঠানো
+    নয়; ক্লিক/লগইন নয়। data={url}।"""
+    data = data if isinstance(data, dict) else {}
+    url = str(data.get("url") or "").strip()[:2000]
+    gate_note = ("শুধু পেজটা পড়েছি গো — ফরম পূরণ/পাঠানো, ক্লিক বা "
+                 "লগইন করিনি। ওসব কাজ (বিশেষ করে পাঠানো/মোছা জাতীয় "
+                 "ধ্বংসাত্মক কাজ) তোমার অনুমতি ছাড়া নয় — approval "
+                 "gate পেরিয়েই হবে।")
+    # test hook থাকলে DNS যাচাই বাদ (নেট ছাড়া test), কিন্তু
+    # localhost/private IP-র সরাসরি ব্লক সবসময়ই থাকে।
+    resolve = _V28_BROWSER_TEST_HOOK is None
+    ok, error = _v28_check_read_url(url, resolve=resolve)
+    if not ok:
+        return {"ok": False, "url": url, "error": error,
+                "gate_note": gate_note}
+    headers = {"User-Agent": _V28_UA,
+               "Accept": "text/html,application/xhtml+xml,text/plain",
+               "Accept-Language": "bn-BD,bn;q=0.9,en;q=0.8"}
+    final_url, content_type = url, ""
+    try:
+        if _V28_BROWSER_TEST_HOOK is not None:
+            raw = _V28_BROWSER_TEST_HOOK(url, headers)
+            if isinstance(raw, tuple):
+                final_url = str(raw[0] or url)
+                body = raw[1] if len(raw) > 1 else ""
+                content_type = str(raw[2]) if len(raw) > 2 else ""
+            else:
+                body = raw
+            html_text = (body.decode("utf-8", errors="ignore")
+                         if isinstance(body, bytes)
+                         else str(body or ""))
+        else:
+            opener = _v28_urlrequest.build_opener(
+                _V28RedirectHandler())
+            req = _v28_urlrequest.Request(url, headers=headers,
+                                          method="GET")
+            with opener.open(req, timeout=15) as resp:
+                final_url = resp.geturl() or url
+                content_type = str(resp.headers.get(
+                    "Content-Type") or "")
+                raw_bytes = resp.read(1_500_000)
+            charset = "utf-8"
+            cm = _v28_re.search(r"charset=([\w\-]+)", content_type)
+            if cm:
+                charset = cm.group(1)
+            try:
+                html_text = raw_bytes.decode(charset, errors="ignore")
+            except Exception:
+                html_text = raw_bytes.decode("utf-8", errors="ignore")
+    except _V28Blocked as exc:
+        return {"ok": False, "url": url, "error": str(exc),
+                "gate_note": gate_note}
+    except _v28_urlerror.HTTPError as exc:
+        return {"ok": False, "url": url,
+                "error": "পেজটা পেলাম না গো (HTTP %s) — লিংকটা "
+                         "ঠিক আছে কিনা দেখো।" % exc.code,
+                "gate_note": gate_note}
+    except Exception as exc:
+        return {"ok": False, "url": url,
+                "error": "পেজটা পড়তে পারলাম না গো (%s) — ইন্টারনেট "
+                         "আর লিংকটা দেখে আবার চেষ্টা করো।"
+                         % type(exc).__name__,
+                "gate_note": gate_note}
+    ok, error = _v28_check_read_url(final_url, resolve=False)
+    if not ok:
+        return {"ok": False, "url": url, "error": error,
+                "gate_note": gate_note}
+    ctype = content_type.lower()
+    if ctype and not any(t in ctype for t in
+                         ("text/html", "xhtml", "text/plain", "xml")):
+        return {"ok": False, "url": final_url,
+                "error": "এটা ওয়েব পেজ নয় গো (%s) — শুধু HTML/লেখা "
+                         "পেজ পড়ি, ফাইল নামাই না।"
+                         % content_type[:60],
+                "gate_note": gate_note}
+    parser = _V28PageParser(final_url)
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        pass
+    if parser._form is not None and len(parser.forms) < 20:
+        parser.forms.append(parser._form)
+    title = _v28_re.sub(r"\s+", " ",
+                        "".join(parser.title_parts)).strip()[:300]
+    text = "".join(parser.text_parts)
+    text = _v28_re.sub(r"[ \t]+", " ", text)
+    text = _v28_re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    truncated = len(text) > 8000
+    return {"ok": True, "url": final_url, "title": title,
+            "text": text[:8000], "truncated": truncated,
+            "forms": parser.forms, "links": parser.links[:30],
+            "gate_note": gate_note, "note": gate_note,
+            "message": "পেজটা পড়লাম গো%s — %dটা ফরম, %dটা লিংক "
+                       "দেখা গেছে (ফরম পূরণ করিনি)।"
+                       % ((": " + title) if title else "",
+                          len(parser.forms), len(parser.links))}
+
+
+# ============================================================ ৫. watchdog
+def _v28_is_python_exe(path):
+    name = _V28Path(str(path or "")).name.lower()
+    return name.startswith("python") or name in ("py.exe", "py")
+
+
+def _v28_script_path():
+    base = _v28_g("BASE")
+    if base is not None:
+        candidate = _V28Path(str(base)) / "sokhi.py"
+        if candidate.exists():
+            return candidate
+    return _V28Path(__file__).resolve()
+
+
+def _v28_quit_flag():
+    return _v28_data() / ".sokhi-quit"
+
+
+def _v28_app_log_size():
+    try:
+        return (_v28_data() / "sokhi-app.log").stat().st_size
+    except Exception:
+        return 0
+
+
+def _v28_tray_quit_seen(since_size):
+    """tray থেকে ইচ্ছা করে বন্ধ হলে launcher data/sokhi-app.log-এ
+    লিখে os._exit করে — quit flag বসানোর সুযোগ থাকে না। watchdog
+    শুরুর পর log-এ যোগ হওয়া অংশে সেই লাইন থাকলে ইচ্ছাকৃত বন্ধ।"""
+    try:
+        path = _v28_data() / "sokhi-app.log"
+        with path.open("rb") as fh:
+            fh.seek(max(0, int(since_size or 0)))
+            tail = fh.read(262144).decode("utf-8", errors="ignore")
+        return "সম্পূর্ণ বন্ধ করা হচ্ছে" in tail
+    except Exception:
+        return False
+
+
+def _v28_watchdog_cmd(exe, script, pid, port):
+    """watchdog process-এর কমান্ড। Python হলে সরাসরি script;
+    Sokhi.exe (frozen) হলে launcher-এর mux (-c) পথে — launcher
+    বদলানো হয়নি, mux আগেই ছিল।"""
+    if _v28_is_python_exe(exe):
+        return [exe, str(script), "--v28-watchdog",
+                str(pid), str(port)]
+    code = ("import runpy,sys;"
+            "sys.argv=['sokhi.py','--v28-watchdog',sys.argv[2],sys.argv[3]];"
+            "runpy.run_path(sys.argv[1],run_name='__main__')")
+    # mux: sys.argv = ['-c', script, pid, port]
+    return [exe, "-c", code, str(script), str(pid), str(port)]
+
+
+def _v28_restart_cmd(exe, script):
+    if _v28_is_python_exe(exe):
+        return [exe, str(script)]
+    return [exe]
+
+
+def _v28_watchdog_log(text):
+    line = "[%s] %s" % (_v28_time.strftime("%Y-%m-%d %H:%M:%S"),
+                        _v28_sanitize(str(text))[:400])
+    try:
+        path = _v28_data() / "v28-watchdog.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > 262144:
+            tail = path.read_text(encoding="utf-8",
+                                  errors="ignore")[-50000:]
+            path.write_text(tail, encoding="utf-8")
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _v28_pid_alive(pid):
+    """Windows-এ ctypes OpenProcess (os.kill(pid,0) ওখানে ঠিকমতো
+    কাজ করে না), অন্য OS-এ os.kill।"""
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if _v28_os.name == "nt":
+        try:
+            kernel32 = _v28_ctypes.WinDLL("kernel32",
+                                          use_last_error=True)
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                # 5 = access denied (process আছে), 87 = এমন pid নেই
+                return _v28_ctypes.get_last_error() == 5
+            try:
+                code = _v28_ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(
+                        handle, _v28_ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        _v28_os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _v28_port_alive(port):
+    try:
+        with _v28_socket.create_connection(
+                ("127.0.0.1", int(port)), timeout=2):
+            return True
+    except Exception:
+        return False
+
+
+def _v28_restart_ledger():
+    """শেষ এক ঘণ্টার restart-এর সময়ের তালিকা।"""
+    data = _v28_load_json(_v28_data() / "v28_restarts.json", {})
+    stamps = []
+    if isinstance(data, dict):
+        stamps = data.get("restarts") or []
+    elif isinstance(data, list):
+        stamps = data
+    now = _v28_time.time()
+    out = []
+    for stamp in stamps:
+        try:
+            value = float(stamp)
+        except Exception:
+            continue
+        if now - value < 3600:
+            out.append(value)
+    return out
+
+
+def _v28_restart_record():
+    stamps = _v28_restart_ledger()
+    stamps.append(_v28_time.time())
+    _v28_save_json(_v28_data() / "v28_restarts.json",
+                   {"restarts": stamps})
+    return stamps
+
+
+def v28_watchdog_status():
+    restarts = _v28_restart_ledger()
+    return {"ok": True,
+            "started": bool(_V28_WATCHDOG.get("started")),
+            "mode": _V28_WATCHDOG.get("mode", "বন্ধ"),
+            "pid": _V28_WATCHDOG.get("pid", 0),
+            "port": _V28_WATCHDOG.get("port", 0),
+            "watchdog_pid": _V28_WATCHDOG.get("proc_pid", 0),
+            "restarts_last_hour": len(restarts),
+            "restart_max_per_hour": _V28_RESTART_MAX_PER_HOUR,
+            "quit_flag": _v28_quit_flag().exists(),
+            "python_exe": _v28_is_python_exe(_v28_sys.executable),
+            "detail": _V28_WATCHDOG.get("detail", "")}
+
+
+def v28_watchdog_stop():
+    """ইচ্ছা করে বন্ধ করার সময় ডাকো — quit flag বসে, watchdog
+    আর পুনরায় চালু করবে না।"""
+    try:
+        flag = _v28_quit_flag()
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text(_v28_time.strftime("%Y-%m-%d %H:%M:%S"),
+                        encoding="utf-8")
+        _V28_WATCHDOG["detail"] = ("ইচ্ছা করে বন্ধের flag বসানো — "
+                                   "watchdog পুনরায় চালু করবে না।")
+        return {"ok": True, "message": _V28_WATCHDOG["detail"]}
+    except Exception:
+        return {"ok": False,
+                "error": "quit flag বসাতে পারলাম না গো।"}
+
+
+def v28_watchdog_start(port=None):
+    """sokhi.py চালু হলে daemon thread থেকে আলাদা watchdog process।
+    Sokhi.exe হলে বাদ দিয়ে সৎভাবে log — exe-তে আর্গুমেন্ট যায় না।"""
+    if _V28_WATCHDOG.get("started"):
+        return v28_watchdog_status()
+    if "--v28-watchdog" in list(_v28_sys.argv or []):
+        _V28_WATCHDOG.update(
+            started=False, mode="বাদ",
+            detail="এটা নিজেই watchdog process — আরেকটা বসালাম না।")
+        return v28_watchdog_status()
+    cfg = _v28_cfg()
+    if cfg.get("watchdog_enabled") is False:
+        _V28_WATCHDOG.update(
+            started=False, mode="বন্ধ",
+            detail="config-এ watchdog_enabled বন্ধ রাখা — "
+                   "অটো-রিস্টার্ট চালু করলাম না।")
+        _v28_log("v2.8 watchdog: config-এ বন্ধ রাখা, চালু হয়নি")
+        return v28_watchdog_status()
+    try:
+        port = int(port or _v28_g("PORT") or 8765)
+    except Exception:
+        port = 8765
+    exe = str(_v28_sys.executable or "")
+    # আগেরবারের quit flag মুছে ফেলি — নতুন করে চালু মানেই আবার
+    # পাহারা চাই (flag-টা আমাদেরই বানানো, ব্যবহারকারীর data নয়)।
+    try:
+        if _v28_quit_flag().exists():
+            _v28_quit_flag().unlink()
+    except Exception:
+        pass
+    script = _v28_script_path()
+    cmd = _v28_watchdog_cmd(exe, script, _v28_os.getpid(), port)
+    done = _v28_threading.Event()
+    result = {}
+
+    def _spawn():
+        try:
+            kwargs = {"cwd": str(script.parent),
+                      "stdout": _v28_subprocess.DEVNULL,
+                      "stderr": _v28_subprocess.DEVNULL,
+                      "stdin": _v28_subprocess.DEVNULL}
+            if _v28_os.name == "nt":
+                kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+            else:
+                kwargs["start_new_session"] = True
+            proc = _v28_subprocess.Popen(cmd, **kwargs)
+            result["proc_pid"] = proc.pid
+            done.set()
+            proc.wait()   # zombie না জমতে daemon thread-এ অপেক্ষা
+        except Exception as exc:
+            result["error"] = type(exc).__name__
+            done.set()
+
+    thread = _v28_threading.Thread(target=_spawn, daemon=True,
+                                   name="v28-watchdog-spawn")
+    thread.start()
+    done.wait(timeout=5)
+    if result.get("error"):
+        detail = ("watchdog চালু করতে পারলাম না গো (%s) — Sokhi "
+                  "বন্ধ হয়ে গেলে নিজে থেকে উঠবে না, হাতে চালাতে "
+                  "হবে।" % result["error"])
+        _V28_WATCHDOG.update(started=False, mode="ব্যর্থ",
+                             pid=_v28_os.getpid(), port=port,
+                             detail=detail)
+        _v28_log("v2.8 watchdog: " + detail)
+        return v28_watchdog_status()
+    _V28_WATCHDOG.update(
+        started=True, mode="চলছে", pid=_v28_os.getpid(), port=port,
+        proc_pid=result.get("proc_pid", 0),
+        detail="watchdog পাহারায় আছে — Sokhi হঠাৎ বন্ধ হয়ে গেলে "
+               "নিজে থেকে আবার চালু করবে (ঘণ্টায় সর্বোচ্চ %d বার)।"
+               % _V28_RESTART_MAX_PER_HOUR)
+    _v28_watchdog_log("watchdog চালু: মূল pid=%d port=%d"
+                      % (_v28_os.getpid(), port))
+    return v28_watchdog_status()
+
+
+def v28_watchdog_main(argv):
+    """Watchdog process-এর entry — integrate ধাপে main()-এর শুরুতে:
+        if v28_watchdog_main(sys.argv[1:]): return
+    watchdog আর্গুমেন্ট না থাকলে False (স্বাভাবিক চালু চলবে)।"""
+    args = [str(a) for a in (argv or [])]
+    if "--v28-watchdog" in args:
+        idx = args.index("--v28-watchdog")
+        rest = args[idx + 1:]
+    elif len(args) >= 2 and args[0].isdigit() and args[1].isdigit():
+        rest = args
+    else:
+        return False
+    try:
+        pid = int(rest[0])
+        port = int(rest[1]) if len(rest) > 1 else int(
+            _v28_g("PORT") or 8765)
+    except Exception:
+        return True
+    _v28_watchdog_log("watchdog পাহারা শুরু: pid=%d port=%d"
+                      % (pid, port))
+    log_size0 = _v28_app_log_size()
+    port_dead_logged = False
+    while True:
+        if _v28_quit_flag().exists():
+            _v28_watchdog_log("quit flag আছে — ইচ্ছা করে বন্ধ, "
+                              "পুনরায় চালু নয়। watchdog শেষ।")
+            return True
+        if _v28_pid_alive(pid):
+            if not _v28_port_alive(port) and not port_dead_logged:
+                # pid বেঁচে কিন্তু port সাড়া দিচ্ছে না — জোর করে
+                # মারি/আরেকটা চালাই না, শুধু log রাখি।
+                _v28_watchdog_log(
+                    "মূল process (pid=%d) বেঁচে আছে কিন্তু port %d "
+                    "সাড়া দিচ্ছে না — অপেক্ষা করছি, জোর করছি না।"
+                    % (pid, port))
+                port_dead_logged = True
+            _v28_time.sleep(_V28_WATCHDOG_INTERVAL)
+            continue
+        # মূল process মরে গেছে
+        if _v28_quit_flag().exists():
+            _v28_watchdog_log("quit flag আছে — পুনরায় চালু নয়।")
+            return True
+        if _v28_tray_quit_seen(log_size0):
+            _v28_watchdog_log("tray থেকে ইচ্ছা করে বন্ধ করা হয়েছে "
+                              "— পুনরায় চালু নয়। watchdog শেষ।")
+            return True
+        if _v28_port_alive(port):
+            _v28_watchdog_log(
+                "মূল pid মরেছে কিন্তু port %d-এ আরেকটা Sokhi সাড়া "
+                "দিচ্ছে — দ্বিতীয়টা চালালাম না। watchdog শেষ।" % port)
+            return True
+        stamps = _v28_restart_ledger()
+        if len(stamps) >= _V28_RESTART_MAX_PER_HOUR:
+            _v28_watchdog_log(
+                "ঘণ্টায় %d বার পুনরায় চালুর সীমা শেষ — বারবার মরছে "
+                "বলে আর চালালাম না। হাতে দেখে চালাও।"
+                % _V28_RESTART_MAX_PER_HOUR)
+            _v28_diary("Sokhi বারবার বন্ধ হচ্ছে",
+                       "watchdog সীমা শেষ, হাতে চালাতে হবে")
+            return True
+        _v28_restart_record()
+        script = _v28_script_path()
+        exe = str(_v28_sys.executable or "")
+        _v28_watchdog_log("মূল process মরে গেছে — পুনরায় চালু "
+                          "করছি (%d/%d এই ঘণ্টায়)।"
+                          % (len(stamps) + 1,
+                             _V28_RESTART_MAX_PER_HOUR))
+        try:
+            kwargs = {"cwd": str(script.parent),
+                      "stdout": _v28_subprocess.DEVNULL,
+                      "stderr": _v28_subprocess.DEVNULL,
+                      "stdin": _v28_subprocess.DEVNULL}
+            if _v28_os.name == "nt":
+                kwargs["creationflags"] = 0x08000000
+            else:
+                kwargs["start_new_session"] = True
+            env = dict(_v28_os.environ)
+            env["SOKHI_V28_RESTARTED"] = "1"
+            proc = _v28_subprocess.Popen(
+                _v28_restart_cmd(exe, script), env=env, **kwargs)
+        except Exception as exc:
+            _v28_watchdog_log("পুনরায় চালু ব্যর্থ (%s)।"
+                              % type(exc).__name__)
+            return True
+        _v28_diary("Sokhi নিজে থেকে আবার চালু হলো",
+                   "watchdog পুনরায় চালু করেছে (pid=%d)" % proc.pid)
+        _v28_log("v2.8 watchdog: Sokhi পুনরায় চালু (pid=%d)"
+                 % proc.pid)
+        # port ওঠা পর্যন্ত অপেক্ষা; উঠলে নতুন Sokhi নিজের watchdog
+        # বসাবে, এই পুরোনোটা সরে যাবে (দুটো পাহারা নয়)।
+        deadline = _v28_time.time() + _V28_WATCHDOG_PORT_WAIT
+        while _v28_time.time() < deadline:
+            if _v28_port_alive(port):
+                _v28_watchdog_log("নতুন Sokhi উঠেছে (port %d সাড়া "
+                                  "দিচ্ছে) — watchdog শেষ।" % port)
+                return True
+            if not _v28_pid_alive(proc.pid):
+                break
+            _v28_time.sleep(1)
+        if not _v28_pid_alive(proc.pid):
+            _v28_watchdog_log("নতুন process-ও মরে গেছে — সীমার "
+                              "মধ্যে আবার চেষ্টা হবে।")
+            pid = proc.pid
+            port_dead_logged = False
+            continue
+        _v28_watchdog_log("নতুন process বেঁচে আছে কিন্তু port "
+                          "ওঠেনি — পাহারা চালিয়ে যাচ্ছি।")
+        pid = proc.pid
+        port_dead_logged = True
+
+
+# ============================================================ ৬. perf
+def v28_perf():
+    """হালকা তথ্য — ভারী হিসাব নয়। HTML-এর bytes/gzip (global
+    থাকলে; এই backend HTML-এর আগে বসে, তাই call-এর সময় global
+    পাওয়া যায়), config cache-এর অবস্থা, uptime।"""
+    html_bytes = _v28_g("_HTML_BYTES")
+    html_gzip = _v28_g("_HTML_GZIP")
+    size = len(html_bytes) if isinstance(
+        html_bytes, (bytes, bytearray)) else None
+    gzip_size = len(html_gzip) if isinstance(
+        html_gzip, (bytes, bytearray)) else None
+    cache = _v28_g("_CONFIG_CACHE")
+    cached = bool(isinstance(cache, dict)
+                  and cache.get("cfg") is not None)
+    uptime = round(_v28_time.time() - _V28_BOOT_TS, 1)
+    if size is None:
+        detail = ("পেজের আকার এখনো মাপা যায়নি (HTML তৈরি হয়নি "
+                  "বা global নেই) — Sokhi পুরো চালু হলে পাওয়া যাবে।")
+    else:
+        detail = ("পেজ %d bytes%s — gzip-এ পাঠালে দ্রুত খোলে। "
+                  "Config cache %s।"
+                  % (size,
+                     (", gzip %d bytes" % gzip_size)
+                     if gzip_size else "",
+                     "চালু আছে" if cached else "এখনো বসেনি"))
+    return {"ok": True, "html_bytes": size,
+            "html_gzip_bytes": gzip_size,
+            "gzip_ratio": (round(gzip_size / size, 3)
+                           if size and gzip_size else None),
+            "config_cached": cached,
+            "uptime_s": uptime,
+            "python": _v28_sys.version.split()[0],
+            "detail": detail}
+
+
+# ============================================================ ৭. API routing
+def v28_api(action, data):
+    data = data if isinstance(data, dict) else {}
+    action = str(action or "").strip()
+    try:
+        if action == "voice_diag":
+            return v28_voice_diag()
+        if action == "scout_search":
+            return v28_scout_search(data)
+        if action == "scout_draft":
+            return v28_scout_draft(data)
+        if action == "pending_list":
+            return v28_pending_list()
+        if action == "pending_decide":
+            return v28_pending_decide(data)
+        if action == "browser_read":
+            return v28_browser_read(data)
+        if action == "perf":
+            return v28_perf()
+        if action == "watchdog_status":
+            return v28_watchdog_status()
+        return {"ok": False,
+                "error": "অজানা v28 action গো: %s"
+                         % _v28_sanitize(action)[:60]}
+    except Exception:
+        return {"ok": False,
+                "error": "কাজটা করতে গিয়ে সমস্যা হলো গো — আবার "
+                         "চেষ্টা করো।"}
+
+
+# ============================================================ ৮. চ্যাট কমান্ড
+_V28_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+
+def _v28_format_scout(result):
+    if not result.get("ok"):
+        return result.get("error") or "খুঁজতে পারলাম না গো।"
+    items = result.get("items") or []
+    if not items:
+        return result.get("message") or "কিছু পেলাম না গো।"
+    lines = ["বাবু, '%s' খুঁজে স্কোর অনুযায়ী সাজিয়ে দিলাম গো:"
+             % result.get("query", "")]
+    for i, item in enumerate(items[:8], 1):
+        lines.append("%d. [%s/10] %s\n   %s\n   কেন: %s"
+                     % (i, item.get("score"), item.get("title"),
+                        item.get("url"), item.get("why")))
+        if item.get("snippet"):
+            lines.append("   %s" % item["snippet"][:180])
+    lines.append("কোনোটার খসড়া gate-এ রাখতে বলো: \"খসড়া রাখো ১\" "
+                 "(নম্বরটা বদলে)। অনুমতি ছাড়া কিছু পাঠাবো না গো।")
+    return "\n".join(lines)
+
+
+def v28_handle(text, low):
+    """চ্যাট কমান্ড: scout খোঁজা / মাইক-ভয়েস যাচাই / খসড়া রাখো N।
+    মিল না হলে None।"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    lowered = str(low or raw.lower())
+
+    # --- খসড়া রাখো N (শেষ scout তালিকা থেকে)
+    m = _v28_re.match(
+        r"^(?:scout\s*)?খসড়া\s*(?:রাখো|বানাও|করো)\s*"
+        r"([০-৯0-9]+)\s*$", raw, _v28_re.I)
+    if m:
+        items = _V28_LAST_SCOUT.get("items") or []
+        idx = int(m.group(1).translate(_V28_BN_DIGITS)) - 1
+        if not items:
+            return ("আগে খুঁজে তালিকা বের করো গো — যেমন: সার্কুলার "
+                    "খোঁজো অফিস সহায়ক নিয়োগ 2026, তারপর বলো "
+                    "\"খসড়া রাখো ১\"।")
+        if not (0 <= idx < len(items)):
+            return ("তালিকায় %dটা ফল আছে গো — তার মধ্যে একটা "
+                    "নম্বর বলো।" % len(items))
+        out = v28_scout_draft(
+            {"item": items[idx],
+             "query": _V28_LAST_SCOUT.get("query", "")})
+        return out.get("message") or out.get("error")
+
+    # --- মাইক/ভয়েস যাচাই
+    voice_word = any(w in raw or w in lowered for w in
+                     ("মাইক", "ভয়েস", "কণ্ঠ", "গলা", "mic", "voice"))
+    check_word = any(w in raw or w in lowered for w in
+                     ("যাচাই", "পরীক্ষা", "টেস্ট", "ঠিক আছে",
+                      "কাজ করছে না", "চলছে না", "সমস্যা",
+                      "diagnostic", "check", "test"))
+    if voice_word and check_word:
+        diag = v28_voice_diag()
+        lines = ["🎤 " + diag["summary"]]
+        for check in diag["checks"]:
+            if not check["ok"]:
+                lines.append("• %s: %s"
+                             % (check["name"], check["detail"]))
+        return "\n".join(lines)
+
+    # --- scout খোঁজা
+    trigger = _v28_re.match(
+        r"^(সার্কুলার|ওয়েব|ইন্টারনেটে|ইন্টারনেট|scout|খবর)\s*"
+        r"(খোঁজো|খুঁজো|খোজো|খুঁজে\s*দাও|খোঁজ\s*করো|search)\s*[:：]?\s*"
+        r"(.*)$", raw, _v28_re.I | _v28_re.S)
+    if trigger:
+        kind = trigger.group(1).lower()
+        query = trigger.group(3).strip(" ।.!?")
+        if not query:
+            return ("কী খুঁজবো সেটা সঙ্গে লিখে দাও গো — যেমন: "
+                    "সার্কুলার খোঁজো অফিস সহায়ক নিয়োগ 2026")
+        keywords = []
+        if kind == "সার্কুলার":
+            keywords = ["সার্কুলার", "circular", "নিয়োগ", "job"]
+            if "সার্কুলার" not in query and "circular" not in \
+                    query.lower():
+                keywords += _v28_keywords(query, [])
+        return _v28_format_scout(v28_scout_search(
+            {"query": query, "keywords": keywords, "limit": 8}))
+    return None
+
 HTML = r"""<!DOCTYPE html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -26713,6 +28274,971 @@ var _origRenderIdentity=renderIdentity;
 renderIdentity=function(){_origRenderIdentity();drawTopAvatar()};
 startTopAvatar();
 
+/* =====================================================================
+   Desktop Sokhi v2.8.0 — frontend (js_v28.js)
+   পেজের JS-এ init()-এর আগে বসবে। app/sokhi.py সরাসরি বদলানো হয়নি;
+   বিদ্যমান function override/monkey-patch করে কাজ করা হয়েছে।
+
+   OVERRIDE তালিকা (কোনটা কেন):
+   1. unlockAudio  — async সংস্করণ; audioCtx.resume() await করা যায়,
+      সফল/ব্যর্থ boolean ফেরত দেয়। (আগে resume-এর ফল কেউ দেখত না,
+      ctx suspended থাকলে micAnalyser শূন্য → VAD কখনো trigger হতো না।)
+   2. openCall     — মূলটাকে wrap করে: কল খুললেই গলায় সালাম (TTS চলছে
+      কিনা সঙ্গে সঙ্গে বোঝা যাবে), mic পাওয়ার পর audioCtx.state যাচাই,
+      না চললে পর্দায় স্পষ্ট বাংলা বার্তা, level meter + push-to-talk বসানো।
+   3. startVad     — adaptive VAD: প্রথম ~১ সেকেন্ড noise floor মেপে
+      threshold = max(0.018, floor*2.2), silence threshold তার অর্ধেক।
+      (আগের স্থির 0.055 ল্যাপটপ মাইকের জন্য বেশি ছিল।) লাইভ meter আপডেটও এখানে।
+   4. speak        — boolean ফেরত দেয় (আগে ব্যর্থতা বাইরে থেকে বোঝা যেত না),
+      ধাপ-ভিত্তিক বাংলা diagnostic callErr-এ।
+   5. playBlob     — boolean ফেরত দেয়; audioCtx suspended থাকলে analyser
+      দিয়ে না বাজিয়ে সরাসরি বাজায় (নইলে গলা নীরব হয়ে যেত)।
+   6. stopRecAndProcess — কোন ধাপে আটকাল (শব্দ পাওয়া / STT সার্ভার) স্পষ্ট বলে।
+   7. callExchange — চ্যাট/TTS ধাপের ব্যর্থতা আলাদা করে বলে।
+   8. drawLoop     — মূল drawGirl-এর উপর HUD state ring/badge আঁকে
+      (শুনলে সবুজ, বললে গোলাপি + ঠোঁট ttsAnalyser amplitude-এ, ভাবলে হলুদ)।
+      drawGirl নিজে বদলানো হয়নি — তার উপর overlay canvas-এ ring/badge।
+   9. drawTopAvatar— মূলটা ডেকে উপরে state ring + badge যোগ করে।
+   10. closeCall   — wrap করে push-to-talk/meter/calibration পরিষ্কার করে।
+   বদলানো হয়নি: startRec, getMic, micErrorText, micDiagnostic, drawGirl,
+   speakBrowser, transcribe, setCallState (শুধু ব্যবহার করা হয়েছে)।
+
+   DOM INJECTION পদ্ধতি:
+   - কল overlay (level meter, push-to-talk, HUD canvas): overlay-র HTML
+     স্থির, তাই সরাসরি DOM দিয়ে বসানো হয়; openCall-এও ensure করা হয়
+     (idempotent — দুইবার বসে না)।
+   - Settings মাইক কার্ডের "পূর্ণ ভয়েস যাচাই" বোতাম: settings প্রতিবার
+     render হয় (loadSettings innerHTML বসায়), তাই MutationObserver দিয়ে
+     #settingsWrap পর্যবেক্ষণ + ১ সেকেন্ডের interval fallback — #set-mic
+     কার্ড পেলেই micDiagnostic বোতামের পাশে নতুন বোতাম বসে।
+   - Scout/Browser কার্ড: ডান panel (#right) স্থির DOM, প্রথম কার্ডের পরে
+     সরাসরি বসানো হয়; panel না পেলে interval দিয়ে আবার চেষ্টা।
+   বাইরের CDN নেই। গলা: বিদ্যমান speak()-ই (মেয়ের গলা)।
+   ===================================================================== */
+(function(){
+'use strict';
+if(window.__sokhiV28Loaded)return;
+window.__sokhiV28Loaded=true;
+
+/* ---------- 1. v28 helper (v27 ধাঁচে) ---------- */
+function v28(action,data){return api('/api/v28',{action:action,data:data||{}})}
+window.v28=v28;
+
+var V28={
+ floor:null, thresh:0.018, silence:0.009, calibSamples:[], calibStart:0,
+ calibrating:false, ptt:false, pttKey:false, recPeak:0, lastLevel:0,
+ greeted:false, diagRunning:false, scoutItems:[], scoutQuery:''
+};
+window.V28=V28;
+
+/* ---------- ছোট helper ---------- */
+function v28State(){
+ if(typeof speaking!=='undefined'&&speaking)return 'speaking';
+ if(call&&call.on){
+  if(call.busy||call.state==='thinking')return 'thinking';
+  if(call.state==='listening'||call.rec)return 'listening';
+ }
+ return 'idle';
+}
+function v28StateBn(s){
+ return {listening:'শুনছি',speaking:'বলছি',thinking:'ভাবছি',idle:'আছি বাবু'}[s]||s;
+}
+function v28StateColor(s){
+ return {listening:'#2e9e6b',speaking:'#c2527a',thinking:'#d9a441',idle:'#e58bb0'}[s]||'#e58bb0';
+}
+function v28CallErr(msg,append){
+ var e=$('callErr');if(!e){toast(msg);return}
+ e.style.display='block';
+ e.textContent=append&&e.textContent?(e.textContent+'\n'+msg):msg;
+ e.style.whiteSpace='pre-line';
+}
+function v28Sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
+
+/* ---------- style (css_v28.css না বসলেও যেন চলে; একই নিয়ম সেখানেও আছে) ---------- */
+function v28InjectStyle(){
+ if($('v28Style'))return;
+ var st=document.createElement('style');st.id='v28Style';
+ st.textContent=
+ '#v28Meter{display:none;width:min(430px,88vw);margin-top:10px;color:#f3d7e2;font-size:12.5px}'+
+ '#v28Meter.on{display:block}'+
+ '#v28MeterBar{position:relative;height:12px;border-radius:999px;background:rgba(255,255,255,.16);overflow:hidden}'+
+ '#v28MeterFill{height:100%;width:0%;border-radius:999px;background:#7fd6a8;transition:width .09s linear}'+
+ '#v28MeterThresh{position:absolute;top:0;bottom:0;width:2px;background:#f2c94c}'+
+ '#v28MeterText{margin-top:4px;text-align:center}'+
+ '#v28Ptt{display:none;margin-top:12px;padding:14px 26px;border-radius:999px;font-size:16px;font-weight:700;'+
+ 'background:rgba(255,255,255,.14);color:#fff;border:2px solid rgba(232,139,176,.8);touch-action:none;user-select:none;-webkit-user-select:none}'+
+ '#v28Ptt.on{display:block}'+
+ '#v28Ptt.held{background:#c2527a;border-color:#ffd9e4;transform:scale(.97)}'+
+ '#v28HudCanvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}'+
+ '#topAvatar{position:relative}'+
+ '#v28AvatarBadge{position:absolute;right:-2px;bottom:-2px;width:14px;height:14px;border-radius:50%;'+
+ 'border:2px solid #fff;background:#e58bb0;pointer-events:none;z-index:2}'+
+ '#topAvatar.v28-listening{box-shadow:0 0 0 3px rgba(46,158,107,.75)}'+
+ '#topAvatar.v28-speaking{box-shadow:0 0 0 3px rgba(194,82,122,.85)}'+
+ '#topAvatar.v28-thinking{box-shadow:0 0 0 3px rgba(217,164,65,.9)}'+
+ '.v28-diag{font-size:14px;line-height:1.9;margin-top:10px;white-space:pre-line}'+
+ '.v28-scout-item{border-top:1px solid var(--line,#eee);padding:9px 0}'+
+ '.v28-score{display:inline-block;background:var(--soft,#f9e8ee);color:var(--accent2,#a83a55);'+
+ 'border-radius:999px;padding:0 8px;font-size:11.5px;font-weight:700;margin-left:6px}'+
+ '.v28-readbox{max-height:260px;overflow-y:auto;white-space:pre-wrap;font-size:13px;line-height:1.7;'+
+ 'background:var(--panel2,#fdf6f8);border:1px solid var(--line,#eee);border-radius:10px;padding:10px;margin-top:8px}';
+ document.head.appendChild(st);
+}
+
+/* ---------- 2ক. unlockAudio override — resume await করা যায় ---------- */
+var _origUnlockAudio=window.unlockAudio;
+async function unlockAudioV28(){
+ try{
+  if(!audioCtx)audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  /* click-এর ভেতরে synchronously silent buffer — autoplay unlock-এর জন্য */
+  try{
+   var buf=audioCtx.createBuffer(1,1,22050);
+   var src=audioCtx.createBufferSource();
+   src.buffer=buf;src.connect(audioCtx.destination);src.start(0);
+  }catch(e){}
+  if(audioCtx.state==='suspended'){
+   try{await audioCtx.resume()}catch(e){}
+  }
+  return audioCtx.state==='running';
+ }catch(e){return false}
+}
+window.unlockAudio=unlockAudioV28;
+
+/* ---------- 2খ. speak / playBlob override — সফল কিনা জানা যায় ---------- */
+var _origPlayBlob=window.playBlob;
+function playBlobV28(blob,my){
+ return new Promise(function(resolve){
+  var url=URL.createObjectURL(blob);var a=new Audio(url);currentAudio=a;
+  var done=false;
+  function finish(ok){if(done)return;done=true;try{URL.revokeObjectURL(url)}catch(e){}resolve(ok)}
+  unlockAudioV28().then(function(running){
+   try{
+    /* ctx চললেই analyser দিয়ে বাজাও (ঠোঁট নাড়ার জন্য); suspended থাকলে
+       analyser পথে গলা নীরব হতো — তখন সরাসরি বাজাও, অন্তত শোনা যাক। */
+    if(running&&audioCtx&&!a._wired){
+     var src=audioCtx.createMediaElementSource(a);
+     ttsAnalyser=audioCtx.createAnalyser();ttsAnalyser.fftSize=256;
+     src.connect(ttsAnalyser);ttsAnalyser.connect(audioCtx.destination);a._wired=true;
+    }
+   }catch(e){}
+   a.onended=function(){finish(true)};
+   a.onerror=function(){finish(false)};
+   var p=a.play();
+   if(p&&p.catch)p.catch(function(){finish(false)});
+   setTimeout(function(){finish(true)},60000);
+  });
+ });
+}
+window.playBlob=playBlobV28;
+
+async function speakV28(text){
+ var clean=cleanForSpeech(text);if(!clean)return false;
+ stopSpeaking();var my=++speakToken;speaking=true;
+ if(call.on)setCallState('speaking','সখী বলছে…');
+ var ok=false,serverErr='';
+ try{
+  var r=await fetch('/api/tts',{method:'POST',
+   headers:{'Content-Type':'application/json','X-PIN':pin()},
+   body:JSON.stringify({text:clean})});
+  if(!r.ok)throw new Error('সার্ভার '+r.status);
+  var blob=await r.blob();if(my!==speakToken)return false;
+  if(!blob||blob.size<200)throw new Error('গলার ফাইল খালি এসেছে');
+  ok=await playBlobV28(blob,my);
+  if(!ok)serverErr='গলার ফাইল বাজানো গেল না (autoplay আটকেছে হতে পারে)';
+ }catch(e){
+  if(my!==speakToken)return false;
+  serverErr=String((e&&e.message)||e||'সার্ভারের গলা আসেনি');
+ }
+ if(!ok&&my===speakToken){
+  ok=await speakBrowser(clean,my);
+ }
+ if(my===speakToken){
+  speaking=false;
+  if(call.on&&call.state==='speaking')setCallState('listening','শুনছি বাবু, বলো…');
+  if(!ok){
+   v28CallErr('ধাপ ৪ (গলা/TTS) আটকেছে বাবু: সার্ভারের গলা ('+serverErr+') আর ব্রাউজারের বাংলা গলাও চললো না। '+
+    'কী করবে: নেট ঠিক আছে কিনা দেখো, Settings → গলা থেকে "গলা টেস্ট" চালাও, তারপর কল আবার খোলো। উত্তর লেখায় পাবে।',
+    !!(call.on&&$('callErr')&&$('callErr').textContent));
+   if(!call.on)toast('গলা বাজাতে পারলাম না বাবু — Settings → গলা থেকে টেস্ট করে দেখো।');
+  }
+ }
+ return ok;
+}
+window.speak=speakV28;
+
+/* ---------- কল overlay-তে meter + push-to-talk + HUD canvas (DOM injection) ---------- */
+function v28EnsureCallUi(){
+ v28InjectStyle();
+ var overlay=$('callOverlay');if(!overlay)return;
+ var stage=$('callStage');
+ if(stage&&!$('v28HudCanvas')){
+  var hud=document.createElement('canvas');hud.id='v28HudCanvas';
+  stage.appendChild(hud);
+ }
+ if(!$('v28Meter')){
+  var meter=document.createElement('div');meter.id='v28Meter';
+  meter.innerHTML='<div id="v28MeterBar"><div id="v28MeterFill"></div>'+
+   '<div id="v28MeterThresh"></div></div><div id="v28MeterText">মাইকের শব্দ মাপছি…</div>';
+  var wave=$('wave');
+  if(wave&&wave.parentNode)wave.parentNode.insertBefore(meter,wave.nextSibling);
+  else overlay.appendChild(meter);
+ }
+ if(!$('v28Ptt')){
+  var btn=document.createElement('button');btn.id='v28Ptt';btn.type='button';
+  btn.textContent='🎙️ চেপে ধরে বলো, ছাড়লেই পাঠাবো';
+  btn.title='VAD না ধরলেও এটা নিশ্চিত পথ — চেপে ধরে বলো, ছাড়লেই পাঠাবে';
+  var btns=overlay.querySelector('.callbtns');
+  if(btns&&btns.parentNode)btns.parentNode.insertBefore(btn,btns);
+  else overlay.appendChild(btn);
+  btn.addEventListener('pointerdown',function(e){e.preventDefault();v28PttDown()});
+  btn.addEventListener('pointerup',function(e){e.preventDefault();v28PttUp()});
+  btn.addEventListener('pointerleave',function(){if(V28.ptt)v28PttUp()});
+  btn.addEventListener('pointercancel',function(){if(V28.ptt)v28PttUp()});
+  btn.addEventListener('contextmenu',function(e){e.preventDefault()});
+ }
+}
+function v28MeterShow(on){
+ var m=$('v28Meter'),p=$('v28Ptt');
+ if(m)m.classList.toggle('on',!!on);
+ if(p)p.classList.toggle('on',!!on);
+}
+function v28MeterUpdate(level){
+ V28.lastLevel=level;
+ var fill=$('v28MeterFill'),mark=$('v28MeterThresh'),txt=$('v28MeterText');
+ if(!fill)return;
+ var pct=Math.min(100,level/0.25*100);
+ fill.style.width=pct+'%';
+ fill.style.background=level>V28.thresh?'#2e9e6b':'#7fd6a8';
+ if(mark)mark.style.left=Math.min(100,V28.thresh/0.25*100)+'%';
+ if(txt){
+  txt.textContent=V28.calibrating
+   ?'চারপাশের শব্দ মাপছি বাবু, এক সেকেন্ড চুপ থাকো… (level '+level.toFixed(3)+')'
+   :'মাইক level '+level.toFixed(3)+' · ধরার সীমা '+V28.thresh.toFixed(3)+
+    (level>V28.thresh?' · শুনতে পাচ্ছি ✅':' · বার নড়লেই বুঝবে মাইক শুনছে');
+ }
+}
+
+/* মাইক stream না থাকলে (অনুমতি ব্যর্থের পর PTT চাপলে) আবার চেষ্টা */
+async function v28EnsureMic(){
+ if(call.stream)return true;
+ try{
+  call.stream=await getMic();
+ }catch(err){
+  v28CallErr('ধাপ ১ (মাইক অনুমতি) আটকেছে বাবু। '+micErrorText(err));
+  return false;
+ }
+ var running=await unlockAudioV28();
+ try{
+  if(running&&audioCtx){
+   var src=audioCtx.createMediaStreamSource(call.stream);
+   micAnalyser=audioCtx.createAnalyser();micAnalyser.fftSize=512;
+   src.connect(micAnalyser);
+  }
+ }catch(e){}
+ if(!running){
+  v28CallErr('শব্দের ইঞ্জিন (AudioContext) চালু হলো না বাবু — মাইকের level দেখা যাবে না, '+
+   'তবে চেপে-ধরে-বলো বোতামে রেকর্ড ঠিকই হবে। পেজে একবার ক্লিক করে কল আবার খুললে সাধারণত ঠিক হয়।');
+ }
+ return true;
+}
+
+/* ---------- push-to-talk ---------- */
+async function v28PttDown(){
+ if(!call.on||V28.ptt)return;
+ V28.ptt=true;
+ var btn=$('v28Ptt');if(btn)btn.classList.add('held');
+ if(speaking)stopSpeaking();
+ if(call.busy){toast('একটু দাঁড়াও বাবু, আগের কথাটা শেষ করি');return}
+ if(call.muted){toast('মাইক বন্ধ আছে বাবু — আগে 🎙️ বোতামে চালু করো');V28.ptt=false;
+  if(btn)btn.classList.remove('held');return}
+ var ok=await v28EnsureMic();
+ if(!ok||!V28.ptt){V28.ptt=false;if(btn)btn.classList.remove('held');return}
+ V28.recPeak=0;
+ if(!call.rec)startRec();
+ setCallState('listening','শুনছি… ছাড়লেই পাঠাবো');
+}
+function v28PttUp(){
+ if(!V28.ptt)return;
+ V28.ptt=false;
+ var btn=$('v28Ptt');if(btn)btn.classList.remove('held');
+ if(call.rec)stopRecAndProcess();
+ else if(call.on&&!call.busy)setCallState('listening','শুনছি বাবু, বলো…');
+}
+/* কলে Space চেপে ধরলেও push-to-talk (টাইপের ঘরে থাকলে নয়) */
+document.addEventListener('keydown',function(e){
+ if(e.code!=='Space'||e.repeat||!call.on)return;
+ var tag=(document.activeElement&&document.activeElement.tagName)||'';
+ if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
+ e.preventDefault();V28.pttKey=true;v28PttDown();
+});
+document.addEventListener('keyup',function(e){
+ if(e.code!=='Space'||!V28.pttKey)return;
+ V28.pttKey=false;v28PttUp();
+});
+
+/* ---------- 2গ. startVad override — adaptive threshold + meter ---------- */
+function v28ResetCalibration(){
+ V28.floor=null;V28.thresh=0.018;V28.silence=0.009;
+ V28.calibSamples=[];V28.calibStart=0;V28.calibrating=false;V28.recPeak=0;
+}
+function startVadV28(){
+ clearInterval(call.vadTimer);
+ call.vadTimer=setInterval(function(){
+  if(!call.on)return;
+  var level=call.muted?0:rmsOf(micAnalyser);
+  call.level=level;
+  v28MeterUpdate(level);
+  if(call.rec&&level>V28.recPeak)V28.recPeak=level;
+  if(call.muted||V28.ptt)return; /* push-to-talk চললে VAD হাত দেবে না */
+  if(speaking){ /* barge-in: সীমার অনেক উপরে বললেই সখী থামবে */
+   var barge=Math.max(0.07,V28.thresh*3.5);
+   if(level>barge){call.speechTicks++;
+    if(call.speechTicks>=3){call.speechTicks=0;stopSpeaking();V28.recPeak=level;startRec()}}
+   else call.speechTicks=0;
+   return;
+  }
+  if(call.busy)return;
+  /* noise floor মাপা: সালাম শেষের পর প্রথম ~১ সেকেন্ড */
+  if(V28.floor===null){
+   if(!micAnalyser||!call.stream)return; /* মাইক/ইঞ্জিন না এলে অপেক্ষা */
+   if(!V28.calibStart){V28.calibStart=Date.now();V28.calibSamples=[];V28.calibrating=true}
+   V28.calibSamples.push(level);
+   if(Date.now()-V28.calibStart>=1000){
+    var sorted=V28.calibSamples.slice().sort(function(a,b){return a-b});
+    var floor=sorted[Math.floor(sorted.length*0.6)]||0; /* মাঝামাঝি-উপরের মান */
+    V28.floor=floor;
+    V28.thresh=Math.min(0.075,Math.max(0.018,floor*2.2));
+    V28.silence=V28.thresh/2;
+    V28.calibrating=false;
+    if(floor>0.03){
+     v28CallErr('চারপাশে শব্দ বেশি মনে হচ্ছে বাবু (noise floor '+floor.toFixed(3)+') — '+
+      'ধরার সীমা '+V28.thresh.toFixed(3)+' রাখলাম। কথা না ধরলে চেপে-ধরে-বলো বোতামটা ব্যবহার করো।',true);
+    }
+   }
+   return;
+  }
+  if(!call.rec){
+   /* floor ধীরে ধীরে হালনাগাদ (চুপ থাকা অবস্থায়) */
+   if(level<V28.thresh){
+    V28.floor=V28.floor*0.98+level*0.02;
+    V28.thresh=Math.min(0.075,Math.max(0.018,V28.floor*2.2));
+    V28.silence=V28.thresh/2;
+   }
+   if(level>V28.thresh){call.speechTicks++;
+    if(call.speechTicks>=2){call.speechTicks=0;V28.recPeak=level;startRec()}}
+   else call.speechTicks=0;
+  }else{
+   var dur=Date.now()-call.recStart;
+   if(level<V28.silence){call.silenceTicks++}else call.silenceTicks=0;
+   if((call.silenceTicks>=10&&dur>700)||dur>20000)stopRecAndProcess();
+  }
+ },90);
+}
+window.startVad=startVadV28;
+
+/* ---------- 2ঘ. stopRecAndProcess / callExchange override — ধাপে ধাপে diagnostic ---------- */
+function stopRecAndProcessV28(){
+ var rec=call.rec;if(!rec)return;call.rec=null;
+ var peak=V28.recPeak;
+ rec.onstop=async function(){
+  var blob=new Blob(call.chunks,{type:rec.mimeType||call.mime||'audio/webm'});
+  if(blob.size<1500||peak<V28.silence){
+   if(call.on&&!call.busy)setCallState('listening','শুনছি বাবু, বলো…');
+   v28CallErr('ধাপ ২ (শব্দ পাওয়া) আটকেছে বাবু: রেকর্ডে শব্দ প্রায় নেই '+
+    '(সর্বোচ্চ level '+peak.toFixed(3)+', ধরার সীমা '+V28.thresh.toFixed(3)+')। '+
+    'কী করবে: মাইকের কাছে এসে বলো, Windows-এ মাইকের volume বাড়াও, অথবা '+
+    'চেপে-ধরে-বলো বোতাম চেপে ধরে স্পষ্ট করে বলো। নিচের বার নড়ছে কিনা দেখো।');
+   return;
+  }
+  call.busy=true;setCallState('thinking','কথাটা লিখে নিচ্ছি…');
+  try{
+   var r=await transcribe(blob,rec.mimeType||call.mime);
+   if(!r||!r.ok||!r.text){
+    v28CallErr('ধাপ ৩ (কথা লেখা/STT সার্ভার) আটকেছে বাবু: শব্দ পেয়েছি (level '+
+     peak.toFixed(3)+') কিন্তু লেখায় বদলাতে পারলাম না। '+
+     ((r&&r.error)?'সার্ভার বলছে: '+r.error+' ':'')+
+     'কী করবে: Gemini key বসানো আছে কিনা Settings → মাথা থেকে দেখো, নেট ঠিক আছে কিনা দেখো, '+
+     'তারপর আবার বলো — অথবা নিচে টাইপ করে পাঠাও।');
+    call.busy=false;if(call.on)setCallState('listening','শুনছি বাবু, বলো…');return;
+   }
+   var e=$('callErr');if(e)e.style.display='none';
+   await callExchange(r.text);
+  }catch(err){
+   v28CallErr('ধাপ ৩ (কথা লেখা/STT সার্ভার) আটকেছে বাবু: সার্ভারের সাথে যোগাযোগ হলো না। '+
+    'নেট আর অ্যাপ চলছে কিনা দেখে আবার বলো, অথবা টাইপ করো।');
+   call.busy=false;if(call.on)setCallState('listening','শুনছি বাবু, বলো…');
+  }
+ };
+ try{rec.stop()}catch(e){}
+}
+window.stopRecAndProcess=stopRecAndProcessV28;
+
+async function callExchangeV28(text){
+ call.busy=true;setCallState('thinking','ভাবছি…');callSay('তুমি: '+text);
+ addMsg('user',text);
+ try{
+  var r=await api('/api/chat',{message:text});
+  var reply=(r&&(r.reply||r.error))||'উত্তর পেলাম না গো।';
+  addMsg('model',reply);callSay(reply);loadConvos();
+  var ok=await speakV28(reply);
+  if(!ok&&call.on){
+   /* speak নিজেই ধাপ ৪-এর কারণ লিখেছে; এখানে শুধু লেখা-উত্তরের কথা মনে করাই */
+   callSay(reply);
+  }
+ }catch(e){
+  v28CallErr('উত্তর আনার ধাপে আটকেছে বাবু: সার্ভারের সাথে যোগাযোগ হলো না। নেট/অ্যাপ দেখে আবার বলো।');
+  callSay('সার্ভারের সাথে যোগাযোগ হলো না বাবু।');
+ }
+ call.busy=false;
+ if(call.on)setCallState('listening','শুনছি বাবু, বলো…');
+}
+window.callExchange=callExchangeV28;
+
+/* ---------- 2ঙ. openCall wrap — সালাম গলায় + audioCtx যাচাই ---------- */
+var _origOpenCall=window.openCall;
+async function openCallV28(){
+ v28EnsureCallUi();
+ v28ResetCalibration();
+ V28.ptt=false;V28.greeted=false;
+ /* মূল openCall click-এর মধ্যেই synchronously unlock করে — আগে await নয় */
+ var opening=_origOpenCall();
+ v28MeterShow(true);
+ try{await opening}catch(e){}
+ if(!call.on){v28MeterShow(false);return}
+ var running=await unlockAudioV28();
+ if(call.stream&&!running){
+  v28CallErr('শব্দের ইঞ্জিন (AudioContext) চালু হলো না বাবু — তাই মাইকের level বার নড়বে না '+
+   'আর নিজে-নিজে কথা ধরা (VAD) চলবে না। তবে চেপে-ধরে-বলো বোতামে রেকর্ড ঠিকই হবে। '+
+   'কী করবে: পর্দায় একবার ক্লিক করে কল বন্ধ করে আবার খোলো।',true);
+ }
+ if(call.stream&&running&&!micAnalyser){
+  /* মূল কোড analyser বসাতে ব্যর্থ হলে এখানে আবার চেষ্টা */
+  try{
+   var src=audioCtx.createMediaStreamSource(call.stream);
+   micAnalyser=audioCtx.createAnalyser();micAnalyser.fftSize=512;
+   src.connect(micAnalyser);
+  }catch(e){}
+ }
+ /* কল খুললেই গলায় সালাম — TTS চলছে কিনা সঙ্গে সঙ্গে বোঝা যাবে */
+ if(!V28.greeted&&!call.busy){
+  V28.greeted=true;
+  var greet=call.stream
+   ?'আসসালামু আলাইকুম বাবু, আমি সখী। শুনতে পাচ্ছো তো? বলো, আমি শুনছি।'
+   :'আসসালামু আলাইকুম বাবু, আমি সখী। মাইকটা চলছে না, নিচে টাইপ করলেই উত্তর দেবো।';
+  callSay('আসসালামু আলাইকুম বাবু 🌸 বলো, আমি শুনছি।');
+  var ok=await speakV28(greet);
+  if(!ok&&call.on){
+   v28CallErr('সালামটাও গলায় বলতে পারলাম না বাবু — উপরের ধাপ ৪-এর কারণটা দেখো। '+
+    'Settings → মাইক → "পূর্ণ ভয়েস যাচাই" চালালে কোন ধাপে আটকাচ্ছে বোঝা যাবে।',true);
+  }
+ }
+}
+window.openCall=openCallV28;
+
+var _origCloseCall=window.closeCall;
+function closeCallV28(){
+ V28.ptt=false;V28.pttKey=false;v28ResetCalibration();
+ var btn=$('v28Ptt');if(btn)btn.classList.remove('held');
+ v28MeterShow(false);
+ _origCloseCall();
+}
+window.closeCall=closeCallV28;
+
+/* ---------- 3. কথা-বলা avatar: HUD ring/badge (drawLoop override) ---------- */
+function v28DrawHud(ctx,w,h,t,state,amp){
+ var cx=w/2, cy=h*0.36, r=Math.min(w,h)*0.335;
+ var color=v28StateColor(state);
+ ctx.save();
+ /* বাইরের নরম আভা */
+ var g=ctx.createRadialGradient(cx,cy,r*0.6,cx,cy,r*1.45);
+ g.addColorStop(0,state==='listening'?'rgba(46,158,107,.20)':
+  state==='thinking'?'rgba(217,164,65,.22)':'rgba(194,82,122,.20)');
+ g.addColorStop(1,'rgba(194,82,122,0)');
+ ctx.fillStyle=g;ctx.beginPath();ctx.arc(cx,cy,r*1.45,0,Math.PI*2);ctx.fill();
+ /* ঘূর্ণায়মান ড্যাশ ring (HUD ভাব, গোলাপি থিমে) */
+ ctx.strokeStyle=color;ctx.lineWidth=3;ctx.globalAlpha=0.85;
+ ctx.setLineDash([14,10]);ctx.lineDashOffset=-t/28;
+ ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.stroke();
+ ctx.setLineDash([]);
+ /* দ্বিতীয় পাতলা ring, উল্টো দিকে ঘোরে */
+ ctx.globalAlpha=0.45;ctx.lineWidth=2;ctx.strokeStyle='#e58bb0';
+ ctx.setLineDash([4,14]);ctx.lineDashOffset=t/40;
+ ctx.beginPath();ctx.arc(cx,cy,r*1.09,0,Math.PI*2);ctx.stroke();
+ ctx.setLineDash([]);ctx.globalAlpha=1;
+ /* amplitude অনুযায়ী arc (বললে/শুনলে বাড়ে) */
+ var sweep=Math.PI*(0.25+Math.min(1,amp)*1.5);
+ ctx.strokeStyle=color;ctx.lineWidth=6;ctx.lineCap='round';
+ ctx.beginPath();ctx.arc(cx,cy,r*0.93,-Math.PI/2,-Math.PI/2+sweep);ctx.stroke();
+ /* ছোট tick দাগ */
+ ctx.strokeStyle='rgba(194,82,122,.55)';ctx.lineWidth=2;
+ for(var i=0;i<24;i++){
+  var a=i/24*Math.PI*2+t/9000;
+  var inner=r*1.13, outer=r*1.13+(i%6===0?10:5);
+  ctx.beginPath();
+  ctx.moveTo(cx+Math.cos(a)*inner,cy+Math.sin(a)*inner);
+  ctx.lineTo(cx+Math.cos(a)*outer,cy+Math.sin(a)*outer);
+  ctx.stroke();
+ }
+ /* অবস্থার badge: শুনলে কান-তরঙ্গ, বললে মুখ-বার, ভাবলে বিন্দু */
+ var bx=cx+r*0.78, by=cy+r*0.78, br=Math.max(20,r*0.17);
+ ctx.fillStyle='#fff';ctx.strokeStyle=color;ctx.lineWidth=3;
+ ctx.beginPath();ctx.arc(bx,by,br,0,Math.PI*2);ctx.fill();ctx.stroke();
+ ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=3;ctx.lineCap='round';
+ if(state==='listening'){
+  for(var k=1;k<=3;k++){
+   ctx.globalAlpha=1-k*0.22;
+   ctx.beginPath();ctx.arc(bx-br*0.35,by,br*0.28*k,-0.9,0.9);ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+  ctx.beginPath();ctx.arc(bx-br*0.35,by,3.2,0,Math.PI*2);ctx.fill();
+ }else if(state==='speaking'){
+  for(var bI=-2;bI<=2;bI++){
+   var bh=br*(0.35+Math.abs(Math.sin(t/140+bI))*0.85)*(0.45+amp*0.75);
+   ctx.beginPath();
+   ctx.moveTo(bx+bI*br*0.32,by-bh/2);ctx.lineTo(bx+bI*br*0.32,by+bh/2);ctx.stroke();
+  }
+ }else if(state==='thinking'){
+  for(var d=-1;d<=1;d++){
+   ctx.beginPath();
+   ctx.arc(bx+d*br*0.42,by+Math.sin(t/240+d*1.2)*br*0.16,br*0.13,0,Math.PI*2);ctx.fill();
+  }
+ }else{
+  ctx.beginPath();ctx.arc(bx,by,br*0.30,0,Math.PI*2);ctx.fill();
+ }
+ /* উপরে অবস্থার লেখা pill */
+ var label=v28StateBn(state);
+ ctx.font='700 15px sans-serif';
+ var tw=ctx.measureText(label).width+34;
+ var px=cx-tw/2, py=Math.max(10,cy-r*1.32);
+ ctx.fillStyle='rgba(255,255,255,.92)';ctx.strokeStyle=color;ctx.lineWidth=2;
+ ctx.beginPath();
+ if(ctx.roundRect)ctx.roundRect(px,py,tw,30,15);else ctx.rect(px,py,tw,30);
+ ctx.fill();ctx.stroke();
+ ctx.fillStyle=color;
+ ctx.beginPath();ctx.arc(px+16,py+15,5+Math.sin(t/220)*1.4,0,Math.PI*2);ctx.fill();
+ ctx.fillStyle='#5b2b3d';ctx.textAlign='left';ctx.textBaseline='middle';
+ ctx.fillText(label,px+27,py+16);
+ ctx.restore();
+}
+
+function drawLoopV28(){
+ if(!call.on&&S.view!=='identity')return;
+ var t=Date.now();
+ var state=v28State();
+ var target=0;
+ if(speaking){
+  /* ঠোঁট ttsAnalyser amplitude-এ; analyser নীরব হলে ছন্দে নাড়ে */
+  target=Math.min(1,Math.max(rmsOf(ttsAnalyser)*3.2,
+   0.30+Math.abs(Math.sin(t/130))*0.40));
+ }else if(call.on&&call.state==='listening'){
+  target=Math.min(0.5,call.level*2.4);
+ }
+ call.amp+=(target-call.amp)*0.35;
+ var cv=$('callCanvas');
+ if(cv&&cv.style.display!=='none'){
+  drawGirl(cv.getContext('2d'),cv.width,cv.height,t,call.amp);
+ }
+ var m=$('mouthFx');
+ if(m&&m.style.display!=='none')m.style.height=(8+call.amp*30)+'px';
+ /* HUD overlay (ছবি থাকলেও ring/badge দেখা যাবে) */
+ v28EnsureCallUi();
+ var hud=$('v28HudCanvas'),stage=$('callStage');
+ if(hud&&stage&&call.on){
+  var sw=stage.clientWidth||430, sh=stage.clientHeight||560;
+  if(hud.width!==sw||hud.height!==sh){hud.width=sw;hud.height=sh}
+  var hx=hud.getContext('2d');
+  hx.clearRect(0,0,sw,sh);
+  v28DrawHud(hx,sw,sh,t,state,call.amp);
+ }
+ var bars=$('wave')?$('wave').children:[];
+ for(var i=0;i<bars.length;i++){
+  var h=5+Math.abs(Math.sin(t/160+i*0.55))*(4+call.amp*30);
+  bars[i].style.height=h+'px';
+  bars[i].style.background=state==='listening'?'#7fd6a8':
+   state==='thinking'?'#f2c94c':'#e88bb0';
+ }
+ call.raf=requestAnimationFrame(drawLoopV28);
+}
+window.drawLoop=drawLoopV28;
+
+/* উপরের ছোট avatar: মূল আঁকার উপর state ring + badge */
+var _origDrawTopAvatar=window.drawTopAvatar;
+function drawTopAvatarV28(){
+ if(_origDrawTopAvatar)_origDrawTopAvatar();
+ var state=v28State(), color=v28StateColor(state);
+ var btn=$('topAvatar');
+ if(btn){
+  btn.classList.remove('v28-listening','v28-speaking','v28-thinking');
+  if(state!=='idle')btn.classList.add('v28-'+state);
+  btn.title='সখী এখন '+v28StateBn(state)+' — ছবি বদলাতে চাপ দাও';
+  if(!$('v28AvatarBadge')){
+   var badge=document.createElement('span');badge.id='v28AvatarBadge';
+   btn.appendChild(badge);
+  }
+  var b=$('v28AvatarBadge');
+  if(b)b.style.background=color;
+ }
+ var c=$('topAvatarCanvas');
+ if(c&&c.style.display!=='none'){
+  var x=c.getContext('2d');if(!x)return;
+  var t=Date.now();
+  x.save();
+  x.strokeStyle=color;x.lineWidth=3.4;x.globalAlpha=0.9;
+  x.setLineDash([9,7]);x.lineDashOffset=-t/60;
+  x.beginPath();x.arc(48,48,44,0,Math.PI*2);x.stroke();
+  x.setLineDash([]);
+  if(state==='speaking'){
+   /* ছোট মুখ-নাড়া: amplitude অনুযায়ী ঠোঁটের খোলা ভাব */
+   var amp=Math.min(1,Math.max(rmsOf(ttsAnalyser)*3,
+    0.35+Math.abs(Math.sin(t/130))*0.45));
+   x.fillStyle='#a83a55';
+   x.beginPath();x.ellipse(48,53,4.6,1.6+amp*3.4,0,0,Math.PI*2);x.fill();
+  }
+  x.restore();
+ }
+}
+window.drawTopAvatar=drawTopAvatarV28;
+/* বলা/শোনা/ভাবার সময় উপরের avatar জীবন্ত রাখা (blink timer-এর পাশাপাশি) */
+setInterval(function(){
+ if(document.hidden)return;
+ if(v28State()!=='idle')drawTopAvatarV28();
+},180);
+
+/* ---------- 4. Settings: পূর্ণ ভয়েস যাচাই ---------- */
+async function v28FullVoiceCheck(){
+ if(V28.diagRunning)return;
+ var out=$('v28DiagOut');if(!out)return;
+ V28.diagRunning=true;
+ var lines=[];
+ function show(){out.innerHTML=lines.join('<br>')}
+ function line(icon,text){lines.push(icon+' '+esc(text));show()}
+ function replaceLast(icon,text){lines[lines.length-1]=icon+' '+esc(text);show()}
+ var result={mic_ok:false,peak:0,blob_size:0,stt_ok:false,tts_ok:false};
+ try{
+  line('⏳','পূর্ণ ভয়েস যাচাই শুরু বাবু — ধাপে ধাপে দেখছি…');
+  /* ধাপ ১: মাইক অনুমতি */
+  if(!window.isSecureContext){
+   line('⚠️','ধাপ ১: Secure context নেই — http://127.0.0.1 দিয়ে খুললে মাইক ঠিকমতো চলবে।');
+  }
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+   line('❌','ধাপ ১ (মাইক অনুমতি): এই উইন্ডোতে মাইক API নেই। কী করবে: নতুন Sokhi.exe বানিয়ে চালাও, অথবা Chrome-এ http://127.0.0.1:8765 খোলো।');
+   return;
+  }
+  try{
+   if(navigator.permissions&&navigator.permissions.query){
+    var p=await navigator.permissions.query({name:'microphone'});
+    line(p.state==='granted'?'✅':p.state==='denied'?'❌':'⏳',
+     'ধাপ ১: অনুমতির অবস্থা '+p.state+
+     (p.state==='denied'?' — Windows Settings → Privacy & security → Microphone-এ তিনটি toggle On করো।':''));
+   }
+  }catch(e){}
+  var running=await unlockAudioV28();
+  line(running?'✅':'❌','শব্দের ইঞ্জিন (AudioContext): '+(running?'চলছে':
+   'চালু হলো না — পর্দায় ক্লিক করে আবার চেষ্টা করো; না হলে অ্যাপ বন্ধ করে আবার চালাও।'));
+  var stream;
+  try{
+   stream=await getMic();result.mic_ok=true;
+   var track=stream.getAudioTracks()[0];
+   line('✅','ধাপ ১ (মাইক অনুমতি): মাইক খুলেছে — '+((track&&track.label)||'ডিভাইসের নাম জানা যায়নি'));
+  }catch(err){
+   line('❌','ধাপ ১ (মাইক অনুমতি): '+micErrorText(err));
+   return;
+  }
+  /* ধাপ ২: ৩ সেকেন্ড রেকর্ড + level */
+  var analyser=null;
+  try{
+   if(running&&audioCtx){
+    var src=audioCtx.createMediaStreamSource(stream);
+    analyser=audioCtx.createAnalyser();analyser.fftSize=512;src.connect(analyser);
+   }
+  }catch(e){}
+  var mime=pickMime(),chunks=[],rec;
+  try{rec=new MediaRecorder(stream,mime?{mimeType:mime}:undefined)}
+  catch(e){rec=new MediaRecorder(stream)}
+  rec.ondataavailable=function(e){if(e.data.size)chunks.push(e.data)};
+  var stopped=new Promise(function(res){rec.onstop=res});
+  rec.start();
+  line('⏳','ধাপ ২: ৩ সেকেন্ড রেকর্ড করছি — এখন কিছু বলো বাবু… level 0.000');
+  var peak=0,sum=0,n=0,start=Date.now();
+  while(Date.now()-start<3000){
+   var lv=analyser?rmsOf(analyser):0;
+   if(lv>peak)peak=lv;sum+=lv;n++;
+   replaceLast('⏳','ধাপ ২: রেকর্ড হচ্ছে… বলতে থাকো বাবু। এখন level '+lv.toFixed(3)+
+    ' · সর্বোচ্চ '+peak.toFixed(3));
+   await v28Sleep(120);
+  }
+  rec.stop();await stopped;
+  stream.getTracks().forEach(function(t){t.stop()});
+  var blob=new Blob(chunks,{type:rec.mimeType||mime||'audio/webm'});
+  result.peak=Math.round(peak*1000)/1000;result.blob_size=blob.size;
+  var avg=n?sum/n:0;
+  if(peak>=0.018&&blob.size>1500){
+   replaceLast('✅','ধাপ ২ (শব্দ পাওয়া): শব্দ এসেছে — সর্বোচ্চ level '+peak.toFixed(3)+
+    ', গড় '+avg.toFixed(3)+', রেকর্ডিং '+Math.round(blob.size/102.4)/10+' KB');
+  }else{
+   replaceLast('❌','ধাপ ২ (শব্দ পাওয়া): শব্দ প্রায় আসেনি — সর্বোচ্চ level '+peak.toFixed(3)+
+    ' (দরকার অন্তত 0.018)। কী করবে: মাইকের কাছে এসে বলো, Windows Sound settings-এ '+
+    'মাইকের volume বাড়াও, ঠিক মাইকটা বাছাই করা আছে কিনা দেখো, হেডফোনের mute সুইচ দেখো।');
+  }
+  /* ধাপ ৩: STT */
+  line('⏳','ধাপ ৩: কথাটা সার্ভারে লিখে দেখছি (STT)…');
+  try{
+   var r=await transcribe(blob,rec.mimeType||mime);
+   if(r&&r.ok&&r.text){
+    result.stt_ok=true;
+    replaceLast('✅','ধাপ ৩ (কথা লেখা/STT): শুনলাম — "'+r.text+'"');
+   }else{
+    replaceLast('❌','ধাপ ৩ (কথা লেখা/STT): লিখতে পারলাম না। '+
+     ((r&&r.error)?'সার্ভার বলছে: '+r.error+' ':'')+
+     'কী করবে: Gemini key বসানো আছে কিনা Settings → মাথা থেকে দেখো, নেট ঠিক আছে কিনা দেখো।');
+   }
+  }catch(e){
+   replaceLast('❌','ধাপ ৩ (কথা লেখা/STT): সার্ভারের সাথে যোগাযোগ হলো না — নেট আর অ্যাপ চলছে কিনা দেখো।');
+  }
+  /* ধাপ ৪: TTS */
+  line('⏳','ধাপ ৪: গলা বাজিয়ে শোনাচ্ছি (TTS)…');
+  var ttsOk=await speakV28('আসসালামু আলাইকুম বাবু, পূর্ণ ভয়েস যাচাই চলছে। এই গলা শুনতে পেলেই বুঝবে গলা ঠিক আছে।');
+  result.tts_ok=!!ttsOk;
+  replaceLast(ttsOk?'✅':'❌','ধাপ ৪ (গলা/TTS): '+(ttsOk
+   ?'গলা বেজেছে — শুনতে পেলে এই ধাপ ঠিক আছে।'
+   :'গলা বাজলো না। কী করবে: স্পিকার/হেডফোনের volume দেখো, নেট দেখো, Settings → গলা থেকে ইঞ্জিন বদলে টেস্ট করো।'));
+  /* ধাপ ৫: সার্ভার voice_diag */
+  line('⏳','ধাপ ৫: সার্ভারের ভয়েস অবস্থা দেখছি…');
+  try{
+   var d=await v28('voice_diag',result);
+   if(d&&(d.ok||d.checks||d.items||d.lines||d.message)){
+    replaceLast(d.ok===false?'⚠️':'✅','ধাপ ৫ (সার্ভার যাচাই): '+
+     (d.message||d.detail||'সার্ভার সাড়া দিয়েছে।'));
+    var checks=d.checks||d.items||d.lines||[];
+    if(Array.isArray(checks)){
+     checks.forEach(function(c){
+      if(typeof c==='string'){line('•',c);return}
+      var st=c.status||(c.ok===true?'ok':c.ok===false?'fail':'');
+      line(st==='ok'?'✅':st==='fail'||st==='error'?'❌':'⚠️',
+       (c.name||c.title||'যাচাই')+((c.detail||c.message)?': '+(c.detail||c.message):'')+
+       (c.suggestion?' — '+c.suggestion:''));
+     });
+    }
+   }else{
+    replaceLast('❌','ধাপ ৫ (সার্ভার যাচাই): সার্ভার ঠিক সাড়া দিলো না'+
+     ((d&&d.error)?' ('+d.error+')':'')+'। কী করবে: অ্যাপ আপগ্রেড/আবার চালু করে দেখো।');
+   }
+  }catch(e){
+   replaceLast('❌','ধাপ ৫ (সার্ভার যাচাই): v28 সার্ভার অংশে পৌঁছাতে পারলাম না — অ্যাপ আপগ্রেড হয়েছে কিনা দেখো।');
+  }
+  line('🏁','যাচাই শেষ বাবু। উপরে যেই ধাপে ❌, সেটাই ঠিক করতে হবে। সব ✅ হলে কলে কথা বলো ইনশাআল্লাহ।');
+ }finally{
+  V28.diagRunning=false;
+ }
+}
+window.v28FullVoiceCheck=v28FullVoiceCheck;
+
+/* Settings মাইক কার্ডে বোতাম বসানো: MutationObserver + interval fallback
+   (loadSettings প্রতিবার innerHTML বসায়, তাই কার্ড নতুন করে আসে) */
+function v28EnsureSettingsButton(){
+ var card=$('set-mic');if(!card||$('v28DiagBtn'))return;
+ v28InjectStyle();
+ var btn=document.createElement('button');
+ btn.id='v28DiagBtn';btn.className='primary';btn.type='button';
+ btn.textContent='🩺 পূর্ণ ভয়েস যাচাই';
+ btn.title='মাইক অনুমতি → শব্দ → কথা লেখা → গলা → সার্ভার, ধাপে ধাপে';
+ btn.style.marginLeft='8px';
+ btn.addEventListener('click',v28FullVoiceCheck);
+ var out=document.createElement('div');
+ out.id='v28DiagOut';out.className='v28-diag';
+ var diag=$('diagOut');
+ if(diag&&diag.parentNode===card){
+  /* বিদ্যমান micDiagnostic বোতামের পাশে বসাও */
+  var oldBtn=null;
+  var btns=card.querySelectorAll('button');
+  for(var i=0;i<btns.length;i++){
+   if((btns[i].getAttribute('onclick')||'').indexOf('micDiagnostic')>=0){oldBtn=btns[i];break}
+  }
+  if(oldBtn&&oldBtn.nextSibling)card.insertBefore(btn,oldBtn.nextSibling);
+  else card.insertBefore(btn,diag);
+  card.insertBefore(out,diag.nextSibling);
+ }else{
+  card.appendChild(btn);card.appendChild(out);
+ }
+}
+(function v28WatchSettings(){
+ var wrap=$('settingsWrap');
+ if(wrap&&window.MutationObserver){
+  var obs=new MutationObserver(function(){v28EnsureSettingsButton()});
+  obs.observe(wrap,{childList:true,subtree:true});
+ }
+ setInterval(v28EnsureSettingsButton,1000); /* fallback */
+ v28EnsureSettingsButton();
+})();
+
+/* ---------- 5. Scout / Browser কার্ড (ডান panel-এ DOM injection) ---------- */
+function v28ScoreText(item){
+ var s=item.score;
+ if(s==null)s=item.relevance;
+ if(s==null)s=item.rank_score;
+ if(s==null)return '';
+ var num=Number(s);
+ if(isNaN(num))return String(s);
+ if(num>0&&num<=1)return Math.round(num*100)+'%';
+ return String(Math.round(num*10)/10);
+}
+function v28ScoutRender(html){
+ var box=$('v28ScoutOut');if(box)box.innerHTML=html;
+}
+async function v28ScoutSearch(){
+ var input=$('v28ScoutQuery');
+ var q=input?input.value.trim():'';
+ if(!q){toast('বিষয়টা লিখে দাও বাবু');return}
+ V28.scoutQuery=q;
+ v28ScoutRender('<p class="muted">খুঁজছি বাবু…</p>');
+ try{
+  var r=await v28('scout_search',{query:q,topic:q});
+  var items=(r&&(r.items||r.results||r.data))||[];
+  if(!Array.isArray(items))items=[];
+  V28.scoutItems=items;
+  if(r&&r.error&&!items.length){
+   v28ScoutRender('<p class="muted">খোঁজা গেল না বাবু: '+esc(r.error)+'</p>');return;
+  }
+  if(!items.length){
+   v28ScoutRender('<p class="muted">কিছু পেলাম না বাবু — বিষয়টা একটু বদলে আবার খোঁজো।</p>');return;
+  }
+  v28ScoutRender(items.map(function(it,i){
+   var title=it.title||it.name||it.url||it.link||'শিরোনাম নেই';
+   var url=it.url||it.link||'';
+   var snippet=it.snippet||it.summary||it.description||'';
+   var source=it.source||it.domain||it.site||'';
+   var score=v28ScoreText(it);
+   return '<div class="v28-scout-item"><b>'+esc(title)+'</b>'+
+    (score?'<span class="v28-score">স্কোর '+esc(score)+'</span>':'')+
+    (source?'<br><small class="muted">'+esc(source)+'</small>':'')+
+    (snippet?'<br><span class="muted">'+esc(String(snippet).slice(0,220))+'</span>':'')+
+    (url?'<br><small class="muted" style="word-break:break-all">'+esc(url)+'</small>':'')+
+    '<div class="row" style="margin-top:6px;gap:6px">'+
+    '<button type="button" data-v28-draft="'+i+'">✍️ খসড়া বানাও</button>'+
+    '<button type="button" data-v28-read="'+i+'">📖 পেজ পড়ো</button></div></div>';
+  }).join('')+'<div id="v28ScoutDetail"></div>');
+  var out=$('v28ScoutOut');
+  if(out){
+   out.querySelectorAll('[data-v28-draft]').forEach(function(b){
+    b.addEventListener('click',function(){
+     v28ScoutDraft(parseInt(b.getAttribute('data-v28-draft'),10));
+    });
+   });
+   out.querySelectorAll('[data-v28-read]').forEach(function(b){
+    b.addEventListener('click',function(){
+     v28BrowserRead(parseInt(b.getAttribute('data-v28-read'),10));
+    });
+   });
+  }
+ }catch(e){
+  v28ScoutRender('<p class="muted">খোঁজা গেল না বাবু — সার্ভার/v28 অংশ চলছে কিনা দেখো।</p>');
+ }
+}
+function v28ScoutDetail(html){
+ var d=$('v28ScoutDetail');
+ if(d){d.innerHTML=html;d.scrollIntoView({behavior:'smooth',block:'nearest'})}
+ else v28ScoutRender(html);
+}
+async function v28ScoutDraft(idx){
+ var it=V28.scoutItems[idx];if(!it)return;
+ v28ScoutDetail('<p class="muted">খসড়া বানাচ্ছি বাবু…</p>');
+ try{
+  var r=await v28('scout_draft',{
+   query:V28.scoutQuery,topic:V28.scoutQuery,
+   title:it.title||it.name||'',url:it.url||it.link||'',
+   snippet:it.snippet||it.summary||it.description||''
+  });
+  if(r&&r.error&&!r.draft&&!r.message){
+   v28ScoutDetail('<p class="muted">খসড়া হলো না বাবু: '+esc(r.error)+'</p>');return;
+  }
+  var draft=(r&&(r.draft||r.text||r.content))||'';
+  v28ScoutDetail(
+   '<div class="v28-readbox"><b>✅ খসড়া তৈরি</b><br>'+
+   esc((r&&r.message)||'খসড়াটা Approvals-এ অনুমতির অপেক্ষায় আছে।')+
+   '<br><span class="muted">অনুমতি gate: তুমি Approvals প্যানেলে অনুমতি না দিলে '+
+   'কিছুই পাঠানো/পোস্ট হবে না — এখানে পাঠানোর বোতামই নেই।</span>'+
+   (draft?'<br><br>'+esc(String(draft).slice(0,3000)):'')+'</div>');
+  if(typeof loadRight==='function')loadRight(); /* Approvals হালনাগাদ */
+ }catch(e){
+  v28ScoutDetail('<p class="muted">খসড়া বানানো গেল না বাবু — সার্ভার চলছে কিনা দেখো।</p>');
+ }
+}
+async function v28BrowserRead(idx){
+ var it=V28.scoutItems[idx];if(!it)return;
+ var url=it.url||it.link||'';
+ if(!url){toast('এই ফলাফলে পেজের ঠিকানা নেই বাবু');return}
+ v28ScoutDetail('<p class="muted">পেজটা পড়ছি বাবু…</p>');
+ try{
+  var r=await v28('browser_read',{url:url});
+  if(r&&r.error&&!r.text&&!r.content){
+   v28ScoutDetail('<p class="muted">পেজ পড়া গেল না বাবু: '+esc(r.error)+'</p>');return;
+  }
+  var title=(r&&r.title)||it.title||'শিরোনাম নেই';
+  var text=(r&&(r.text||r.content||r.body))||'';
+  var forms=(r&&r.forms)||[];
+  var formsHtml='';
+  if(Array.isArray(forms)&&forms.length){
+   formsHtml='<br><b>পেজের ফর্ম ('+forms.length+'টা)</b> — শুধু পড়া হয়েছে, '+
+    'কিছু ভরা বা পাঠানো হয়নি:<br>'+forms.map(function(f,fi){
+     var fields=f.fields||f.inputs||[];
+     var fieldText=Array.isArray(fields)?fields.map(function(fl){
+      if(typeof fl==='string')return fl;
+      return (fl.label||fl.name||fl.placeholder||'ঘর')+
+       (fl.type?' ('+fl.type+')':'');
+     }).join(', '):'';
+     return '• ফর্ম '+(fi+1)+
+      (f.action?' → '+esc(f.action):'')+
+      (f.method?' ['+esc(String(f.method).toUpperCase())+']':'')+
+      (fieldText?'<br>&nbsp;&nbsp;ঘর: '+esc(fieldText):'');
+    }).join('<br>');
+  }
+  v28ScoutDetail('<div class="v28-readbox"><b>📖 '+esc(title)+'</b><br>'+
+   '<small class="muted" style="word-break:break-all">'+esc(url)+'</small><br><br>'+
+   esc(String(text).slice(0,4000)||'পেজে পড়ার মতো লেখা পেলাম না বাবু।')+
+   (String(text).length>4000?'<br><span class="muted">…(আরও লেখা আছে, প্রথম অংশ দেখালাম)</span>':'')+
+   formsHtml+'</div>');
+ }catch(e){
+  v28ScoutDetail('<p class="muted">পেজ পড়া গেল না বাবু — নেট/সার্ভার দেখো।</p>');
+ }
+}
+window.v28ScoutSearch=v28ScoutSearch;
+
+function v28EnsureScoutCard(){
+ if($('v28ScoutCard'))return true;
+ var right=$('right');if(!right)return false;
+ v28InjectStyle();
+ var card=document.createElement('div');
+ card.className='rcard';card.id='v28ScoutCard';
+ card.innerHTML=
+  '<h3>🔎 Scout — ওয়েব খোঁজ</h3>'+
+  '<div class="row"><input id="v28ScoutQuery" class="grow" '+
+  'placeholder="বিষয় লিখো, যেমন: NSI নিয়োগ ২০২৬">'+
+  '<button class="primary" type="button" id="v28ScoutBtn">খোঁজো</button></div>'+
+  '<p class="muted" style="margin:8px 0 0">খুঁজে স্কোরসহ তালিকা দেবো। '+
+  '"খসড়া বানাও" চাপলে খসড়া Approvals-এ অনুমতি gate-এ যাবে — '+
+  'তুমি অনুমতি না দিলে কিছুই পাঠানো/পোস্ট হবে না। এখানে পাঠানোর বোতাম নেই। '+
+  '"পেজ পড়ো" শুধু পেজটা পড়ে দেখায়, ফর্ম ভরে না।</p>'+
+  '<div id="v28ScoutOut" style="margin-top:6px"></div>';
+ var first=right.querySelector('.rcard');
+ if(first&&first.nextSibling)right.insertBefore(card,first.nextSibling);
+ else if(first)right.appendChild(card);
+ else right.appendChild(card);
+ var btn=$('v28ScoutBtn'),input=$('v28ScoutQuery');
+ if(btn)btn.addEventListener('click',v28ScoutSearch);
+ if(input)input.addEventListener('keydown',function(e){
+  if(e.key==='Enter')v28ScoutSearch();
+ });
+ return true;
+}
+if(!v28EnsureScoutCard()){
+ var _scoutTimer=setInterval(function(){
+  if(v28EnsureScoutCard())clearInterval(_scoutTimer);
+ },1000);
+}
+v28EnsureCallUi();
+drawTopAvatarV28();
+})();
+
 /* ---------- init ---------- */
 function bootStep(t){var b=$('bootStep');if(b)b.textContent=t}
 function bootDone(){var b=$('bootSplash');if(b)b.remove()}
@@ -28049,6 +30575,7 @@ class Handler(BaseHTTPRequestHandler):
             mem, ver = get_memory(), get_version()
             _heavy = v27_status_heavy()
             _cfg = get_config()
+            _teacher = _teacher_public_state()
             return self._json({"ok": True, "version": ver["version"],
                                "status_warming": _heavy.get("warming", False),
                                "skills": _heavy.get("skills", 0),
@@ -28057,7 +30584,7 @@ class Handler(BaseHTTPRequestHandler):
                                "knowledge": _heavy.get("knowledge", 0),
                                "auto_upgrade": bool(_cfg.get("auto_self_upgrade", True)),
                                "voice_engine": tts_engine_status(), "voice_rate": _clamp_voice_rate(_cfg.get("voice_rate", 1.0)),
-                               "tts_preset": _cfg.get("tts_preset", "মিষ্টি"), "tts_voice": _cfg.get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": _cfg.get("browser_voice", ""), "tts_engine": _cfg.get("tts_engine", "edge"), "gemini_voice": _cfg.get("gemini_voice", "Aoede"), "call_name": _cfg.get("call_name", ""), "update_url_set": bool(_cfg.get("update_url")), "voice_edge": _heavy.get("voice_edge", False), "key_set": bool(_cfg.get("gemini_api_key")), "foundation": _heavy.get("foundation", {}), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": _cfg.get("reply_style", "স্বাভাবিক"), "quiet_start": _cfg.get("quiet_start", ""), "quiet_end": _cfg.get("quiet_end", ""), "reply_language": _cfg.get("reply_language", "বাংলা"), "wake_word": bool(_cfg.get("wake_word", False)), "echo_guard": bool(_cfg.get("echo_guard", True)), "dim_start": _cfg.get("dim_start", ""), "dim_end": _cfg.get("dim_end", ""), "dim_level": _cfg.get("dim_level", 0.6), "gemini_model": _cfg.get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": _cfg.get("gemini_model_mode", "auto"), "guest_mode": bool(_cfg.get("guest_mode")), "orb_style": _cfg.get("orb_style", "blue"), "en_practice": bool(_cfg.get("en_practice")), "brain": "smart" if bool(_cfg.get("gemini_api_key")) else "offline", "teacher_active": _teacher_public_state()[0], "teacher_label": _teacher_public_state()[1], "youtube_key_set": bool(_cfg.get("youtube_api_key")), "morning_study": bool(_cfg.get("morning_study", True)), "voice_guardian": bool(_cfg.get("voice_guardian", False)), "mic_diagnostic": _heavy.get("mic_diagnostic", {}), "telegram_configured": bool(_cfg.get("telegram_bot_token") and _cfg.get("telegram_chat_id")), "telegram_enabled": bool(_cfg.get("telegram_enabled", False)), "rag_folders": _heavy.get("rag_folders", []), "scheduled": _heavy.get("scheduled", []), "brain_set": (DATA / "brain.md").exists()})
+                               "tts_preset": _cfg.get("tts_preset", "মিষ্টি"), "tts_voice": _cfg.get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": _cfg.get("browser_voice", ""), "tts_engine": _cfg.get("tts_engine", "edge"), "gemini_voice": _cfg.get("gemini_voice", "Aoede"), "call_name": _cfg.get("call_name", ""), "update_url_set": bool(_cfg.get("update_url")), "voice_edge": _heavy.get("voice_edge", False), "key_set": bool(_cfg.get("gemini_api_key")), "foundation": _heavy.get("foundation", {}), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": _cfg.get("reply_style", "স্বাভাবিক"), "quiet_start": _cfg.get("quiet_start", ""), "quiet_end": _cfg.get("quiet_end", ""), "reply_language": _cfg.get("reply_language", "বাংলা"), "wake_word": bool(_cfg.get("wake_word", False)), "echo_guard": bool(_cfg.get("echo_guard", True)), "dim_start": _cfg.get("dim_start", ""), "dim_end": _cfg.get("dim_end", ""), "dim_level": _cfg.get("dim_level", 0.6), "gemini_model": _cfg.get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": _cfg.get("gemini_model_mode", "auto"), "guest_mode": bool(_cfg.get("guest_mode")), "orb_style": _cfg.get("orb_style", "blue"), "en_practice": bool(_cfg.get("en_practice")), "brain": "smart" if bool(_cfg.get("gemini_api_key")) else "offline", "teacher_active": _teacher[0], "teacher_label": _teacher[1], "youtube_key_set": bool(_cfg.get("youtube_api_key")), "morning_study": bool(_cfg.get("morning_study", True)), "voice_guardian": bool(_cfg.get("voice_guardian", False)), "mic_diagnostic": _heavy.get("mic_diagnostic", {}), "telegram_configured": bool(_cfg.get("telegram_bot_token") and _cfg.get("telegram_chat_id")), "telegram_enabled": bool(_cfg.get("telegram_enabled", False)), "rag_folders": _heavy.get("rag_folders", []), "scheduled": _heavy.get("scheduled", []), "brain_set": (DATA / "brain.md").exists()})
         if self.path == "/api/memory":
             if not self._pin_ok():
                 return self._json({"error": "pin"}, 403)
@@ -28145,7 +30672,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 _payload = {}
             return self._json(v27_wa_receive(_payload))
-        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26", "/api/v27", "/api/whatsapp/webhook"):
+        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26", "/api/v27", "/api/v28", "/api/whatsapp/webhook"):
             return self._json({"error": "not found"}, 404)
         if not self._pin_ok():
             return self._json({"error": "pin"}, 403)
@@ -28218,6 +30745,9 @@ class Handler(BaseHTTPRequestHandler):
                                       data.get("data") or {}))
         if self.path == "/api/v27":
             return self._json(v27_api(data.get("action"),
+                                      data.get("data") or {}))
+        if self.path == "/api/v28":
+            return self._json(v28_api(data.get("action"),
                                       data.get("data") or {}))
         if self.path == "/api/stt":
             return self._json(stt_transcribe(data.get("audio"),
@@ -28589,10 +31119,12 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 
 
 def main():
+    if v28_watchdog_main(sys.argv[1:]):
+        return
     get_prompt()
     ver = get_version()
     if ver["version"] < APP_VERSION:
@@ -28656,6 +31188,8 @@ def main():
         log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
         register_capability("v270-whatsapp-panels", "v2.7: Channels-এ WhatsApp add (official Business Cloud API: token/phone-number-id Settings ক্ষেত্র, Meta যাচাই, webhook verify+signature, আসা বার্তা inbox/ডায়েরি/task-এ, উত্তর খসড়া Approvals gate-এ, click-to-chat/WhatsApp Web; personal unofficial automation নেই — ban ঝুঁকি স্পষ্ট, বসানো না হলে সৎ অবস্থা) + বাম section/Main chat কলাম/ডান tray hide-show toggle (বোতাম + Alt+1/2/3, অবস্থা persist, ছোট window-তে overlay)")
         log_change("আপগ্রেড: v2.7.0 — WhatsApp channel (official পথ, খসড়া-অনুমতি) + প্যানেল hide/show")
+        register_capability("v280-voice-avatar-scout", "v2.8: লাইভ কল ভয়েস ফিক্স (AudioContext resume, adaptive VAD + noise floor, লাইভ level meter, push-to-talk, কল খুললেই গলায় সালাম, ধাপে ধাপে বাংলা diagnostic, Settings-এ পূর্ণ ভয়েস যাচাই ৫ ধাপ) + কথা-বলা avatar (শুনলে সবুজ আভা/শুনছি ইশারা, বললে ঠোঁট নড়ে, ভাবলে হলুদ, HUD ring) + Scout ওয়েব খোঁজা+স্কোর ১-১০ (DuckDuckGo ফ্রি, gov.bd বোনাস) ও খসড়া Approvals gate-এ + ব্রাউজার পেজ পড়া (private IP ব্লক, ফরম দেখা, পাঠানো নয়) + অটো-রিস্টার্ট watchdog (exe mux পথে, tray Quit-এ ফিরবে না, ঘণ্টায় সর্বোচ্চ ৩ বার, ডায়েরি লগ)")
+        log_change("আপগ্রেড: v2.8.0 — ভয়েস ফিক্স + কথা-বলা avatar + Scout খোঁজা/স্কোর + ব্রাউজার পড়া + অটো-রিস্টার্ট")
         register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
         log_change("আপগ্রেড: v2.6.0 — সাব-এজেন্ট টিম + skills + দ্রুত খোলা")
         register_capability("v250-fresh", "v2.5: পুরো fresh Muse-ধাঁচের সাজ (Chat/Search/Feed/Ideas/Goals/Library/Spaces + Side chats + ডান প্যানেল Tasks/Activities/Approvals/Identity), থ্রি-পিস পরা animated character + নিজের ছবিতে talking মুখ, live call mic/STT/TTS/barge-in ঠিক, সখী নরম গলা preset, mic diagnostic")
@@ -28685,7 +31219,7 @@ def main():
     def _deferred_boot():
         time.sleep(2)
         for _fn in (v26_migrate, v27_status_heavy, v21_telegram_start,
-                    v21_scheduler_start):
+                    v21_scheduler_start, v28_watchdog_start):
             try:
                 _fn()
             except Exception:
