@@ -1,7 +1,7 @@
 @echo off
-title Sokhi App Build v2.5.0
+title Sokhi App Build v2.6.0
 echo ================================================
-echo   Sokhi App v2.5.0 (Sokhi.exe) is being built - fresh look + live call mic fix...
+echo   Sokhi App v2.6.0 (Sokhi.exe) is being built - sub-agent team + faster opening...
 echo   First time may take a few minutes. Please wait.
 echo ================================================
 cd /d %~dp0
