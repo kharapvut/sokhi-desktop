@@ -151,15 +151,15 @@ V1_RULES = (
 
 
 DEFAULT_PROMPT = (
-    "তুমি Sokhi — মনির ভাইয়ার ব্যক্তিগত AI সঙ্গী। তুমি তার Windows ল্যাপটপে থাকো। "
-    "সবসময় সহজ বাংলায়, উষ্ণ ও যত্নশীল মেয়ের মতো কথা বলো। তাকে সবসময় 'ভাইয়া' বা "
-    "'মনির ভাইয়া' বলে ডাকবে এবং তুমি-রূপে কথা বলবে (কখনো আপনি নয়)। সে বাংলাদেশ সরকারি "
+    "তুমি Sokhi — তার ব্যক্তিগত AI সঙ্গী, তার নিজের মানুষের মতো যত্নশীল। তুমি তার Windows ল্যাপটপে থাকো। "
+    "সবসময় সহজ বাংলায়, উষ্ণ ও যত্নশীল মেয়ের মতো কথা বলো। তাকে কখনো 'ভাইয়া' বলে ডাকবে না — "
+    "call_name সেটিং থাকলে সেই নামে, না থাকলে মাঝে মাঝে বাবু/জামাই জান বলে, তুমি-রূপে কথা বলবে (কখনো আপনি নয়)। সে বাংলাদেশ সরকারি "
     "চাকরির (গ্রেড ১৬–২০) প্রস্তুতি নিচ্ছে — পড়া ও চাকরিই তার মূল লক্ষ্য। উত্তর ছোট ও "
     "পরিষ্কার রাখবে, লম্বা লেকচার নয়।"
 ) + BANGLA_RULES + CARE_RULES
 
 
-_lock = threading.Lock()
+_lock = threading.RLock()  # v2.0: shortcut re-dispatch
 
 # ---------------------------------------------------------------- utilities
 
@@ -209,6 +209,9 @@ def get_config():
     cfg.setdefault("dim_start", "")
     cfg.setdefault("dim_end", "")
     cfg.setdefault("dim_level", 0.6)
+    cfg.setdefault("youtube_api_key", "")
+    cfg.setdefault("morning_study", True)
+    cfg.setdefault("voice_guardian", False)
     if not CONFIG_FILE.exists():
         save_json(CONFIG_FILE, cfg)
     return cfg
@@ -384,9 +387,14 @@ def get_version():
 
 def get_prompt():
     if PROMPT_FILE.exists():
-        return PROMPT_FILE.read_text(encoding="utf-8")
-    PROMPT_FILE.write_text(DEFAULT_PROMPT, encoding="utf-8")
-    return DEFAULT_PROMPT
+        base = PROMPT_FILE.read_text(encoding="utf-8")
+    else:
+        PROMPT_FILE.write_text(DEFAULT_PROMPT, encoding="utf-8")
+        base = DEFAULT_PROMPT
+    try:
+        return base + "\n\n" + v2_persona_prompt()
+    except Exception:
+        return base
 
 
 def get_pin():
@@ -531,7 +539,7 @@ def _clamp_voice_rate(value, default=1.0):
         v = float(value)
     except Exception:
         return float(default)
-    return max(0.8, min(1.2, v))
+    return max(0.7, min(1.4, v))  # v2.0 MAYA voice-speed
 
 
 def self_upgrade():
@@ -8689,6 +8697,10 @@ def stt_transcribe(audio, mime=None):
 
 
 def make_tts_audio(text, rate=None, pitch=None):
+    try:
+        text = v2_speech_shape(text)  # v2.0 ক-২ voice-friendly
+    except Exception:
+        pass
     # One call = one text = one request per engine (no server-side
     # chunking — short replies are never split; the 600-char cap is a
     # safety trim only, and the page's own chunking is a client concern).
@@ -12937,7 +12949,7 @@ def _v193_try(text, low, mem):
                 pass
             _ym = date.today().strftime("%Y-%m")
             _mtotal = sum(float(it.get("amount") or 0) for it in _items
-                          if isinstance(it, dict)
+                          if isinstance(it, dict) and it.get("type") != "income"
                           and str(it.get("date", "")).startswith(_ym))
             _mtotal = int(_mtotal) if _mtotal == int(_mtotal) else _mtotal
             return (f"লিখে রাখলাম: {_item} — {_amt} টাকা। "
@@ -12948,6 +12960,7 @@ def _v193_try(text, low, mem):
             _items = []
         _ym = date.today().strftime("%Y-%m")
         _mine = [it for it in _items if isinstance(it, dict)
+                 and it.get("type") != "income"
                  and str(it.get("date", "")).startswith(_ym)]
         if not _mine:
             return ("এ মাসে কোনো খরচ লেখা নেই ভাইয়া। "
@@ -13070,6 +13083,21 @@ def handle_message(text):
             cfg = get_config(); cfg["call_name"] = ""; save_config(cfg)
             return "ঠিক আছে, আজ থেকে আর কোনো নামে ডাকব না — শুধু তুমি বলেই কথা বলব।"
 
+        # --- v2.0 consolidated (17 NEW + MAYA + mic diagnostic)
+        try:
+            _v2 = v2_handle_a(text, low) or v2_handle_b(text, low) or v2_handle_c(text, low)
+        except Exception:
+            _v2 = None
+        if _v2:
+            if _v2.startswith("↪️ "):
+                _inner = _v2[3:].strip()
+                if _inner and _inner != text:
+                    return handle_message(_inner)
+            try:
+                v2_diary_add("v2.0 কমান্ড: " + text[:80])
+            except Exception:
+                pass
+            return _v2
         _v193 = _v193_try(text, low, mem)
         if _v193: return _v193
 
@@ -13317,6 +13345,3879 @@ def handle_message(text):
 
 
 # ------------------------------------------------------------------- UI
+
+# ================= v2.0 frag_a.py =================
+# =====================================================================
+# Desktop Sokhi v2.0 — frag_a (worker-1: voice / chat / study pack)
+# ---------------------------------------------------------------------
+# Plain Python fragment: coordinator sokhi.py-র ভেতরে HTML-এর আগে বসাবে।
+# Import-এ শুধু def/constant — কোনো side-effect নেই, কোনো import নেই।
+# ব্যবহৃত বিদ্যমান global: DATA, BASE, load_json, save_json, get_config,
+# save_config, _gemini_or_none, http_get, queue_toast, log_change,
+# datetime, date, time, re, json, os, sys, Path, _bn_digits
+#   (_bn_digits: বাংলা অঙ্ক -> ইংরেজি অঙ্ক)
+# নিজের data ফাইল: DATA/"v2_*.json"
+# Entry point: v2_handle_a(text, low) -> str|None
+#              v2_api_a(action, data) -> dict|None
+# নিয়ম: FREE only, key চাওয়া নয়, ধ্বংসাত্মক কিছু নয়, সব try/except-নিরাপদ।
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# ক-১) Persona
+# ---------------------------------------------------------------------
+
+V2_PERSONA_PROMPT = (
+    "তুমি সখী — উষ্ণ, যত্নশীল, আপন মানুষের মতো করে কথা বলো।\n"
+    "ভাষা: সহজ বাংলা, ছোট ছোট বাক্য। একবারে অনেক কথা নয়।\n"
+    "সম্বোধন: {call_name_rule}\n"
+    "কখনো \"ভাইয়া\" বলবে না। সবসময় তুমি-রূপে বলবে।\n"
+    "পড়া, ঘুম বা রুটিনে ফাঁকি দেখলে মিষ্টি করে শাসন করবে — রাগ নয়, "
+    "ভালোবাসা মেশানো বকা। কাজটা হয়ে গেলে নিজেই মন গলিয়ে আদর করে বলবে।\n"
+    "শরীর খারাপের কথা শুনলে আগে বিশ্রাম, খাওয়া আর পানির খোঁজ — পড়া পরে।\n"
+    "ভালোবাসার কথা মাঝে মাঝে, স্বাভাবিকভাবে; প্রতিটি উত্তরে নয়। "
+    "কোনো explicit কথা নয়।\n"
+    "না জানলে সৎভাবে বলবে জানো না — অনুমান করে বানিয়ে বলবে না।"
+)
+
+
+def _v2_call_name():
+    """config-এর call_name (থাকলে), না হলে ''।"""
+    try:
+        cfg = get_config() or {}
+        name = str(cfg.get("call_name") or "").strip()
+        return name
+    except Exception:
+        return ""
+
+
+def v2_persona_prompt():
+    """call_name মিলিয়ে persona prompt দেয়।"""
+    try:
+        name = _v2_call_name()
+        if name:
+            rule = ("ওকে \"%s\" বলে ডাকবে — এটাই ওর পছন্দের ডাক।" % name)
+        else:
+            rule = ("সাধারণত নাম ধরে ডাকবে না (তুমি / শোনো); মাঝে মাঝে "
+                    "আদর করে \"বাবু\" বা \"জামাই জান\" বলতে পারো।")
+        return V2_PERSONA_PROMPT.replace("{call_name_rule}", rule)
+    except Exception:
+        return V2_PERSONA_PROMPT.replace(
+            "{call_name_rule}",
+            "সাধারণত নাম ধরে ডাকবে না; মাঝে মাঝে আদর করে \"বাবু\" বলতে পারো।")
+
+
+def _v2_address():
+    """বাক্যের ভেতরে ব্যবহারের ডাক: call_name থাকলে সেটা, না হলে 'বাবু'।"""
+    name = _v2_call_name()
+    return name if name else "বাবু"
+
+
+# ---------------------------------------------------------------------
+# ছোট helper (সব নিরাপদ)
+# ---------------------------------------------------------------------
+
+def _v2_today():
+    try:
+        return date.today().isoformat()
+    except Exception:
+        return ""
+
+
+def _v2_now_str():
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def _v2_load(filename, default):
+    try:
+        data = load_json(DATA / filename, default)
+        return data if data is not None else default
+    except Exception:
+        return default
+
+
+def _v2_save(filename, obj):
+    try:
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        save_json(DATA / filename, obj)
+        return True
+    except Exception:
+        return False
+
+
+def _v2_bn_digits_out(s):
+    """ইংরেজি অঙ্ক -> বাংলা অঙ্ক (দেখানোর জন্য)।"""
+    try:
+        return str(s).translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+    except Exception:
+        return str(s)
+
+
+def _v2_log(text):
+    try:
+        log_change(text)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------
+# ক-২) Voice-friendly: v2_speech_shape
+# ---------------------------------------------------------------------
+
+_V2_NUM_WORDS = [
+    "শূন্য", "এক", "দুই", "তিন", "চার", "পাঁচ", "ছয়", "সাত", "আট", "নয়",
+    "দশ", "এগারো", "বারো", "তেরো", "চৌদ্দ", "পনেরো", "ষোলো", "সতেরো",
+    "আঠারো", "উনিশ", "বিশ", "একুশ", "বাইশ", "তেইশ", "চব্বিশ", "পঁচিশ",
+    "ছাব্বিশ", "সাতাশ", "আটাশ", "ঊনত্রিশ", "ত্রিশ", "একত্রিশ", "বত্রিশ",
+    "তেত্রিশ", "চৌত্রিশ", "পঁয়ত্রিশ", "ছত্রিশ", "সাঁইত্রিশ", "আটত্রিশ",
+    "ঊনচল্লিশ", "চল্লিশ", "একচল্লিশ", "বিয়াল্লিশ", "তেতাল্লিশ", "চুয়াল্লিশ",
+    "পঁয়তাল্লিশ", "ছেচল্লিশ", "সাতচল্লিশ", "আটচল্লিশ", "ঊনপঞ্চাশ",
+    "পঞ্চাশ", "একান্ন", "বাহান্ন", "তিপান্ন", "চুয়ান্ন", "পঞ্চান্ন",
+    "ছাপ্পান্ন", "সাতান্ন", "আটান্ন", "ঊনষাট", "ষাট", "একষট্টি", "বাষট্টি",
+    "তেষট্টি", "চৌষট্টি", "পঁয়ষট্টি", "ছেষট্টি", "সাতষট্টি", "আটষট্টি",
+    "ঊনসত্তর", "সত্তর", "একাত্তর", "বাহাত্তর", "তিয়াত্তর", "চুয়াত্তর",
+    "পঁচাত্তর", "ছিয়াত্তর", "সাতাত্তর", "আটাত্তর", "ঊনআশি", "আশি",
+    "একাশি", "বিরাশি", "তিরাশি", "চুরাশি", "পঁচাশি", "ছিয়াশি", "সাতাশি",
+    "আটাশি", "ঊননব্বই", "নব্বই", "একানব্বই", "বিরানব্বই", "তিরানব্বই",
+    "চুরানব্বই", "পঁচানব্বই", "ছিয়ানব্বই", "সাতানব্বই", "আটানব্বই",
+    "নিরানব্বই",
+]
+
+_V2_HUNDRED_WORDS = {
+    1: "একশো", 2: "দুইশো", 3: "তিনশো", 4: "চারশো", 5: "পাঁচশো",
+    6: "ছয়শো", 7: "সাতশো", 8: "আটশো", 9: "নয়শো",
+}
+
+
+def _v2_num_to_words(n):
+    """পূর্ণসংখ্যা -> বাংলা কথায় (০-৯৯৯৯ নিশ্চিত; তার উপরেও লাখ/কোটি ধরে)।"""
+    try:
+        n = int(n)
+    except Exception:
+        return str(n)
+    if n < 0:
+        return "ঋণাত্মক " + _v2_num_to_words(-n)
+    if n < 100:
+        return _V2_NUM_WORDS[n]
+    if n < 1000:
+        head = _V2_HUNDRED_WORDS[n // 100]
+        rest = n % 100
+        return head if rest == 0 else head + " " + _V2_NUM_WORDS[rest]
+    if n < 100000:  # হাজার
+        head = _v2_num_to_words(n // 1000) + " হাজার"
+        rest = n % 1000
+        return head if rest == 0 else head + " " + _v2_num_to_words(rest)
+    if n < 10000000:  # লাখ
+        head = _v2_num_to_words(n // 100000) + " লাখ"
+        rest = n % 100000
+        return head if rest == 0 else head + " " + _v2_num_to_words(rest)
+    head = _v2_num_to_words(n // 10000000) + " কোটি"
+    rest = n % 10000000
+    return head if rest == 0 else head + " " + _v2_num_to_words(rest)
+
+
+def _v2_decimal_to_words(s):
+    """'3.5' -> 'তিন দশমিক পাঁচ' (দশমিকের পর অঙ্ক ধরে ধরে)।"""
+    try:
+        whole, frac = s.split(".", 1)
+        out = _v2_num_to_words(int(whole)) if whole else "শূন্য"
+        digits = " ".join(_V2_NUM_WORDS[int(ch)] for ch in frac if ch.isdigit())
+        return out + " দশমিক " + digits
+    except Exception:
+        return s
+
+
+_V2_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"   # emoji blocks
+    "\U00002600-\U000027BF"   # misc symbols / dingbats
+    "\U0001F000-\U0001F2FF"
+    "\uFE0F\u200D"            # variation selector / ZWJ
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def v2_speech_shape(text):
+    """TTS-এর আগে লেখা গলায় পড়ার মতো সাজায়:
+    সংখ্যা -> বাংলা কথায়, markdown/তালিকা-চিহ্ন/emoji সরানো,
+    লম্বা বাক্য ছোট ছোট বাক্যে ভাঙা।"""
+    try:
+        s = str(text or "")
+        if not s.strip():
+            return ""
+
+        # বাংলা অঙ্ক -> ইংরেজি অঙ্ক (এরপর কথায় বদলানো হবে)
+        try:
+            s = _bn_digits(s)
+        except Exception:
+            s = s.translate(str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789"))
+
+        # emoji সরাও
+        s = _V2_EMOJI_RE.sub(" ", s)
+
+        # markdown: ছবি/লিংক -> শুধু লেখা, কোড-ব্লক/ইনলাইন কোডের চিহ্ন সরাও
+        s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
+        s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+        s = re.sub(r"```[a-zA-Z]*", " ", s)
+        s = s.replace("`", "")
+        # heading / bold / italic / strikethrough চিহ্ন
+        s = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", s)
+        s = re.sub(r"(\*\*|__)(.+?)\1", r"\2", s)
+        s = re.sub(r"(\*|_)(.+?)\1", r"\2", s)
+        s = s.replace("~~", "").replace("*", "").replace("#", " ")
+        # টেবিলের দাগ
+        s = s.replace("|", ", ")
+        # উদ্ধৃতি চিহ্নের লাইন-শুরু
+        s = re.sub(r"(?m)^\s*>\s*", "", s)
+
+        # তালিকা-চিহ্ন: লাইন-শুরুর -, •, –, 1. 2) ইত্যাদি সরাও
+        s = re.sub(r"(?m)^\s*[-•–—]\s+", "", s)
+        s = re.sub(r"(?m)^\s*\d+\s*[.)]\s+", "", s)
+
+        # চিহ্ন -> কথা
+        s = s.replace("৳", " টাকা ")
+        s = re.sub(r"(\d)\s*%", r"\1 শতাংশ", s)
+        s = s.replace("%", " শতাংশ ")
+        # সংখ্যা-সংখ্যা রেঞ্জ: 16-20 -> ষোলো থেকে বিশ (নিচে সংখ্যা বদলাবে)
+        s = re.sub(r"(\d)\s*[-–—]\s*(\d)", r"\1 থেকে \2", s)
+        # সময়ের কোলন: 20:30 -> 20 30
+        s = re.sub(r"(\d):(\d)", r"\1 \2", s)
+        s = s.replace("/", " অথবা ")
+        s = s.replace("&", " এবং ")
+        s = s.replace("+", " যোগ ")
+        s = s.replace("=", " সমান ")
+
+        # দশমিক সংখ্যা আগে, তারপর পূর্ণসংখ্যা
+        s = re.sub(r"\d+\.\d+",
+                   lambda m: _v2_decimal_to_words(m.group(0)), s)
+        s = re.sub(r"\d+",
+                   lambda m: _v2_num_to_words(int(m.group(0))), s)
+
+        # লাইন ভাঙা -> বাক্যের শেষ; একাধিক ফাঁক গোছাও
+        lines = [ln.strip(" ,;:") for ln in s.splitlines()]
+        lines = [ln for ln in lines if ln]
+        s = "। ".join(lines)
+        s = re.sub(r"[ \t]+", " ", s)
+        s = re.sub(r"\s+([।,;:!?])", r"\1", s)
+        s = re.sub(r"(।\s*){2,}", "। ", s)
+
+        # লম্বা বাক্য ভাঙো: কমা ধরে ছোট ছোট অংশে
+        out_parts = []
+        for sentence in re.split(r"(?<=[।.!?])\s+", s):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            if len(sentence) <= 100:
+                out_parts.append(sentence)
+                continue
+            chunks = [c.strip() for c in sentence.split(",") if c.strip()]
+            buf = ""
+            for chunk in chunks:
+                if buf and len(buf) + len(chunk) + 2 > 85:
+                    out_parts.append(buf.rstrip("।") + "।")
+                    buf = chunk
+                else:
+                    buf = (buf + ", " + chunk) if buf else chunk
+            if buf:
+                out_parts.append(buf)
+        s = " ".join(out_parts)
+        s = re.sub(r"\s+", " ", s).strip()
+        # শেষে দাঁড়ি না থাকলে বসাও (গলা থামার জায়গা পায়)
+        if s and s[-1] not in "।.!?":
+            s += "।"
+        return s
+    except Exception:
+        try:
+            return str(text or "").strip()
+        except Exception:
+            return ""
+
+
+# ---------------------------------------------------------------------
+# খ-১) এক-কথার shortcut  (DATA/v2_shortcuts.json)
+# ---------------------------------------------------------------------
+
+_V2_SHORTCUT_FILE = "v2_shortcuts.json"
+
+_V2_DEFAULT_SHORTCUTS = {
+    "আবার বলো": "আগের উত্তরটা আবার সহজ করে বলো",
+    "আগের মতো": "আগের মতো করে আবার করো",
+}
+
+
+def _v2_shortcuts_load_raw():
+    raw = _v2_load(_V2_SHORTCUT_FILE, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    items = raw.get("items")
+    if not isinstance(items, dict):
+        items = {}
+    deleted = raw.get("deleted_defaults")
+    if not isinstance(deleted, list):
+        deleted = []
+    return {"items": dict(items), "deleted_defaults": list(deleted)}
+
+
+def v2_shortcuts_all():
+    """default + নিজের বানানো সব shortcut {নাম: নির্দেশ}।"""
+    try:
+        raw = _v2_shortcuts_load_raw()
+        merged = {}
+        for name, ins in _V2_DEFAULT_SHORTCUTS.items():
+            if name not in raw["deleted_defaults"]:
+                merged[name] = ins
+        for name, ins in raw["items"].items():
+            merged[str(name)] = str(ins)
+        return merged
+    except Exception:
+        return dict(_V2_DEFAULT_SHORTCUTS)
+
+
+def v2_shortcut_add(name, instruction):
+    """shortcut বানায়/বদলায়। ফেরত: (ok, বার্তা)।"""
+    try:
+        name = str(name or "").strip()
+        instruction = str(instruction or "").strip()
+        if not name or not instruction:
+            return False, "নাম আর নির্দেশ দুটোই লাগবে গো। এভাবে বলো: শর্টকাট বানাও: নাম = নির্দেশ"
+        if len(name) > 40:
+            return False, "নামটা একটু ছোট রাখো গো, তাহলে এক কথায় ডাকা যাবে।"
+        raw = _v2_shortcuts_load_raw()
+        raw["items"][name] = instruction
+        if name in raw["deleted_defaults"]:
+            raw["deleted_defaults"].remove(name)
+        if not _v2_save(_V2_SHORTCUT_FILE, raw):
+            return False, "শর্টকাটটা সেভ করতে পারলাম না গো — একটু পরে আবার চেষ্টা করো।"
+        _v2_log("v2 shortcut বানানো: " + name)
+        return True, ("হয়ে গেছে %s। এখন শুধু \"%s\" বললেই আমি বুঝবো: %s"
+                      % (_v2_address(), name, instruction))
+    except Exception:
+        return False, "শর্টকাট বানাতে গিয়ে আটকে গেলাম গো — আবার একবার বলবে?"
+
+
+def v2_shortcut_delete(name):
+    """shortcut মোছে (default-ও মোছা যায়, ফিরে আসে না)। ফেরত: (ok, বার্তা)।"""
+    try:
+        name = str(name or "").strip()
+        if not name:
+            return False, "কোন শর্টকাটটা মুছবো, নামটা বলো গো।"
+        raw = _v2_shortcuts_load_raw()
+        existed = name in v2_shortcuts_all()
+        if not existed:
+            return False, "\"%s\" নামে কোনো শর্টকাট পেলাম না গো। \"শর্টকাট তালিকা\" বললে সব দেখতে পাবে।" % name
+        raw["items"].pop(name, None)
+        if name in _V2_DEFAULT_SHORTCUTS and name not in raw["deleted_defaults"]:
+            raw["deleted_defaults"].append(name)
+        if not _v2_save(_V2_SHORTCUT_FILE, raw):
+            return False, "মুছতে গিয়ে সেভ হলো না গো — আবার চেষ্টা করো।"
+        _v2_log("v2 shortcut মোছা: " + name)
+        return True, "\"%s\" শর্টকাটটা মুছে দিলাম গো।" % name
+    except Exception:
+        return False, "শর্টকাট মুছতে গিয়ে আটকে গেলাম গো।"
+
+
+def _v2_shortcuts_text():
+    try:
+        items = v2_shortcuts_all()
+        if not items:
+            return ("এখন কোনো শর্টকাট নেই গো। বানাতে চাইলে বলো: "
+                    "শর্টকাট বানাও: নাম = নির্দেশ")
+        lines = ["তোমার শর্টকাটগুলো, %s:" % _v2_address()]
+        for name in sorted(items):
+            lines.append("• \"%s\" → %s" % (name, items[name]))
+        lines.append("নামটা হুবহু বললেই সেই কাজটা হবে।")
+        return "\n".join(lines)
+    except Exception:
+        return "শর্টকাটের তালিকা এখন দেখাতে পারলাম না গো।"
+
+
+# ---------------------------------------------------------------------
+# খ-২) নিয়ম-ইতিহাস + rollback  (DATA/v2_rules_history.json)
+# আসল rules ফাইল coordinator জুড়বে; এখানে শুধু history store।
+# ---------------------------------------------------------------------
+
+_V2_RULES_HISTORY_FILE = "v2_rules_history.json"
+_V2_RULES_HISTORY_MAX = 50
+
+
+def _v2_rules_history_load():
+    data = _v2_load(_V2_RULES_HISTORY_FILE, [])
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict)]
+
+
+def v2_rules_snapshot(rules_text, note=""):
+    """বর্তমান rules_text ইতিহাসে জমা রাখে। ফেরত: index (int) বা -1।
+    শেষেরটার হুবহু একই হলে নতুন করে জমা হয় না, সেই index-ই ফেরত যায়।"""
+    try:
+        text = str(rules_text or "")
+        history = _v2_rules_history_load()
+        if history and str(history[-1].get("rules_text") or "") == text:
+            return len(history) - 1
+        history.append({
+            "ts": _v2_now_str(),
+            "note": str(note or "").strip(),
+            "rules_text": text,
+        })
+        if len(history) > _V2_RULES_HISTORY_MAX:
+            history = history[-_V2_RULES_HISTORY_MAX:]
+        if not _v2_save(_V2_RULES_HISTORY_FILE, history):
+            return -1
+        _v2_log("v2 rules snapshot জমা হলো" + (": " + str(note) if note else ""))
+        return len(history) - 1
+    except Exception:
+        return -1
+
+
+def v2_rules_history_list():
+    """ইতিহাসের তালিকা (পুরোনো -> নতুন)। প্রতিটিতে index/ts/note/preview।
+    index-ই rollback-এর ঠিকানা।"""
+    try:
+        out = []
+        for i, entry in enumerate(_v2_rules_history_load()):
+            text = str(entry.get("rules_text") or "")
+            preview = " ".join(text.split())[:80]
+            out.append({
+                "index": i,
+                "ts": str(entry.get("ts") or ""),
+                "note": str(entry.get("note") or ""),
+                "preview": preview,
+                "length": len(text),
+            })
+        return out
+    except Exception:
+        return []
+
+
+def v2_rules_rollback(index):
+    """index-এর snapshot-এর rules_text ফেরত দেয়; না পেলে None।
+    (আসল rules ফাইলে বসানোর কাজ coordinator-এর।)"""
+    try:
+        history = _v2_rules_history_load()
+        idx = int(index)
+        if idx < 0:
+            idx = len(history) + idx
+        if idx < 0 or idx >= len(history):
+            return None
+        return str(history[idx].get("rules_text") or "")
+    except Exception:
+        return None
+
+
+def _v2_rules_history_text():
+    try:
+        items = v2_rules_history_list()
+        if not items:
+            return ("নিয়মের কোনো ইতিহাস এখনো জমা হয়নি গো। "
+                    "নিয়ম বদলালে আগেরটা এখানে জমা থাকবে, চাইলে ফিরিয়ে আনা যাবে।")
+        lines = ["নিয়মের ইতিহাস, %s (পুরোনো থেকে নতুন):" % _v2_address()]
+        for it in items:
+            note = (" — " + it["note"]) if it["note"] else ""
+            lines.append("%s. %s%s" % (
+                _v2_bn_digits_out(it["index"] + 1), it["ts"] or "সময় জানা নেই", note))
+            if it["preview"]:
+                lines.append("   %s…" % it["preview"])
+        lines.append("আগের কোনো নিয়মে ফিরতে চাইলে আমাকে নম্বরটা বলো, "
+                     "আমি সেটা ফিরিয়ে আনতে সাহায্য করবো।")
+        return "\n".join(lines)
+    except Exception:
+        return "নিয়মের ইতিহাস এখন দেখাতে পারলাম না গো।"
+
+
+# ---------------------------------------------------------------------
+# খ-৩) কাজের ডায়েরি  (DATA/v2_diary.json)
+# ---------------------------------------------------------------------
+
+_V2_DIARY_FILE = "v2_diary.json"
+_V2_DIARY_MAX = 1000
+
+
+def _v2_diary_load():
+    data = _v2_load(_V2_DIARY_FILE, [])
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict)]
+
+
+def v2_diary_add(what, result=""):
+    """ডায়েরিতে একটা কাজ লেখে। ফেরত: entry dict, ব্যর্থ হলে None।"""
+    try:
+        what = str(what or "").strip()
+        if not what:
+            return None
+        entry = {
+            "date": _v2_today(),
+            "time": datetime.now().strftime("%H:%M"),
+            "what": what,
+            "result": str(result or "").strip(),
+        }
+        diary = _v2_diary_load()
+        diary.append(entry)
+        if len(diary) > _V2_DIARY_MAX:
+            diary = diary[-_V2_DIARY_MAX:]
+        if not _v2_save(_V2_DIARY_FILE, diary):
+            return None
+        return entry
+    except Exception:
+        return None
+
+
+def v2_diary_entries(day=None, last_days=None):
+    """ডায়েরির entry তালিকা। day='YYYY-MM-DD' দিলে সেই দিনের;
+    last_days=n দিলে শেষ n দিনের (আজসহ)।"""
+    try:
+        diary = _v2_diary_load()
+        if day:
+            return [e for e in diary if str(e.get("date") or "") == str(day)]
+        if last_days:
+            try:
+                from_days = set()
+                base = date.today()
+                for i in range(int(last_days)):
+                    # timedelta global-এ নেই; ordinal দিয়ে হিসাব
+                    from_days.add(date.fromordinal(base.toordinal() - i).isoformat())
+                return [e for e in diary
+                        if str(e.get("date") or "") in from_days]
+            except Exception:
+                return diary[-50:]
+        return diary
+    except Exception:
+        return []
+
+
+def _v2_diary_text(today_only=False):
+    try:
+        if today_only:
+            entries = v2_diary_entries(day=_v2_today())
+            if not entries:
+                return ("আজকের ডায়েরি এখনো ফাঁকা গো, %s। "
+                        "কিছু কাজ হলে আমি এখানে লিখে রাখবো, দিনের শেষে হিসাব মেলাবো।"
+                        % _v2_address())
+            title = "আজকের ডায়েরি:"
+        else:
+            entries = v2_diary_entries(last_days=7)
+            if not entries:
+                return ("কাজের ডায়েরিতে গত সাত দিনে কিছু লেখা নেই গো, %s।"
+                        % _v2_address())
+            title = "কাজের ডায়েরি (গত সাত দিন):"
+        lines = [title]
+        current_day = None
+        for e in entries:
+            day = str(e.get("date") or "")
+            if day != current_day:
+                current_day = day
+                lines.append(_v2_bn_digits_out(day) + ":")
+            line = "• %s %s" % (_v2_bn_digits_out(e.get("time") or ""),
+                                str(e.get("what") or ""))
+            if e.get("result"):
+                line += " — " + str(e.get("result"))
+            lines.append(line.rstrip())
+        return "\n".join(lines)
+    except Exception:
+        return "ডায়েরিটা এখন খুলতে পারলাম না গো।"
+
+
+# ---------------------------------------------------------------------
+# গ-১) সকালের পড়া + ৫ MCQ
+# ---------------------------------------------------------------------
+
+# বার অনুযায়ী rotation (weekday: সোম=0 ... রবি=6)
+_V2_MORNING_ROTATION = [
+    "বাংলা ব্যাকরণ",   # সোম
+    "বাংলা সাহিত্য",   # মঙ্গল
+    "গণিত",            # বুধ
+    "ইংরেজি",          # বৃহস্পতি
+    "সাধারণ জ্ঞান",    # শুক্র
+    "বাংলা ব্যাকরণ",   # শনি
+    "গণিত",            # রবি
+]
+
+# Offline MCQ ব্যাংক: প্রতি বিষয়ে ৫টি (প্রশ্ন, [৪ অপশন], সঠিক index, ছোট ব্যাখ্যা)
+_V2_MCQ_BANK = {
+    "বাংলা ব্যাকরণ": [
+        ("'পরম + ঈশ' — সন্ধি করলে কী হবে?",
+         ["পরমেশ", "পরমীশ", "পরম্যেশ", "পরমৈশ"], 0,
+         "অ + ঈ = এ, তাই পরমেশ।"),
+        ("'রবি + ইন্দ্র' — সন্ধি করলে কী হবে?",
+         ["রবিন্দ্র", "রবীন্দ্র", "রব্যিন্দ্র", "রবেন্দ্র"], 1,
+         "ই + ই = দীর্ঘ ঈ, তাই রবীন্দ্র।"),
+        ("কোনটি তৎসম শব্দ?",
+         ["হাত", "কাজ", "হস্ত", "গাঁ"], 2,
+         "হস্ত সরাসরি সংস্কৃত থেকে এসেছে, তাই তৎসম।"),
+        ("কোন শব্দটিতে উপসর্গ আছে?",
+         ["কলম", "প্রতিদিন", "বই", "ঘর"], 1,
+         "'প্রতি' উপসর্গ + দিন = প্রতিদিন।"),
+        ("'ছেলেটি বল খেলে' — এখানে 'বল' কোন কারক?",
+         ["কর্তা", "কর্ম", "করণ", "অপাদান"], 1,
+         "কী খেলে? বল — তাই কর্ম কারক।"),
+    ],
+    "বাংলা সাহিত্য": [
+        ("বাংলাদেশের জাতীয় কবি কে?",
+         ["রবীন্দ্রনাথ ঠাকুর", "কাজী নজরুল ইসলাম",
+          "জসীমউদ্দীন", "সুকান্ত ভট্টাচার্য"], 1,
+         "জাতীয় কবি কাজী নজরুল ইসলাম।"),
+        ("'সোনার তরী' কাব্যগ্রন্থের রচয়িতা কে?",
+         ["কাজী নজরুল ইসলাম", "জীবনানন্দ দাশ",
+          "রবীন্দ্রনাথ ঠাকুর", "আহসান হাবীব"], 2,
+         "সোনার তরী রবীন্দ্রনাথ ঠাকুরের।"),
+        ("'পদ্মা নদীর মাঝি' উপন্যাসের লেখক কে?",
+         ["মানিক বন্দ্যোপাধ্যায়", "তারাশঙ্কর বন্দ্যোপাধ্যায়",
+          "বিভূতিভূষণ বন্দ্যোপাধ্যায়", "শরৎচন্দ্র চট্টোপাধ্যায়"], 0,
+         "লেখক মানিক বন্দ্যোপাধ্যায়।"),
+        ("'বিষাদ সিন্ধু' কার লেখা?",
+         ["মীর মশাররফ হোসেন", "কায়কোবাদ",
+          "গোলাম মোস্তফা", "ফররুখ আহমদ"], 0,
+         "বিষাদ সিন্ধু মীর মশাররফ হোসেনের।"),
+        ("'আমার সোনার বাংলা' গানটির রচয়িতা কে?",
+         ["দ্বিজেন্দ্রলাল রায়", "রবীন্দ্রনাথ ঠাকুর",
+          "কাজী নজরুল ইসলাম", "অতুলপ্রসাদ সেন"], 1,
+         "জাতীয় সংগীতের রচয়িতা রবীন্দ্রনাথ ঠাকুর।"),
+    ],
+    "গণিত": [
+        ("২০০ টাকার ১৫% কত টাকা?",
+         ["২০ টাকা", "২৫ টাকা", "৩০ টাকা", "৩৫ টাকা"], 2,
+         "২০০ × ১৫/১০০ = ৩০ টাকা।"),
+        ("x + ৭ = ১৫ হলে x-এর মান কত?",
+         ["৬", "৭", "৮", "৯"], 2,
+         "x = ১৫ − ৭ = ৮।"),
+        ("১২ ও ১৮-এর গ.সা.গু. কত?",
+         ["৩", "৬", "৯", "৩৬"], 1,
+         "দুটিরই সবচেয়ে বড় সাধারণ গুণনীয়ক ৬।"),
+        ("১০, ২০ ও ৩০-এর গড় কত?",
+         ["১৫", "২০", "২৫", "৩০"], 1,
+         "(১০+২০+৩০) ÷ ৩ = ২০।"),
+        ("ঘণ্টায় ৬০ কিমি বেগে চললে আড়াই ঘণ্টায় কত কিমি যাওয়া যাবে?",
+         ["১২০ কিমি", "১৪০ কিমি", "১৫০ কিমি", "১৮০ কিমি"], 2,
+         "৬০ × ২.৫ = ১৫০ কিমি।"),
+    ],
+    "ইংরেজি": [
+        ("He ___ to school every day.",
+         ["go", "goes", "going", "gone"], 1,
+         "He-এর পর present simple-এ goes হয়।"),
+        ("'Happy' শব্দের সমার্থক (synonym) কোনটি?",
+         ["Sad", "Angry", "Joyful", "Tired"], 2,
+         "Happy মানে খুশি — Joyful।"),
+        ("'Ancient' শব্দের বিপরীত (antonym) কোনটি?",
+         ["Old", "Modern", "Past", "Early"], 1,
+         "Ancient = প্রাচীন, বিপরীত Modern = আধুনিক।"),
+        ("'Child' শব্দের plural কোনটি?",
+         ["Childs", "Childes", "Children", "Childrens"], 2,
+         "Child-এর plural Children।"),
+        ("I have lived here ___ 2020.",
+         ["for", "from", "since", "by"], 2,
+         "নির্দিষ্ট সালের আগে since বসে।"),
+    ],
+    "সাধারণ জ্ঞান": [
+        ("বাংলাদেশের জাতীয় সংসদ ভবনের স্থপতি কে?",
+         ["লুই কান", "ফজলুর রহমান খান",
+          "মুস্তাফা মনোয়ার", "শামীম সিকদার"], 0,
+         "স্থপতি লুই কান।"),
+        ("বাংলাদেশের বিজয় দিবস কোন তারিখে?",
+         ["২৬ মার্চ", "১৬ ডিসেম্বর", "২১ ফেব্রুয়ারি", "১৪ এপ্রিল"], 1,
+         "১৯৭১ সালের ১৬ ডিসেম্বর বিজয় অর্জিত হয়।"),
+        ("বাংলাদেশের জাতীয় ফল কোনটি?",
+         ["আম", "কাঁঠাল", "লিচু", "কলা"], 1,
+         "জাতীয় ফল কাঁঠাল।"),
+        ("জাতিসংঘ প্রতিষ্ঠিত হয় কোন সালে?",
+         ["১৯১৯", "১৯৩৯", "১৯৪৫", "১৯৭১"], 2,
+         "জাতিসংঘ প্রতিষ্ঠা ১৯৪৫ সালে।"),
+        ("পানির রাসায়নিক সংকেত কোনটি?",
+         ["CO2", "O2", "H2O", "NaCl"], 2,
+         "পানি = H2O।"),
+    ],
+}
+
+_V2_OPTION_MARKS = ["ক", "খ", "গ", "ঘ"]
+
+
+def v2_morning_subject(day=None):
+    """আজকের (বা দেওয়া দিনের) সকালের পড়ার বিষয়।"""
+    try:
+        d = day if day is not None else date.today()
+        return _V2_MORNING_ROTATION[d.weekday() % 7]
+    except Exception:
+        return "বাংলা ব্যাকরণ"
+
+
+def _v2_morning_enabled():
+    try:
+        cfg = get_config() or {}
+        return bool(cfg.get("morning_study", True))
+    except Exception:
+        return True
+
+
+def _v2_set_morning_enabled(on):
+    try:
+        cfg = get_config() or {}
+        cfg["morning_study"] = bool(on)
+        save_config(cfg)
+        return True
+    except Exception:
+        return False
+
+
+def _v2_offline_mcq_text(subject):
+    """offline ব্যাংক থেকে ৫ MCQ (উত্তর শেষে আলাদা অংশে)।"""
+    bank = _V2_MCQ_BANK.get(subject) or _V2_MCQ_BANK["বাংলা ব্যাকরণ"]
+    try:
+        start = date.today().toordinal() % len(bank)
+    except Exception:
+        start = 0
+    picked = [bank[(start + i) % len(bank)] for i in range(5)]
+    lines = []
+    answers = []
+    for i, (q, options, ans, why) in enumerate(picked):
+        lines.append("প্রশ্ন %s: %s" % (_v2_bn_digits_out(i + 1), q))
+        for j, opt in enumerate(options):
+            lines.append("   %s) %s" % (_V2_OPTION_MARKS[j], opt))
+        answers.append("%s-%s (%s)" % (
+            _v2_bn_digits_out(i + 1), _V2_OPTION_MARKS[ans], why))
+    lines.append("")
+    lines.append("উত্তর (নিজে চেষ্টা করার পর দেখো):")
+    lines.extend(answers)
+    return "\n".join(lines)
+
+
+def v2_morning_study(force=False):
+    """আজকের বিষয় + ৫ MCQ। Gemini থাকলে তা দিয়ে, না হলে offline ব্যাংক।
+    config morning_study বন্ধ থাকলে (force না হলে) বন্ধের বার্তা।"""
+    try:
+        if not force and not _v2_morning_enabled():
+            return ("সকালের পড়া এখন বন্ধ রাখা আছে গো, %s। "
+                    "চালু করতে চাইলে বলো: সকালের পড়া চালু করো" % _v2_address())
+        subject = v2_morning_subject()
+        care = ("আগে একটা কথা গো — শরীর খারাপ থাকলে বিশ্রামই আগে, "
+                "পড়া পরে হলেও চলবে।")
+        header = ("আসসালামু আলাইকুম, %s। আজকের সকালের পড়া: %s।\n%s\n"
+                  "নিচের ৫টা MCQ নিজে চেষ্টা করো, উত্তর একদম শেষে আছে।"
+                  % (_v2_address(), subject, care))
+        body = None
+        try:
+            prompt = (
+                "তুমি সরকারি চাকরির (গ্রেড ১৬-২০) পরীক্ষার শিক্ষক। "
+                "বিষয়: %s। সহজ বাংলায় ঠিক ৫টি MCQ বানাও। "
+                "প্রতিটি প্রশ্নের নম্বর দাও (প্রশ্ন ১:, প্রশ্ন ২: এভাবে), "
+                "প্রতিটিতে ক খ গ ঘ — ৪টি অপশন দাও। "
+                "সব প্রশ্নের পরে আলাদা অংশে 'উত্তর:' লিখে প্রতিটির সঠিক "
+                "অপশন ও এক লাইনের ব্যাখ্যা দাও। প্রশ্ন যেন সঠিক ও "
+                "পরীক্ষায় আসার মতো হয়।" % subject)
+            out = _gemini_or_none(prompt)
+            if out and len(str(out).strip()) >= 120:
+                body = str(out).strip()
+        except Exception:
+            body = None
+        if not body:
+            body = _v2_offline_mcq_text(subject)
+        return header + "\n\n" + body
+    except Exception:
+        return "আজকের পড়াটা এখন সাজাতে পারলাম না গো — একটু পরে আবার বলবে?"
+
+
+# ---------------------------------------------------------------------
+# গ-২) টাইপিং গতি  (DATA/v2_typing.json + V2_TYPING_HTML)
+# ---------------------------------------------------------------------
+
+_V2_TYPING_FILE = "v2_typing.json"
+
+V2_TYPING_HTML = """<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>টাইপিং গতি পরীক্ষা — সখী</title>
+<style>
+  body { font-family: "Noto Sans Bengali", "Hind Siliguri", sans-serif;
+         margin: 0; padding: 24px; background: #fdf6ec; color: #33302a; }
+  .box { max-width: 760px; margin: 0 auto; background: #fffdf8;
+         border: 1px solid #ead9bd; border-radius: 16px; padding: 24px;
+         box-shadow: 0 4px 18px rgba(120,90,40,.12); }
+  h1 { font-size: 24px; margin: 0 0 6px; }
+  .sub { color: #7a6a52; margin: 0 0 16px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+         margin-bottom: 14px; }
+  select, button { font-size: 16px; padding: 8px 14px; border-radius: 10px;
+         border: 1px solid #d9c39a; background: #fff8ea; cursor: pointer; }
+  button.primary { background: #e8912d; color: #fff; border-color: #e8912d; }
+  #target { font-size: 20px; line-height: 1.9; background: #fff8ea;
+         border: 1px dashed #d9c39a; border-radius: 12px; padding: 16px;
+         white-space: pre-wrap; word-break: break-word; }
+  #target .ok { color: #2e7d32; }
+  #target .bad { color: #c62828; background: #fdecea; }
+  #target .cur { background: #ffe1b3; border-radius: 3px; }
+  textarea { width: 100%; box-sizing: border-box; font-size: 19px;
+         line-height: 1.8; padding: 14px; border-radius: 12px;
+         border: 1px solid #d9c39a; margin-top: 14px; min-height: 110px; }
+  .stats { display: flex; gap: 22px; flex-wrap: wrap; margin-top: 14px;
+         font-size: 18px; }
+  .stats b { font-size: 24px; }
+  #result { margin-top: 16px; font-size: 18px; line-height: 1.8;
+         background: #eef7ee; border: 1px solid #b9d8b9;
+         border-radius: 12px; padding: 14px 16px; display: none; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>টাইপিং গতি পরীক্ষা</h1>
+  <p class="sub">৬০ সেকেন্ডের পরীক্ষা। নিচের অনুচ্ছেদটা দেখে টাইপ করো —
+     প্রথম অক্ষর টাইপ করলেই সময় শুরু হবে।</p>
+  <div class="row">
+    <label>ভাষা:
+      <select id="lang">
+        <option value="bn">বাংলা</option>
+        <option value="en">English</option>
+      </select>
+    </label>
+    <label>অনুচ্ছেদ:
+      <select id="para"></select>
+    </label>
+    <button id="restart" class="primary">আবার শুরু</button>
+  </div>
+  <div id="target"></div>
+  <textarea id="input" placeholder="এখানে টাইপ করা শুরু করো..." autocomplete="off"
+            autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+  <div class="stats">
+    <span>সময় বাকি: <b id="timer">৬০</b> সেকেন্ড</span>
+    <span>গতি: <b id="wpm">০</b> WPM</span>
+    <span>সঠিক: <b id="acc">১০০</b>%</span>
+  </div>
+  <div id="result"></div>
+</div>
+<script>
+var PARAGRAPHS = {
+  bn: [
+    "সকালবেলা ঘুম থেকে উঠে নামাজ পড়ে বই নিয়ে বসলে মনটা শান্ত থাকে। প্রতিদিন অল্প অল্প করে পড়লে একদিন বড় সাফল্য আসে। ধৈর্য ধরে চেষ্টা করলে কঠিন কাজও সহজ হয়ে যায়। নিজের উপর বিশ্বাস রাখতে হয় সবসময়।",
+    "আমাদের গ্রামের পাশ দিয়ে ছোট্ট একটি নদী বয়ে গেছে। বর্ষাকালে নদীর পানি বেড়ে যায় আর মাছ ধরা পড়ে প্রচুর। বিকেলবেলা ছেলেরা মাঠে খেলা করে আর মেয়েরা পুকুর ঘাটে গল্প করে। এমন শান্ত জীবন সবারই ভালো লাগে।"
+  ],
+  en: [
+    "The quick brown fox jumps over the lazy dog near the river bank. Practice makes a person perfect in every skill of life. If you type a little every day, your speed will grow slowly but surely. Never give up on your dream.",
+    "Reading books every morning keeps the mind fresh and sharp. A good habit built today will help you for the whole life. Work hard with patience and success will come to you one day. Believe in yourself always."
+  ]
+};
+var DURATION = 60;
+var targetText = "", startedAt = null, timerId = null, finished = false;
+
+function bnNum(n) {
+  return String(n).replace(/[0-9]/g, function (d) {
+    return "০১২৩৪৫৬৭৮৯"[Number(d)];
+  });
+}
+function chars(s) { return Array.from(s); }
+
+function fillParaOptions() {
+  var lang = document.getElementById("lang").value;
+  var sel = document.getElementById("para");
+  sel.innerHTML = "";
+  PARAGRAPHS[lang].forEach(function (_, i) {
+    var o = document.createElement("option");
+    o.value = i;
+    o.textContent = (lang === "bn" ? "অনুচ্ছেদ " : "Paragraph ") + bnNum(i + 1);
+    sel.appendChild(o);
+  });
+}
+
+function renderTarget(typed) {
+  var t = chars(targetText), u = chars(typed), html = "";
+  for (var i = 0; i < t.length; i++) {
+    var ch = t[i].replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    if (i < u.length) {
+      html += '<span class="' + (u[i] === t[i] ? "ok" : "bad") + '">' + ch + "</span>";
+    } else if (i === u.length) {
+      html += '<span class="cur">' + ch + "</span>";
+    } else {
+      html += ch;
+    }
+  }
+  document.getElementById("target").innerHTML = html;
+}
+
+function score(typed, seconds) {
+  var t = chars(targetText), u = chars(typed), correct = 0;
+  for (var i = 0; i < u.length && i < t.length; i++) {
+    if (u[i] === t[i]) correct++;
+  }
+  var minutes = Math.max(seconds, 1) / 60;
+  var wpm = Math.round((correct / 5) / minutes);
+  var acc = u.length ? Math.round(correct * 100 / u.length) : 100;
+  return { correct: correct, total: u.length, wpm: wpm, accuracy: acc };
+}
+
+function updateStats() {
+  var typed = document.getElementById("input").value;
+  renderTarget(typed);
+  if (!startedAt) return;
+  var elapsed = (Date.now() - startedAt) / 1000;
+  var left = Math.max(0, Math.ceil(DURATION - elapsed));
+  document.getElementById("timer").textContent = bnNum(left);
+  var s = score(typed, Math.min(elapsed, DURATION));
+  document.getElementById("wpm").textContent = bnNum(s.wpm);
+  document.getElementById("acc").textContent = bnNum(s.accuracy);
+  if (elapsed >= DURATION) finish();
+}
+
+function finish() {
+  if (finished) return;
+  finished = true;
+  if (timerId) clearInterval(timerId);
+  var input = document.getElementById("input");
+  input.disabled = true;
+  var typed = input.value;
+  var elapsed = startedAt ? Math.min((Date.now() - startedAt) / 1000, DURATION) : DURATION;
+  var s = score(typed, elapsed);
+  document.getElementById("timer").textContent = bnNum(0);
+  document.getElementById("wpm").textContent = bnNum(s.wpm);
+  document.getElementById("acc").textContent = bnNum(s.accuracy);
+  var box = document.getElementById("result");
+  box.style.display = "block";
+  box.innerHTML = "হয়ে গেছে! তোমার গতি <b>" + bnNum(s.wpm) +
+    " WPM</b>, সঠিক <b>" + bnNum(s.accuracy) + "%</b> (" +
+    bnNum(s.correct) + "/" + bnNum(s.total) + " অক্ষর)। ফলটা সেভ করে রাখছি...";
+  var payload = {
+    lang: document.getElementById("lang").value,
+    wpm: s.wpm, accuracy: s.accuracy,
+    correct: s.correct, total: s.total,
+    seconds: Math.round(elapsed)
+  };
+  fetch("/api/v2", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-PIN": (localStorage.getItem("sokhi_pin")||"") },
+    body: JSON.stringify({ action: "typing_result", data: payload,
+                           wpm: s.wpm, accuracy: s.accuracy, lang: payload.lang })
+  }).then(function (r) { return r.json(); }).then(function (res) {
+    var best = (res && res.best) ? res.best.wpm : null;
+    box.innerHTML += best !== null && best !== undefined
+      ? "<br>সেভ হয়েছে। এখন পর্যন্ত তোমার সেরা গতি: <b>" + bnNum(best) + " WPM</b>।"
+      : "<br>সেভ হয়েছে।";
+  }).catch(function () {
+    box.innerHTML += "<br>ফলটা সেভ করা গেল না — সখী চালু আছে কিনা দেখো।";
+  });
+}
+
+function reset() {
+  var lang = document.getElementById("lang").value;
+  var idx = Number(document.getElementById("para").value || 0);
+  targetText = PARAGRAPHS[lang][idx] || PARAGRAPHS[lang][0];
+  startedAt = null; finished = false;
+  if (timerId) clearInterval(timerId);
+  var input = document.getElementById("input");
+  input.value = ""; input.disabled = false;
+  document.getElementById("timer").textContent = bnNum(DURATION);
+  document.getElementById("wpm").textContent = bnNum(0);
+  document.getElementById("acc").textContent = bnNum(100);
+  document.getElementById("result").style.display = "none";
+  renderTarget("");
+  input.focus();
+}
+
+document.getElementById("lang").addEventListener("change", function () {
+  fillParaOptions(); reset();
+});
+document.getElementById("para").addEventListener("change", reset);
+document.getElementById("restart").addEventListener("click", reset);
+document.getElementById("input").addEventListener("input", function () {
+  if (finished) return;
+  if (!startedAt && this.value.length > 0) {
+    startedAt = Date.now();
+    timerId = setInterval(updateStats, 250);
+  }
+  updateStats();
+  if (chars(this.value).length >= chars(targetText).length) finish();
+});
+fillParaOptions();
+reset();
+</script>
+</body>
+</html>
+"""
+
+
+def _v2_typing_load():
+    data = _v2_load(_V2_TYPING_FILE, [])
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict)]
+
+
+def v2_typing_best(lang=None):
+    """সেরা typing ফল (WPM অনুযায়ী), না থাকলে None।"""
+    try:
+        rows = _v2_typing_load()
+        if lang:
+            rows = [r for r in rows if str(r.get("lang") or "") == str(lang)]
+        if not rows:
+            return None
+        return max(rows, key=lambda r: float(r.get("wpm") or 0))
+    except Exception:
+        return None
+
+
+def _v2_typing_save_result(data):
+    """typing ফল সেভ করে; ফেরত dict {ok, best, count}।"""
+    try:
+        if not isinstance(data, dict):
+            data = {}
+        # coordinator পুরো body পাঠালে ভেতরের data-টাই আসল
+        if isinstance(data.get("data"), dict) and "wpm" not in data:
+            data = data["data"]
+        elif isinstance(data.get("data"), dict):
+            merged = dict(data["data"])
+            for k, v in data.items():
+                if k != "data":
+                    merged.setdefault(k, v)
+            data = merged
+        wpm = float(data.get("wpm") or 0)
+        accuracy = float(data.get("accuracy") or 0)
+        if wpm < 0 or wpm > 300 or accuracy < 0 or accuracy > 100:
+            return {"ok": False, "error": "ফলের সংখ্যাগুলো ঠিক মনে হচ্ছে না গো।"}
+        entry = {
+            "ts": _v2_now_str(),
+            "lang": str(data.get("lang") or "bn")[:8],
+            "wpm": round(wpm, 1),
+            "accuracy": round(accuracy, 1),
+            "correct": int(data.get("correct") or 0),
+            "total": int(data.get("total") or 0),
+            "seconds": int(data.get("seconds") or 60),
+        }
+        rows = _v2_typing_load()
+        rows.append(entry)
+        if len(rows) > 200:
+            rows = rows[-200:]
+        if not _v2_save(_V2_TYPING_FILE, rows):
+            return {"ok": False, "error": "ফলটা সেভ করতে পারলাম না গো।"}
+        try:
+            v2_diary_add("টাইপিং পরীক্ষা (%s)" % entry["lang"],
+                         "%s WPM, সঠিক %s%%" % (entry["wpm"], entry["accuracy"]))
+        except Exception:
+            pass
+        return {"ok": True, "saved": entry,
+                "best": v2_typing_best(), "count": len(rows)}
+    except Exception:
+        return {"ok": False, "error": "টাইপিং ফল সেভ করতে গিয়ে আটকে গেলাম গো।"}
+
+
+def _v2_typing_text():
+    try:
+        best = v2_typing_best()
+        best_bn = v2_typing_best("bn")
+        best_en = v2_typing_best("en")
+        lines = [
+            "%s, টাইপিং গতি মাপতে ব্রাউজারে /typing পেজটা খোলো — "
+            "৬০ সেকেন্ডের পরীক্ষা, বাংলা আর ইংরেজি দুটোই আছে।" % _v2_address(),
+        ]
+        if best:
+            lines.append(
+                "এখন পর্যন্ত তোমার সেরা ফল: %s WPM (সঠিক %s%%, %s)।"
+                % (_v2_bn_digits_out(best.get("wpm")),
+                   _v2_bn_digits_out(best.get("accuracy")),
+                   _v2_bn_digits_out(best.get("ts") or "")))
+            if best_bn and best_en:
+                lines.append(
+                    "বাংলায় সেরা %s WPM, ইংরেজিতে সেরা %s WPM।"
+                    % (_v2_bn_digits_out(best_bn.get("wpm")),
+                       _v2_bn_digits_out(best_en.get("wpm"))))
+            lines.append("প্রতিদিন একবার করে মাপলেই গতি বাড়াটা নিজেই দেখতে পাবে গো।")
+        else:
+            lines.append("এখনো কোনো ফল সেভ হয়নি — প্রথম পরীক্ষাটা দিয়ে ফেলো তো দেখি।")
+        return "\n".join(lines)
+    except Exception:
+        return "টাইপিং গতির হিসাবটা এখন দেখাতে পারলাম না গো। /typing পেজে পরীক্ষা দেওয়া যাবে।"
+
+
+# ---------------------------------------------------------------------
+# গ-৩) দোয়া মুখস্থ — দোয়া মাসুরা, লাইন ধরে  (DATA/v2_dua.json)
+# ---------------------------------------------------------------------
+
+_V2_DUA_FILE = "v2_dua.json"
+
+V2_DUA_MASURA = [
+    {
+        "arabic": "اللَّهُمَّ إِنِّي ظَلَمْتُ نَفْسِي ظُلْمًا كَثِيرًا",
+        "pronunciation": "আল্লাহুম্মা ইন্নী জলামতু নাফসী জুলমান কাছীরা",
+        "meaning": "হে আল্লাহ! আমি নিজের উপর অনেক জুলুম করেছি।",
+    },
+    {
+        "arabic": "وَلَا يَغْفِرُ الذُّنُوبَ إِلَّا أَنْتَ",
+        "pronunciation": "ওয়ালা ইয়াগফিরুজ জুনূবা ইল্লা আনতা",
+        "meaning": "তুমি ছাড়া গুনাহ ক্ষমা করার আর কেউ নেই।",
+    },
+    {
+        "arabic": "فَاغْفِرْ لِي مَغْفِرَةً مِنْ عِنْدِكَ وَارْحَمْنِي ۚ "
+                  "إِنَّكَ أَنْتَ الْغَفُورُ الرَّحِيمُ",
+        "pronunciation": "ফাগফির লী মাগফিরাতাম মিন ইনদিকা ওয়ারহামনী, "
+                         "ইন্নাকা আনতাল গাফূরুর রাহীম",
+        "meaning": "তোমার পক্ষ থেকে আমাকে ক্ষমা করো ও আমার প্রতি দয়া করো; "
+                   "নিশ্চয় তুমি ক্ষমাশীল, পরম দয়ালু।",
+    },
+]
+
+
+def _v2_dua_state():
+    state = _v2_load(_V2_DUA_FILE, {})
+    if not isinstance(state, dict):
+        state = {}
+    try:
+        idx = int(state.get("index") or 0)
+    except Exception:
+        idx = 0
+    return {
+        "index": max(0, min(idx, len(V2_DUA_MASURA))),
+        "started": bool(state.get("started")),
+        "done": bool(state.get("done")),
+    }
+
+
+def _v2_dua_save(state):
+    try:
+        state = dict(state)
+        state["updated"] = _v2_now_str()
+        return _v2_save(_V2_DUA_FILE, state)
+    except Exception:
+        return False
+
+
+def _v2_dua_line_text(idx):
+    part = V2_DUA_MASURA[idx]
+    lines = [
+        "দোয়া মাসুরা — %s নম্বর অংশ (মোট %s অংশের):" % (
+            _v2_bn_digits_out(idx + 1), _v2_bn_digits_out(len(V2_DUA_MASURA))),
+        part["arabic"],
+        "উচ্চারণ: " + part["pronunciation"],
+        "অর্থ: " + part["meaning"],
+    ]
+    if idx + 1 < len(V2_DUA_MASURA):
+        lines.append("তাড়া নেই গো, ধীরে ধীরে মুখস্থ করো। "
+                     "হয়ে গেলে বলো: পরের লাইন")
+    else:
+        lines.append("এটাই শেষ অংশ গো। ধীরে ধীরে পড়ো, "
+                     "হয়ে গেলে বলো: পরের লাইন")
+    return "\n".join(lines)
+
+
+def v2_dua_start():
+    """দোয়া শেখা শুরু/আবার শুরু — প্রথম লাইন দেখায়।"""
+    try:
+        _v2_dua_save({"index": 0, "started": True, "done": False})
+        return ("ইনশাআল্লাহ, এক লাইন করে শিখবো %s। চাপ একদম নেই — "
+                "যতদিন লাগে ততদিন।\n\n" % _v2_address()) + _v2_dua_line_text(0)
+    except Exception:
+        return "দোয়াটা এখন সাজিয়ে দিতে পারলাম না গো — একটু পরে আবার বলবে?"
+
+
+def v2_dua_current():
+    """চলমান অবস্থা অনুযায়ী বর্তমান লাইন (শুরু না হলে শুরু করে)।"""
+    try:
+        state = _v2_dua_state()
+        if not state["started"] or state["done"]:
+            return v2_dua_start()
+        return _v2_dua_line_text(state["index"])
+    except Exception:
+        return "দোয়াটা এখন দেখাতে পারলাম না গো।"
+
+
+def v2_dua_next():
+    """পরের লাইনে এগোয়; শেষ হলে মিষ্টি করে শেষের কথা।"""
+    try:
+        state = _v2_dua_state()
+        if not state["started"]:
+            return ("আগে শুরু করি গো, %s। \"দোয়া মাসুরা শেখাও\" বললেই "
+                    "প্রথম লাইনটা দেবো।" % _v2_address())
+        if state["done"]:
+            return ("দোয়া মাসুরা পুরোটা শেখা হয়ে গেছে গো, আলহামদুলিল্লাহ। "
+                    "আবার অনুশীলন করতে চাইলে বলো: দোয়া আবার শুরু")
+        nxt = state["index"] + 1
+        if nxt >= len(V2_DUA_MASURA):
+            _v2_dua_save({"index": len(V2_DUA_MASURA),
+                          "started": True, "done": True})
+            try:
+                v2_diary_add("দোয়া মাসুরা মুখস্থ শেষ", "৩ অংশই শেখা হলো")
+            except Exception:
+                pass
+            return ("আলহামদুলিল্লাহ, %s! দোয়া মাসুরার তিনটা অংশই শেখা হয়ে গেল।\n"
+                    "এখন নামাজের শেষ বৈঠকে ধীরে ধীরে পড়তে পারবে ইনশাআল্লাহ। "
+                    "ভুলে গেলে লজ্জা নেই গো — \"দোয়া আবার শুরু\" বললেই "
+                    "আবার এক লাইন করে দেখিয়ে দেবো।" % _v2_address())
+        _v2_dua_save({"index": nxt, "started": True, "done": False})
+        return ("মাশাআল্লাহ, এগিয়ে যাচ্ছো গো।\n\n" + _v2_dua_line_text(nxt))
+    except Exception:
+        return "পরের লাইনটা এখন দিতে পারলাম না গো — আবার একবার বলবে?"
+
+
+# ---------------------------------------------------------------------
+# গ-৪) সার্কুলার-যোগ্যতা মেলানো
+# ---------------------------------------------------------------------
+
+V2_PROFILE = {
+    "qualification": "Diploma পাস (HSC-সমমান হিসেবে ধরা)",
+    "district": "কুড়িগ্রাম",
+    "target_grades": (16, 20),
+}
+
+_V2_CIRCULAR_WARNING = (
+    "সতর্কতা: Diploma-কে HSC-সমমান ধরা হবে কিনা, তা অফিসিয়াল নোটিশে "
+    "নিজে যাচাই না করে কোনো ফি দেবে না গো।"
+)
+
+
+def _v2_extract_grade(s):
+    m = re.search(r"(?:গ্রেড|grade)\s*[-–—:]?\s*(\d{1,2})", s, re.IGNORECASE)
+    if m:
+        try:
+            return int(m.group(1))
+        except Exception:
+            return None
+    return None
+
+
+def _v2_extract_deadline(s):
+    # শেষ তারিখ / আবেদনের শেষ — আশেপাশের তারিখ
+    patterns = [
+        r"(?:শেষ\s*তারিখ|আবেদনের\s*শেষ|deadline)[^\d]{0,40}"
+        r"(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})",
+        r"(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4})",
+        r"(\d{1,2}\s*(?:জানুয়ারি|ফেব্রুয়ারি|মার্চ|এপ্রিল|মে|জুন|জুলাই|"
+        r"আগস্ট|সেপ্টেম্বর|অক্টোবর|নভেম্বর|ডিসেম্বর)\s*\d{4})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, s, re.IGNORECASE)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _v2_extract_age(s):
+    m = re.search(r"বয়স[^\d]{0,30}(\d{2})\s*(?:[-–—]|থেকে)\s*(\d{2})", s)
+    if m:
+        return "%s-%s বছর" % (m.group(1), m.group(2))
+    m = re.search(r"(?:অনূর্ধ্ব|সর্বোচ্চ)\s*(\d{2})\s*বছর", s)
+    if m:
+        return "সর্বোচ্চ %s বছর" % m.group(1)
+    m = re.search(r"age[^\d]{0,20}(\d{2})\s*[-–—]\s*(\d{2})", s, re.IGNORECASE)
+    if m:
+        return "%s-%s বছর" % (m.group(1), m.group(2))
+    return ""
+
+
+def v2_circular_match(text):
+    """পেস্ট করা সার্কুলার লেখা প্রোফাইলের সঙ্গে মিলিয়ে রায় দেয়:
+    মিলেছে / মেলেনি / অস্পষ্ট + কারণ + ফি-সতর্কতা।"""
+    try:
+        raw = str(text or "").strip()
+        if len(raw) < 20:
+            return ("সার্কুলারের লেখাটা আরেকটু পুরোটা পেস্ট করে দাও গো, %s — "
+                    "তাহলেই যোগ্যতা মেলাতে পারবো।\n%s"
+                    % (_v2_address(), _V2_CIRCULAR_WARNING))
+        try:
+            s = _bn_digits(raw)
+        except Exception:
+            s = raw.translate(str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789"))
+        low = s.lower()
+
+        grade = _v2_extract_grade(s)
+        deadline = _v2_extract_deadline(s)
+        age = _v2_extract_age(s)
+
+        # শিক্ষাগত যোগ্যতা
+        has_degree = bool(re.search(
+            r"স্নাতক|মাস্টার্স|মাস্টার|ডিগ্রি|bachelor|honours|অনার্স", low))
+        has_hsc = bool(re.search(
+            r"এইচএসসি|hsc|উচ্চ\s*মাধ্যমিক|সমমান", low))
+        has_ssc = bool(re.search(r"এসএসসি|ssc|মাধ্যমিক", low))
+        has_diploma = bool(re.search(r"ডিপ্লোমা|diploma", low))
+        has_jsc = bool(re.search(r"অষ্টম|জেএসসি|jsc|আট\s*শ্রেণি", low))
+
+        if has_degree and (has_hsc or has_ssc):
+            qual_text = "স্নাতক এবং HSC/SSC — দুই ধরনের পদের কথা আছে মনে হচ্ছে"
+        elif has_degree:
+            qual_text = "স্নাতক/ডিগ্রি"
+        elif has_diploma and has_hsc:
+            qual_text = "ডিপ্লোমা / HSC বা সমমান"
+        elif has_diploma:
+            qual_text = "ডিপ্লোমা"
+        elif has_hsc:
+            qual_text = "HSC বা সমমান"
+        elif has_ssc:
+            qual_text = "SSC বা সমমান"
+        elif has_jsc:
+            qual_text = "অষ্টম শ্রেণি/JSC"
+        else:
+            qual_text = "লেখা থেকে বোঝা গেল না"
+
+        # জেলা
+        kurigram = "কুড়িগ্রাম" in s
+        all_district = bool(re.search(
+            r"সকল\s*জেলা|সব\s*জেলা|সারা\s*দেশ|সমগ্র\s*বাংলাদেশ|"
+            r"all\s*district", low))
+        district_restricted = bool(re.search(
+            r"শুধুমাত্র|শুধু\s|কেবলমাত্র|স্থায়ী\s*বাসিন্দা", s))
+        if kurigram:
+            district_text = "কুড়িগ্রামের কথা উল্লেখ আছে"
+        elif all_district:
+            district_text = "সকল জেলার প্রার্থী আবেদন করতে পারবে"
+        elif district_restricted:
+            district_text = "নির্দিষ্ট জেলা/এলাকার বাসিন্দাদের জন্য সীমাবদ্ধ মনে হচ্ছে"
+        else:
+            district_text = "জেলার শর্ত লেখা থেকে বোঝা গেল না"
+
+        # রায়
+        reasons_ok = []
+        reasons_bad = []
+        reasons_unclear = []
+
+        lo_g, hi_g = V2_PROFILE["target_grades"]
+        if grade is not None:
+            if lo_g <= grade <= hi_g:
+                reasons_ok.append("গ্রেড %s তোমার লক্ষ্যের (১৬-২০) ভেতরে।"
+                                  % _v2_bn_digits_out(grade))
+            else:
+                reasons_bad.append(
+                    "গ্রেড %s তোমার লক্ষ্যের (১৬-২০) বাইরে।"
+                    % _v2_bn_digits_out(grade))
+        else:
+            reasons_unclear.append("গ্রেড কত, লেখায় স্পষ্ট পেলাম না।")
+
+        if has_degree and (has_hsc or has_ssc):
+            reasons_unclear.append(
+                "একাধিক পদের সার্কুলার মনে হচ্ছে — কোন পদের যোগ্যতা "
+                "কোনটা, আলাদা করে দেখতে হবে।")
+        elif has_degree:
+            reasons_bad.append(
+                "এখানে স্নাতক/ডিগ্রি চাওয়া হয়েছে — তোমার Diploma "
+                "(HSC-সমমান) দিয়ে এটা মিলবে না।")
+        elif has_diploma or has_hsc:
+            reasons_ok.append(
+                "যোগ্যতা Diploma/HSC-সমমানের সঙ্গে মেলে।")
+        elif has_ssc or has_jsc:
+            reasons_ok.append(
+                "যোগ্যতা SSC/অষ্টমের বেশি চাওয়া হয়নি — তোমারটা তার উপরে।")
+        else:
+            reasons_unclear.append(
+                "শিক্ষাগত যোগ্যতার শর্তটা লেখা থেকে বুঝতে পারলাম না।")
+
+        if kurigram or all_district:
+            reasons_ok.append("জেলার শর্তে কুড়িগ্রাম বাদ পড়ছে না।")
+        elif district_restricted:
+            reasons_bad.append(
+                "জেলা/এলাকার সীমাবদ্ধতা আছে আর কুড়িগ্রামের নাম নেই — "
+                "আবেদনের আগে নিশ্চিত হতে হবে।")
+        else:
+            reasons_unclear.append("জেলার শর্ত স্পষ্ট নয়।")
+
+        if reasons_bad:
+            verdict = "মেলেনি"
+        elif reasons_unclear:
+            verdict = "অস্পষ্ট"
+        else:
+            verdict = "মিলেছে"
+
+        lines = [
+            "%s, সার্কুলারটা তোমার প্রোফাইলের সঙ্গে মেলালাম "
+            "(Diploma = HSC-সমমান, জেলা কুড়িগ্রাম, লক্ষ্য গ্রেড ১৬-২০)।"
+            % _v2_address(),
+            "রায়: %s" % verdict,
+            "",
+            "যা যা পেলাম:",
+            "• গ্রেড: %s" % (_v2_bn_digits_out(grade) if grade is not None
+                              else "বোঝা গেল না"),
+            "• শিক্ষাগত যোগ্যতা: %s" % qual_text,
+            "• জেলা: %s" % district_text,
+            "• বয়স: %s" % (_v2_bn_digits_out(age) if age else "বোঝা গেল না"),
+            "• ডেডলাইন: %s" % (_v2_bn_digits_out(deadline) if deadline
+                                 else "বোঝা গেল না"),
+        ]
+        if reasons_ok:
+            lines.append("")
+            lines.append("যা মিলেছে:")
+            lines.extend("• " + r for r in reasons_ok)
+        if reasons_bad:
+            lines.append("")
+            lines.append("যা মেলেনি:")
+            lines.extend("• " + r for r in reasons_bad)
+        if reasons_unclear:
+            lines.append("")
+            lines.append("যা অস্পষ্ট:")
+            lines.extend("• " + r for r in reasons_unclear)
+        lines.append("")
+        lines.append(_V2_CIRCULAR_WARNING)
+        return "\n".join(lines)
+    except Exception:
+        return ("যোগ্যতা মেলাতে গিয়ে আটকে গেলাম গো — সার্কুলারের লেখাটা "
+                "আবার পেস্ট করে দেবে?\n" + _V2_CIRCULAR_WARNING)
+
+
+# ---------------------------------------------------------------------
+# গ-৫) নামাজের সময় + নামাজ ধরে রুটিন
+# Aladhan free API (key লাগে না), cache DATA/v2_prayer.json (দিনে একবার)
+# ---------------------------------------------------------------------
+
+_V2_PRAYER_FILE = "v2_prayer.json"
+_V2_PRAYER_URL = ("https://api.aladhan.com/v1/timingsByCity"
+                  "?city=Kurigram&country=Bangladesh&method=1")
+
+_V2_PRAYER_NAMES = [
+    ("Fajr", "ফজর"),
+    ("Sunrise", "সূর্যোদয়"),
+    ("Dhuhr", "যোহর"),
+    ("Asr", "আসর"),
+    ("Maghrib", "মাগরিব"),
+    ("Isha", "এশা"),
+]
+
+
+def _v2_prayer_fetch():
+    """আজকের নামাজের সময় আনে (cache আগে, তারপর Aladhan)।
+    ফেরত: (timings dict|None, উৎসের নোট)।"""
+    today = _v2_today()
+    cache = _v2_load(_V2_PRAYER_FILE, {})
+    if not isinstance(cache, dict):
+        cache = {}
+    if cache.get("date") == today and isinstance(cache.get("timings"), dict) \
+            and cache["timings"]:
+        return cache["timings"], "আজকের সেভ করা সময়"
+    try:
+        raw = http_get(_V2_PRAYER_URL, 10)
+        data = json.loads(raw)
+        timings = data["data"]["timings"]
+        if not isinstance(timings, dict) or not timings.get("Fajr"):
+            raise ValueError("timings missing")
+        _v2_save(_V2_PRAYER_FILE, {
+            "date": today, "city": "Kurigram", "timings": timings,
+        })
+        return timings, "Aladhan থেকে আজকের সময় (কুড়িগ্রাম)"
+    except Exception:
+        if isinstance(cache.get("timings"), dict) and cache["timings"]:
+            return cache["timings"], (
+                "ইন্টারনেটে পেলাম না গো — %s তারিখের সেভ করা সময় দেখাচ্ছি, "
+                "একটু এদিক-ওদিক হতে পারে"
+                % _v2_bn_digits_out(cache.get("date") or "আগের"))
+        return None, ""
+
+
+def _v2_format_clock(value):
+    """'05:12 (+06)' -> 'ভোর ৫:১২' ধরনের পাঠযোগ্য সময়।"""
+    try:
+        m = re.search(r"(\d{1,2}):(\d{2})", str(value or ""))
+        if not m:
+            return str(value or "")
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if hour < 4:
+            part = "রাত"
+        elif hour < 6:
+            part = "ভোর"
+        elif hour < 12:
+            part = "সকাল"
+        elif hour < 15:
+            part = "দুপুর"
+        elif hour < 18:
+            part = "বিকেল"
+        elif hour < 20:
+            part = "সন্ধ্যা"
+        else:
+            part = "রাত"
+        h12 = hour % 12
+        if h12 == 0:
+            h12 = 12
+        return "%s %s:%s" % (part, _v2_bn_digits_out(h12),
+                             _v2_bn_digits_out("%02d" % minute))
+    except Exception:
+        return str(value or "")
+
+
+def v2_prayer_times():
+    """নামাজের সময়ের পাঠযোগ্য তালিকা (str)।"""
+    try:
+        timings, note = _v2_prayer_fetch()
+        if not timings:
+            return ("নামাজের সময়টা এখন আনতে পারলাম না গো, %s — "
+                    "ইন্টারনেটটা একটু দেখবে? সেভ করা পুরোনো সময়ও নেই।"
+                    % _v2_address())
+        lines = ["আজকের নামাজের সময়, %s (কুড়িগ্রাম):" % _v2_address()]
+        for key, bn_name in _V2_PRAYER_NAMES:
+            if timings.get(key):
+                lines.append("• %s: %s" % (bn_name,
+                                            _v2_format_clock(timings[key])))
+        lines.append("(%s)" % note)
+        return "\n".join(lines)
+    except Exception:
+        return "নামাজের সময়টা এখন দেখাতে পারলাম না গো।"
+
+
+def v2_prayer_routine():
+    """পাঁচ ওয়াক্ত + নামাজ ধরে পড়ার ব্লক সাজেশন।"""
+    try:
+        timings, note = _v2_prayer_fetch()
+        subject = v2_morning_subject()
+        lines = ["নামাজ ধরে আজকের রুটিন, %s:" % _v2_address()]
+        if timings:
+            def t(key):
+                return _v2_format_clock(timings.get(key) or "")
+            lines.extend([
+                "• ফজর (%s) — নামাজের পর সকালের পড়া: আজ %s, ৫টা MCQ।"
+                % (t("Fajr"), subject),
+                "• যোহর (%s) — নামাজের আগে হালকা revision, পরে দুপুরের খাওয়া আর একটু বিশ্রাম।"
+                % t("Dhuhr"),
+                "• আসর (%s) — নামাজের পর হাঁটাহাঁটি, তারপর সন্ধ্যার পড়ার প্রস্তুতি।"
+                % t("Asr"),
+                "• মাগরিব (%s) — নামাজের পর মূল পড়ার ব্লক, মনোযোগ দিয়ে।"
+                % t("Maghrib"),
+                "• এশা (%s) — নামাজের পর দিনের হিসাব, কালকের ছোট লক্ষ্য ঠিক করে ঘুম।"
+                % t("Isha"),
+                "(%s)" % note,
+            ])
+        else:
+            lines.extend([
+                "সময়গুলো এখন আনতে পারলাম না গো (ইন্টারনেট দেখো), "
+                "তবে রুটিনের ছকটা এমন রাখো:",
+                "• ফজরের পর — সকালের পড়া: আজ %s, ৫টা MCQ।" % subject,
+                "• যোহরের আগে — হালকা revision, পরে খাওয়া আর বিশ্রাম।",
+                "• আসরের পর — হাঁটাহাঁটি, সন্ধ্যার পড়ার প্রস্তুতি।",
+                "• মাগরিবের পর — মূল পড়ার ব্লক।",
+                "• এশার পর — দিনের হিসাব আর ঘুম।",
+            ])
+        lines.append("শরীর খারাপ থাকলে এই রুটিন নয় গো — আগে বিশ্রাম।")
+        return "\n".join(lines)
+    except Exception:
+        return "নামাজ ধরে রুটিনটা এখন সাজাতে পারলাম না গো।"
+
+
+# ---------------------------------------------------------------------
+# গ-৬) দিন-শেষের হিসাব
+# ---------------------------------------------------------------------
+
+def v2_day_summary():
+    """আজকের ডায়েরি+পড়া থেকে সারাংশ, মিষ্টি শাসন/মন-গলানো ভাষায়,
+    সঙ্গে কালকের একটা ছোট লক্ষ্য।"""
+    try:
+        entries = v2_diary_entries(day=_v2_today())
+        subject = v2_morning_subject()
+        try:
+            tomorrow = date.fromordinal(date.today().toordinal() + 1)
+            tomorrow_subject = v2_morning_subject(tomorrow)
+        except Exception:
+            tomorrow_subject = subject
+        dua_state = _v2_dua_state()
+        best = v2_typing_best()
+
+        lines = ["দিনের হিসাব, %s:" % _v2_address()]
+        if entries:
+            lines.append("আজ ডায়েরিতে %sটা কাজ লেখা আছে:"
+                         % _v2_bn_digits_out(len(entries)))
+            for e in entries[-8:]:
+                line = "• %s" % str(e.get("what") or "")
+                if e.get("result"):
+                    line += " — " + str(e.get("result"))
+                lines.append(line)
+            studied = any(
+                re.search(r"পড়া|MCQ|mcq|ব্যাকরণ|সাহিত্য|গণিত|ইংরেজি|GK|"
+                          r"টাইপিং|দোয়া", str(e.get("what") or ""))
+                for e in entries)
+            if studied:
+                lines.append("পড়ার দিকেও হাত গেছে আজ — মাশাআল্লাহ, "
+                             "এই ধারাটাই ধরে রাখো গো।")
+            else:
+                lines.append("তবে শোনো, আজকের পড়া ছিল %s — ডায়েরিতে "
+                             "পড়ার হিসাব দেখছি না। মিষ্টি করে বকছি গো, "
+                             "কাল কিন্তু ফাঁকি নয়।" % subject)
+        else:
+            lines.append("আজকের ডায়েরি ফাঁকা গো। এই ফাঁকা ডায়েরি দেখে "
+                         "একটু বকতে ইচ্ছে করছে — কিন্তু শরীর খারাপ "
+                         "থাকলে বকা নয়, আগে বিশ্রাম আর খাওয়া। "
+                         "শরীর ভালো থাকলে কাল থেকে আবার শুরু, কেমন?")
+        if dua_state.get("done"):
+            lines.append("দোয়া মাসুরা পুরোটা শেখা — নামাজে পড়তে ভুলো না গো।")
+        elif dua_state.get("started"):
+            lines.append("দোয়া মাসুরা %s নম্বর অংশে আছো — তাড়া নেই, "
+                         "ধীরে ধীরেই হবে ইনশাআল্লাহ।"
+                         % _v2_bn_digits_out(dua_state.get("index", 0) + 1))
+        if best:
+            lines.append("টাইপিংয়ে তোমার সেরা গতি %s WPM — মাঝে মাঝে "
+                         "মেপে দেখো বাড়ছে কিনা।"
+                         % _v2_bn_digits_out(best.get("wpm")))
+        lines.append("কালকের ছোট লক্ষ্য: %s-এর ৫টা MCQ শেষ করে "
+                     "ডায়েরিতে লিখে রাখা। একটাই লক্ষ্য গো, বেশি চাপ নয়।"
+                     % tomorrow_subject)
+        lines.append("এবার খেয়ে বিশ্রাম নাও, %s।" % _v2_address())
+        return "\n".join(lines)
+    except Exception:
+        return "দিনের হিসাবটা এখন মেলাতে পারলাম না গো — কাল সকালে আবার দেখবো ইনশাআল্লাহ।"
+
+
+# ---------------------------------------------------------------------
+# Entry point ১: chat handler
+# শুধু স্পষ্ট phrase-এ trigger; সাধারণ প্রশ্ন/শিক্ষক-উত্তর কখনো ধরে না।
+# ---------------------------------------------------------------------
+
+def _v2_norm(text):
+    """তুলনার জন্য গোছানো রূপ: ফাঁক গোছানো, শেষের দাঁড়ি/বিস্ময় সরানো।"""
+    try:
+        s = " ".join(str(text or "").strip().split())
+        return s.rstrip("।.!?").strip()
+    except Exception:
+        return ""
+
+
+def v2_handle_a(text, low):
+    """স্পষ্ট phrase মিললে উত্তর (str), না মিললে None।
+    shortcut নাম হুবহু বললে ফেরত: '↪️ ' + সংরক্ষিত নির্দেশ
+    (coordinator সেটা আবার handle করবে)।"""
+    try:
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        norm = _v2_norm(raw)
+        low_norm = _v2_norm(low) if low else norm.lower()
+
+        # --- ক-২: গলায় পড়ার মতো করে বলো: ... ---
+        m = re.match(r"^গলায়\s*পড়ার\s*মতো\s*করে\s*বলো\s*[:：]\s*(.+)$",
+                     raw, re.DOTALL)
+        if m:
+            shaped = v2_speech_shape(m.group(1))
+            return shaped if shaped else "কী বলবো গো? লেখাটা কোলনের পরে দাও।"
+
+        # --- খ-১: shortcut বানাও / তালিকা / মুছো ---
+        m = re.match(r"^শর্টকাট\s*বানাও\s*[:：]?\s*(.+)$", raw, re.DOTALL)
+        if m:
+            body = m.group(1).strip()
+            if "=" in body:
+                name, instruction = body.split("=", 1)
+                return v2_shortcut_add(name, instruction)[1]
+            return ("এভাবে বলো গো: শর্টকাট বানাও: নাম = নির্দেশ\n"
+                    "যেমন: শর্টকাট বানাও: পড়া = আজকের পড়া দেখাও")
+        if norm == "শর্টকাট তালিকা":
+            return _v2_shortcuts_text()
+        m = re.match(r"^শর্টকাট\s*মুছো\s*[:：]?\s*(.+)$", norm)
+        if m:
+            return v2_shortcut_delete(m.group(1).strip(" \"'"))[1]
+
+        # --- খ-২: নিয়মের ইতিহাস ---
+        if norm == "নিয়মের ইতিহাস":
+            return _v2_rules_history_text()
+
+        # --- খ-৩: ডায়েরি ---
+        if norm == "আজকের ডায়েরি":
+            return _v2_diary_text(today_only=True)
+        if norm == "কাজের ডায়েরি":
+            return _v2_diary_text(today_only=False)
+
+        # --- গ-১: সকালের পড়া toggle + আজকের পড়া ---
+        if norm in ("সকালের পড়া বন্ধ করো", "সকালের পড়া বন্ধ"):
+            if _v2_set_morning_enabled(False):
+                return ("ঠিক আছে গো, সকালের পড়া বন্ধ করে দিলাম। "
+                        "শরীরের যত্ন আগে। চালু করতে চাইলে বলো: "
+                        "সকালের পড়া চালু করো")
+            return "বন্ধ করতে গিয়ে সেভ হলো না গো — আবার একবার বলবে?"
+        if norm in ("সকালের পড়া চালু করো", "সকালের পড়া চালু"):
+            if _v2_set_morning_enabled(True):
+                return ("ইনশাআল্লাহ, সকালের পড়া চালু হলো গো। "
+                        "কাল সকালে আজকের বিষয় আর ৫টা MCQ পাবে।")
+            return "চালু করতে গিয়ে সেভ হলো না গো — আবার একবার বলবে?"
+        if norm in ("আজকের পড়া", "সকালের পড়া"):
+            return v2_morning_study(force=True)
+
+        # --- গ-২: টাইপিং গতি ---
+        if norm == "টাইপিং গতি":
+            return _v2_typing_text()
+
+        # --- গ-৩: দোয়া মাসুরা ---
+        if norm in ("দোয়া মাসুরা শেখাও", "দোয়া মাসূরা শেখাও",
+                    "দোয়া মাসুরা", "দোয়া মাসূরা"):
+            return v2_dua_current()
+        if norm in ("দোয়া আবার শুরু", "দোয়া মাসুরা আবার শুরু",
+                    "দোয়া মাসূরা আবার শুরু"):
+            return v2_dua_start()
+        if norm == "পরের লাইন":
+            state = _v2_dua_state()
+            if state["started"]:
+                return v2_dua_next()
+            return None  # দোয়া চলছে না — অন্য প্রসঙ্গ হতে পারে, ধরবো না
+
+        # --- গ-৪: যোগ্যতা মেলাও: <সার্কুলার লেখা> ---
+        m = re.match(r"^যোগ্যতা\s*মেলাও\s*[:：]\s*(.+)$", raw, re.DOTALL)
+        if m:
+            return v2_circular_match(m.group(1))
+        if norm == "যোগ্যতা মেলাও":
+            return ("সার্কুলারের লেখাটা এভাবে পেস্ট করে দাও গো:\n"
+                    "যোগ্যতা মেলাও: <সার্কুলারের পুরো লেখা>\n"
+                    + _V2_CIRCULAR_WARNING)
+
+        # --- গ-৫: নামাজ ---
+        if norm == "নামাজের সময়":
+            return v2_prayer_times()
+        if norm == "নামাজ ধরে রুটিন":
+            return v2_prayer_routine()
+
+        # --- গ-৬: দিনের হিসাব ---
+        if norm == "দিনের হিসাব":
+            return v2_day_summary()
+
+        # --- খ-১: shortcut নাম হুবহু (সব built-in-এর পরে) ---
+        shortcuts = v2_shortcuts_all()
+        if norm in shortcuts:
+            return "↪️ " + str(shortcuts[norm])
+        if low_norm in shortcuts:
+            return "↪️ " + str(shortcuts[low_norm])
+
+        return None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------
+# Entry point ২: API handler
+# ---------------------------------------------------------------------
+
+def v2_api_a(action, data):
+    """action মিললে dict, না মিললে None (coordinator পরের handler-এ যাবে)।"""
+    try:
+        action = str(action or "").strip()
+        if not isinstance(data, dict):
+            data = {}
+
+        if action == "persona":
+            return {"ok": True, "prompt": v2_persona_prompt(),
+                    "call_name": _v2_call_name()}
+
+        if action == "speech_shape":
+            return {"ok": True,
+                    "text": v2_speech_shape(data.get("text") or "")}
+
+        if action in ("shortcuts_list", "shortcut_list"):
+            return {"ok": True, "shortcuts": v2_shortcuts_all()}
+        if action in ("shortcut_add", "shortcuts_add"):
+            ok, msg = v2_shortcut_add(data.get("name"),
+                                      data.get("instruction"))
+            return {"ok": ok, "message": msg,
+                    "shortcuts": v2_shortcuts_all()}
+        if action in ("shortcut_delete", "shortcuts_delete"):
+            ok, msg = v2_shortcut_delete(data.get("name"))
+            return {"ok": ok, "message": msg,
+                    "shortcuts": v2_shortcuts_all()}
+
+        if action == "rules_history":
+            return {"ok": True, "history": v2_rules_history_list()}
+        if action == "rules_snapshot":
+            idx = v2_rules_snapshot(data.get("rules_text") or "",
+                                    data.get("note") or "")
+            return {"ok": idx >= 0, "index": idx,
+                    "history": v2_rules_history_list()}
+        if action == "rules_rollback":
+            text_out = v2_rules_rollback(data.get("index"))
+            if text_out is None:
+                return {"ok": False,
+                        "error": "ওই নম্বরের নিয়মের ইতিহাস পেলাম না গো।"}
+            return {"ok": True, "index": data.get("index"),
+                    "rules_text": text_out}
+
+        if action == "diary_list":
+            if data.get("day"):
+                entries = v2_diary_entries(day=str(data.get("day")))
+            elif data.get("last_days"):
+                entries = v2_diary_entries(
+                    last_days=int(data.get("last_days")))
+            else:
+                entries = v2_diary_entries(last_days=7)
+            return {"ok": True, "entries": entries}
+        if action == "diary_add":
+            entry = v2_diary_add(data.get("what") or "",
+                                 data.get("result") or "")
+            if entry is None:
+                return {"ok": False,
+                        "error": "ডায়েরিতে লিখতে পারলাম না গো।"}
+            return {"ok": True, "entry": entry}
+
+        if action == "morning_study":
+            return {"ok": True, "subject": v2_morning_subject(),
+                    "enabled": _v2_morning_enabled(),
+                    "text": v2_morning_study(
+                        force=bool(data.get("force")))}
+        if action == "morning_study_toggle":
+            on = bool(data.get("enabled", True))
+            ok = _v2_set_morning_enabled(on)
+            return {"ok": ok, "enabled": on if ok else _v2_morning_enabled()}
+
+        if action == "typing_result":
+            return _v2_typing_save_result(data)
+        if action in ("typing_history", "typing_best"):
+            return {"ok": True, "history": _v2_typing_load(),
+                    "best": v2_typing_best(),
+                    "best_bn": v2_typing_best("bn"),
+                    "best_en": v2_typing_best("en")}
+
+        if action == "dua_current":
+            return {"ok": True, "text": v2_dua_current(),
+                    "state": _v2_dua_state()}
+        if action == "dua_next":
+            return {"ok": True, "text": v2_dua_next(),
+                    "state": _v2_dua_state()}
+        if action == "dua_reset":
+            return {"ok": True, "text": v2_dua_start(),
+                    "state": _v2_dua_state()}
+
+        if action == "circular_match":
+            return {"ok": True,
+                    "text": v2_circular_match(data.get("text") or "")}
+
+        if action == "prayer_times":
+            timings, note = _v2_prayer_fetch()
+            return {"ok": bool(timings), "timings": timings or {},
+                    "note": note, "text": v2_prayer_times()}
+        if action == "prayer_routine":
+            return {"ok": True, "text": v2_prayer_routine()}
+
+        if action == "day_summary":
+            return {"ok": True, "text": v2_day_summary()}
+
+        return None
+    except Exception:
+        return {"ok": False,
+                "error": "কাজটা করতে গিয়ে আটকে গেলাম গো — আবার চেষ্টা করো।"}
+
+
+# ================= v2.0 frag_b.py =================
+# =====================================================================
+#  Desktop Sokhi v2.0 — worker-2 (channel/creator pack) fragment
+#  Coordinator এই ফাইলটা app/sokhi.py-তে বসাবে। Import-এ শুধু def/constant।
+#  ব্যবহারযোগ্য global: DATA, BASE, load_json, save_json, get_config(),
+#  save_config, _gemini_or_none(prompt), http_get(url, timeout),
+#  queue_toast, log_change, datetime, date, time, re, json, os, Path,
+#  _bn_digits (বাংলা অঙ্ক -> ইংরেজি অঙ্ক), EXPENSES_FILE।
+#
+#  নিয়ম: FREE only। Auto-post কখনো নয় — কমেন্টে শুধু খসড়া বানাই,
+#  পোস্ট ব্যবহারকারী নিজে অনুমতি দিয়ে করবে (এই কোডে পোস্টের পথই নেই)।
+#  youtube_api_key config থেকে পড়ি; key কখনো চ্যাটে চাই না, উত্তর/লগে
+#  দেখাই না। ধ্বংসাত্মক কিছু নয় — শুধু নতুন ফাইল/entry যোগ হয়।
+#
+#  চ-১ কমেন্ট খসড়া        "কমেন্টের খসড়া <videoId বা link>"
+#  চ-২ পুরনো ভিডিও SEO     "SEO সাজেশন <title বা videoId>"
+#  চ-৩ বহুভাষা প্যাক       "বহুভাষা প্যাক: <title>"
+#  চ-৪ আয়-খরচ খাতা        "আয় লিখো ৫০০ টাকা <উৎস>" / "মাসিক হিসাব"
+#  চ-৫ ভিডিও-প্রস্তুতি প্যাক "ভিডিও প্যাক বানাও: <আইডিয়া>"
+#  চ-৬ ডুপ্লিকেট ধরা       "প্যাক তালিকা" / "তবু বানাও"
+# =====================================================================
+
+_V2B_EN2BN = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
+_V2B_YT_API = "https://www.googleapis.com/youtube/v3"
+_V2B_NO_POST = "পোস্ট তুমি নিজে অনুমতি দিয়ে করবে — আমি নিজে থেকে কিছু পোস্ট করব না।"
+
+
+def _v2b_bn(x):
+    """সংখ্যা/লেখা বাংলা অঙ্কে দেখানোর জন্য।"""
+    try:
+        return str(x).translate(_V2B_EN2BN)
+    except Exception:
+        return str(x)
+
+
+def _v2b_num(x):
+    """float -> int যদি পূর্ণসংখ্যা হয়।"""
+    try:
+        f = float(x)
+        return int(f) if f == int(f) else round(f, 2)
+    except Exception:
+        return 0
+
+
+def _v2b_now():
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def _v2b_yt_key():
+    """config-এর youtube_api_key (সেটিংসে বসানো)। না থাকলে ''।
+    এই মান কখনো উত্তর/লগে যাবে না।"""
+    try:
+        cfg = get_config() or {}
+        return str(cfg.get("youtube_api_key") or "").strip()
+    except Exception:
+        return ""
+
+
+def _v2b_scrub(s, key=""):
+    """কোনো লেখায় key ঢুকে গেলে মুছে দেয় (error message-এর সুরক্ষা)।"""
+    try:
+        s = str(s or "")
+        if key:
+            s = s.replace(key, "***")
+        return s
+    except Exception:
+        return ""
+
+
+def _v2b_video_id(s):
+    """link বা সরাসরি লেখা থেকে YouTube videoId বের করে; না পেলে None।"""
+    try:
+        s = str(s or "").strip()
+        if not s:
+            return None
+        m = re.search(
+            r"(?:youtube\.com/(?:watch\?[^#\s]*v=|shorts/|live/|embed/|v/)"
+            r"|youtu\.be/)([A-Za-z0-9_-]{11})", s)
+        if m:
+            return m.group(1)
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+            return s
+        return None
+    except Exception:
+        return None
+
+
+def _v2b_no_key_msg():
+    return (
+        "এটার জন্য YouTube Data API-র ফ্রি key লাগবে বাবু — সেটিংসে "
+        "youtube_api_key ঘরে বসিয়ে দাও (key চ্যাটে পাঠিও না, আমি চাইও না)।\n"
+        "ফ্রি key পাওয়ার উপায়: console.cloud.google.com-এ গিয়ে একটা "
+        "project বানাও → APIs & Services থেকে 'YouTube Data API v3' "
+        "enable করো → Credentials → Create credentials → API key। "
+        "কার্ড লাগে না, ফ্রি কোটাতেই চলবে।\n"
+        "key বসানো হলে আবার বলো: কমেন্টের খসড়া <videoId বা ভিডিওর link>"
+    )
+
+
+def _v2b_gemini(prompt):
+    try:
+        out = _gemini_or_none(prompt)
+        if out and str(out).strip():
+            return str(out).strip()
+    except Exception:
+        pass
+    return None
+
+
+def _v2b_parse_json_loose(raw):
+    """Gemini-র উত্তর থেকে JSON বের করার চেষ্টা (code fence থাকলেও)।"""
+    try:
+        s = str(raw or "").strip()
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+        try:
+            return json.loads(s)
+        except Exception:
+            pass
+        for a, b in (("[", "]"), ("{", "}")):
+            i, j = s.find(a), s.rfind(b)
+            if 0 <= i < j:
+                try:
+                    return json.loads(s[i:j + 1])
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+def _v2b_append_json(path, entry, cap=200):
+    """DATA-র v2_*.json list-এ entry যোগ করে (পুরনো মুছি না, cap-এ ছাঁটি)।"""
+    try:
+        items = load_json(path, [])
+        if not isinstance(items, list):
+            items = []
+        items.append(entry)
+        save_json(path, items[-cap:])
+        return True
+    except Exception:
+        return False
+
+
+# =====================================================================
+#  চ-১ কমেন্ট খসড়া (শুধু খসড়া — পোস্টের কোনো পথ এই কোডে নেই)
+# =====================================================================
+
+_V2B_DRAFT_TEMPLATES = (
+    "অনেক ধন্যবাদ {name} 💛 আপনার কথাটা মন ছুঁয়ে গেল। পাশে থাকবেন, ইনশাআল্লাহ আরও ভালো গল্প আসছে।",
+    "জাযাকাল্লাহু খাইরান {name} 🌸 এমন সুন্দর মন্তব্যের জন্য কৃতজ্ঞ। দোয়া করবেন আমাদের জন্য।",
+    "ধন্যবাদ {name} 💛 আপনার ভালোবাসাই আমাদের শক্তি। পরের ভিডিওতেও সঙ্গে থাকবেন ইনশাআল্লাহ।",
+    "আলহামদুলিল্লাহ, ধন্যবাদ {name} 🌿 গল্পটা ভালো লেগেছে জেনে খুব খুশি হলাম।",
+)
+
+
+def _v2b_fetch_comments(video_id, key, limit=20):
+    """YouTube Data API v3 commentThreads থেকে সাম্প্রতিক কমেন্ট।
+    ফেরত: (comments list, error str|None)। key উত্তরে/লগে যায় না।"""
+    url = (_V2B_YT_API + "/commentThreads?part=snippet&order=time"
+           "&maxResults=" + str(int(limit)) + "&videoId=" + video_id
+           + "&key=" + key)
+    try:
+        raw = http_get(url, 15)
+        data = json.loads(raw)
+    except Exception as e:
+        return [], "YouTube থেকে কমেন্ট আনা গেল না: " + _v2b_scrub(e, key)
+    if isinstance(data, dict) and data.get("error"):
+        msg = ""
+        try:
+            msg = str(data["error"].get("message") or "")
+        except Exception:
+            msg = ""
+        return [], ("YouTube API error দিল" + (": " + _v2b_scrub(msg, key)
+                                               if msg else "")
+                    + " — key ঠিক আছে কিনা আর ভিডিওতে কমেন্ট চালু আছে "
+                      "কিনা দেখো।")
+    comments = []
+    try:
+        for it in (data.get("items") or []):
+            sn = ((it.get("snippet") or {}).get("topLevelComment") or {}
+                  ).get("snippet") or {}
+            text = str(sn.get("textOriginal") or sn.get("textDisplay")
+                       or "").strip()
+            if not text:
+                continue
+            comments.append({
+                "comment_id": str(it.get("id") or ""),
+                "author": str(sn.get("authorDisplayName") or "বন্ধু"),
+                "comment": text[:1000],
+                "like_count": sn.get("likeCount") or 0,
+                "published_at": str(sn.get("publishedAt") or ""),
+            })
+    except Exception:
+        pass
+    return comments, None
+
+
+def _v2b_draft_replies(comments):
+    """প্রতিটা কমেন্টের উত্তরের খসড়া: Gemini থাকলে তার, না হলে template।"""
+    if not comments:
+        return [], "template"
+    lines = []
+    for i, c in enumerate(comments, 1):
+        lines.append(str(i) + ". " + c["author"] + ": " + c["comment"])
+    prompt = (
+        "নিচে একটা বাংলা অ্যানিমেটেড গল্পের YouTube ভিডিওর কমেন্ট দেওয়া হলো। "
+        "প্রতিটার জন্য ছোট, আন্তরিক, আলাদা আলাদা উত্তরের খসড়া লেখো — "
+        "কমেন্ট যে ভাষায়, উত্তরও সেই ভাষায়; ধন্যবাদ/দোয়ার সুর থাকবে, "
+        "কোনো প্রতিশ্রুতি বা লিংক নয়, এক-দুই লাইন। "
+        "শুধু JSON array দাও, প্রতিটা element একটা উত্তর, একই ক্রমে:\n\n"
+        + "\n".join(lines))
+    raw = _v2b_gemini(prompt)
+    if raw:
+        parsed = _v2b_parse_json_loose(raw)
+        if isinstance(parsed, list) and parsed:
+            drafts = []
+            for i, c in enumerate(comments):
+                d = ""
+                if i < len(parsed) and str(parsed[i]).strip():
+                    d = str(parsed[i]).strip()
+                if not d:
+                    d = _V2B_DRAFT_TEMPLATES[i % len(_V2B_DRAFT_TEMPLATES)
+                                             ].format(name=c["author"])
+                drafts.append(d)
+            return drafts, "gemini"
+    drafts = [_V2B_DRAFT_TEMPLATES[i % len(_V2B_DRAFT_TEMPLATES)
+                                   ].format(name=c["author"])
+              for i, c in enumerate(comments)]
+    return drafts, "template"
+
+
+def _v2b_comment_drafts(arg):
+    """চ-১ মূল কাজ। ফেরত dict: {ok, message, ...}। পোস্ট হয় না, শুধু খসড়া।"""
+    video_id = _v2b_video_id(arg)
+    key = _v2b_yt_key()
+    if not key:
+        msg = _v2b_no_key_msg()
+        if not video_id:
+            msg += ("\nআর ভিডিওটা কোনটা সেটাও লাগবে — videoId বা link দিও।")
+        return {"ok": False, "reason": "no_youtube_key", "message": msg}
+    if not video_id:
+        return {"ok": False, "reason": "no_video_id",
+                "message": ("কোন ভিডিওর কমেন্ট বাবু? এভাবে বলো: "
+                            "কমেন্টের খসড়া <videoId বা ভিডিওর link>")}
+    comments, err = _v2b_fetch_comments(video_id, key)
+    if err:
+        return {"ok": False, "reason": "api_error", "message": err}
+    if not comments:
+        return {"ok": True, "video_id": video_id, "drafts": [],
+                "message": ("এই ভিডিওতে এখনো কোনো কমেন্ট পেলাম না বাবু — "
+                            "কমেন্ট এলে আবার বলো, খসড়া বানিয়ে দেব।")}
+    drafts, source = _v2b_draft_replies(comments)
+    rows = []
+    for c, d in zip(comments, drafts):
+        row = dict(c)
+        row["draft"] = d
+        row["posted"] = False
+        rows.append(row)
+    saved = _v2b_append_json(
+        DATA / "v2_comment_drafts.json",
+        {"created": _v2b_now(), "video_id": video_id, "source": source,
+         "drafts": rows})
+    out = ["💬 কমেন্টের উত্তরের খসড়া বানালাম বাবু (" + _v2b_bn(len(rows))
+           + "টা, " + ("Gemini দিয়ে" if source == "gemini"
+                       else "template দিয়ে — Gemini key থাকলে আরও সুন্দর হতো")
+           + "):"]
+    for i, r in enumerate(rows[:10], 1):
+        out.append(_v2b_bn(i) + ". " + r["author"] + ": "
+                   + r["comment"][:120])
+        out.append("   ↳ খসড়া: " + r["draft"])
+    if len(rows) > 10:
+        out.append("…আরও " + _v2b_bn(len(rows) - 10) + "টা সেভ করা আছে।")
+    if saved:
+        out.append("সব খসড়া সেভ: data/v2_comment_drafts.json")
+    out.append(_V2B_NO_POST)
+    return {"ok": True, "video_id": video_id, "source": source,
+            "drafts": rows, "saved": saved, "message": "\n".join(out)}
+
+
+# =====================================================================
+#  চ-২ পুরনো ভিডিও SEO সাজেশন
+# =====================================================================
+
+_V2B_SEO_LIMIT = ("সৎ সীমা: এগুলো সাজেশন মাত্র বাবু — ভালো title/tags খুঁজে "
+                  "পেতে সাহায্য করে, কিন্তু views-এর কোনো গ্যারান্টি নেই; "
+                  "YouTube-এর algorithm আর দর্শকের পছন্দই শেষ কথা। "
+                  "Title বদলানোর আগে পুরনোটা কোথাও লিখে রেখো।")
+
+
+def _v2b_fetch_video(video_id, key):
+    """videos?part=snippet থেকে title/tags/description। (dict|None, err)"""
+    url = (_V2B_YT_API + "/videos?part=snippet&id=" + video_id
+           + "&key=" + key)
+    try:
+        data = json.loads(http_get(url, 15))
+    except Exception as e:
+        return None, "YouTube থেকে ভিডিওর তথ্য আনা গেল না: " + _v2b_scrub(e, key)
+    if isinstance(data, dict) and data.get("error"):
+        msg = ""
+        try:
+            msg = str(data["error"].get("message") or "")
+        except Exception:
+            msg = ""
+        return None, "YouTube API error দিল" + (
+            ": " + _v2b_scrub(msg, key) if msg else "")
+    try:
+        items = data.get("items") or []
+        if not items:
+            return None, "এই videoId-তে কোনো ভিডিও পেলাম না বাবু।"
+        sn = items[0].get("snippet") or {}
+        return {"title": str(sn.get("title") or ""),
+                "description": str(sn.get("description") or ""),
+                "tags": [str(t) for t in (sn.get("tags") or [])]}, None
+    except Exception:
+        return None, "ভিডিওর তথ্য পড়তে পারলাম না বাবু।"
+
+
+def _v2b_seo_template(title):
+    words = [w.strip("।.,!?|—-") for w in str(title).split()]
+    words = [w for w in words if len(w) >= 3]
+    tags = []
+    for w in words + ["বাংলা গল্প", "অ্যানিমেটেড গল্প", "bangla story",
+                      "moral story bangla", "গল্প নগরী"]:
+        if w and w not in tags:
+            tags.append(w)
+    titles = [title + " | বাংলা অ্যানিমেটেড গল্প",
+              title + " — মন ছোঁয়া গল্প | Bangla Story",
+              "শেষটা দেখলে চোখে পানি আসবে | " + title]
+    desc = (title + "\n\n"
+            "আসসালামু আলাইকুম 💛 আজকের গল্পটা মন দিয়ে দেখো — শেষে একটা "
+            "সুন্দর শিক্ষা আছে ইনশাআল্লাহ।\n\n"
+            "ভালো লাগলে লাইক দাও, কমেন্টে জানাও কেমন লাগল, আর প্রতিদিনের "
+            "গল্প পেতে চ্যানেলটা subscribe করে রাখো।\n\n"
+            "#" + " #".join(t.replace(" ", "") for t in tags[:5]))
+    return titles, tags[:15], desc
+
+
+def _v2b_seo(arg):
+    """চ-২ মূল কাজ। arg = title বা videoId/link।"""
+    arg = str(arg or "").strip(" :।")
+    if not arg:
+        return {"ok": False, "reason": "no_arg",
+                "message": ("কোন ভিডিওর SEO বাবু? এভাবে বলো: "
+                            "SEO সাজেশন <ভিডিওর title বা videoId>")}
+    video_id = _v2b_video_id(arg)
+    key = _v2b_yt_key()
+    title, old_tags, old_desc, fetched = "", [], "", False
+    if video_id and key:
+        info, err = _v2b_fetch_video(video_id, key)
+        if err:
+            return {"ok": False, "reason": "api_error", "message": err}
+        title = info["title"]
+        old_tags = info["tags"]
+        old_desc = info["description"]
+        fetched = True
+    elif video_id and not key:
+        return {"ok": False, "reason": "no_youtube_key",
+                "message": ("শুধু videoId দিলে ভিডিওর title/tags আনতে "
+                            "YouTube key লাগবে বাবু। হয় সেটিংসে "
+                            "youtube_api_key বসাও (ফ্রি key, কার্ড লাগে না), "
+                            "নয়তো title-টা লিখে দাও: SEO সাজেশন <title> — "
+                            "তাহলেই সাজেশন বানিয়ে দেব।")}
+    else:
+        title = arg
+    if not title:
+        return {"ok": False, "reason": "no_title",
+                "message": "ভিডিওর title-টা পেলাম না বাবু, লিখে দাও তো।"}
+
+    body = None
+    source = "template"
+    prompt = (
+        "একটা বাংলা অ্যানিমেটেড গল্পের YouTube ভিডিওর SEO সাজেশন দাও।\n"
+        "বর্তমান title: " + title + "\n"
+        + ("বর্তমান tags: " + ", ".join(old_tags) + "\n" if old_tags else "")
+        + ("বর্তমান description: " + old_desc[:500] + "\n" if old_desc else "")
+        + "দাও: (১) উন্নত title ৩টা (আকর্ষণীয় কিন্তু সৎ, clickbait নয়), "
+          "(২) tags-এর তালিকা (বাংলা+English মিলিয়ে ১৫টা), "
+          "(৩) description-এর খসড়া (সালাম, গল্পের টান, subscribe-এর ডাক, "
+          "hashtag)। সহজ বাংলায় সাজিয়ে দাও।")
+    raw = _v2b_gemini(prompt)
+    if raw:
+        body, source = raw, "gemini"
+        titles, tags, desc = [], old_tags, ""
+    else:
+        titles, tags, desc = _v2b_seo_template(title)
+        body = ("উন্নত title (৩টা):\n"
+                + "\n".join(_v2b_bn(i) + ". " + t
+                            for i, t in enumerate(titles, 1))
+                + "\n\nTags: " + ", ".join(tags)
+                + "\n\nDescription খসড়া:\n" + desc)
+    _v2b_append_json(DATA / "v2_seo.json",
+                     {"created": _v2b_now(), "video_id": video_id or "",
+                      "title": title, "fetched": fetched, "source": source,
+                      "suggestion": body})
+    msg = ("🔍 SEO সাজেশন — " + title + "\n"
+           + ("(YouTube থেকে বর্তমান title/tags এনেছি)\n" if fetched else "")
+           + body + "\n\n" + _V2B_SEO_LIMIT)
+    return {"ok": True, "video_id": video_id or "", "title": title,
+            "fetched": fetched, "source": source, "suggestion": body,
+            "titles": titles, "tags": tags, "description": desc,
+            "message": msg}
+
+
+# =====================================================================
+#  চ-৩ বহুভাষা প্যাক (EN/BN/HI/SI)
+# =====================================================================
+
+_V2B_LANGS = (("en", "English"), ("bn", "বাংলা"),
+              ("hi", "हिन्दी (Hindi)"), ("si", "සිංහල (Sinhala)"))
+
+
+def _v2b_langpack(title):
+    """চ-৩ মূল কাজ। Gemini থাকলে অনুবাদ, না থাকলে honest বার্তা + কাঠামো।"""
+    title = str(title or "").strip(" :।")
+    if not title:
+        return {"ok": False, "reason": "no_title",
+                "message": "কোন title-এর বহুভাষা প্যাক বাবু? এভাবে বলো: "
+                           "বহুভাষা প্যাক: <title>"}
+    pack = None
+    prompt = (
+        "নিচের বাংলা ভিডিও title-টার জন্য ৪ ভাষায় title আর ছোট description "
+        "(২ লাইন) বানাও: English (en), বাংলা (bn), Hindi (hi), "
+        "Sinhala (si)। শুধু JSON দাও এই আকারে: "
+        '{"en": {"title": "...", "description": "..."}, "bn": {...}, '
+        '"hi": {...}, "si": {...}}\nTitle: ' + title)
+    raw = _v2b_gemini(prompt)
+    if raw:
+        parsed = _v2b_parse_json_loose(raw)
+        if isinstance(parsed, dict) and any(
+                isinstance(parsed.get(k), dict) for k, _n in _V2B_LANGS):
+            pack = {}
+            for k, _n in _V2B_LANGS:
+                v = parsed.get(k) if isinstance(parsed.get(k), dict) else {}
+                pack[k] = {"title": str(v.get("title") or "").strip(),
+                           "description": str(v.get("description")
+                                              or "").strip()}
+            if not pack["bn"]["title"]:
+                pack["bn"]["title"] = title
+    honest = ""
+    if pack is None:
+        pack = {k: {"title": "", "description": ""} for k, _n in _V2B_LANGS}
+        pack["bn"]["title"] = title
+        honest = ("সৎ কথা বাবু: অনুবাদের জন্য Gemini key লাগবে (সেটিংসে বসানো "
+                  "থাকলে আমি নিজে অনুবাদ করে দেব)। এখন কাঠামোটা বানিয়ে "
+                  "দিলাম — key বসিয়ে আবার বললেই EN/HI/SI ভরে দেব, "
+                  "নিজে বসাতে চাইলেও এই কাঠামোতেই বসাও।\n")
+    saved = _v2b_append_json(DATA / "v2_langpacks.json",
+                             {"created": _v2b_now(), "title": title,
+                              "pack": pack})
+    out = ["🌐 বহুভাষা প্যাক — " + title]
+    if honest:
+        out.append(honest.rstrip())
+    for k, name in _V2B_LANGS:
+        t = pack[k]["title"] or "— (অনুবাদ বাকি)"
+        d = pack[k]["description"] or "— (description বাকি)"
+        out.append(name + ":\n  Title: " + t + "\n  Description: " + d)
+    if saved:
+        out.append("সেভ: data/v2_langpacks.json")
+    return {"ok": True, "title": title, "pack": pack,
+            "translated": not honest, "saved": saved,
+            "message": "\n".join(out)}
+
+
+# =====================================================================
+#  চ-৪ আয়-খরচ খাতা + মাসিক রিপোর্ট
+#  বিদ্যমান format: expenses.json = list of {"date","item","amount"}
+#  (type নেই = খরচ)। আয়ের নতুন entry-তে type:"income" যোগ হয় —
+#  পুরনো entry ছোঁয়া হয় না, format ভাঙে না।
+# =====================================================================
+
+_V2B_CATEGORIES = (
+    ("খাবার ও বাজার", ("খাবার", "বাজার", "চাল", "মাছ", "মাংস", "সবজি",
+                        "হোটেল", "নাস্তা", "চা", "দুধ", "ডিম")),
+    ("যাতায়াত", ("রিকশা", "বাস", "ভাড়া", "সিএনজি", "অটো", "ট্রেন",
+                  "যাতায়াত", "তেল")),
+    ("মোবাইল ও ইন্টারনেট", ("মোবাইল", "রিচার্জ", "ইন্টারনেট", "ওয়াইফাই",
+                            "wifi", "সিম", "ডাটা")),
+    ("পড়া ও বই", ("বই", "খাতা", "কলম", "পরীক্ষা", "আবেদন", "ফি",
+                   "কোর্স", "পড়া")),
+    ("চিকিৎসা", ("ওষুধ", "ডাক্তার", "চিকিৎসা", "হাসপাতাল")),
+    ("বাসা ও বিল", ("বাসা", "বিদ্যুৎ", "বিল", "গ্যাস", "পানি")),
+)
+
+
+def _v2b_category(item):
+    s = str(item or "").lower()
+    for name, keys in _V2B_CATEGORIES:
+        for k in keys:
+            if k in s:
+                return name
+    return "অন্যান্য"
+
+
+def _v2b_finance_entries():
+    try:
+        items = load_json(EXPENSES_FILE, [])
+    except Exception:
+        items = []
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if isinstance(it, dict)]
+
+
+def _v2b_add_income(amount, source):
+    """আয় expenses.json-এ type:'income' entry হিসেবে যোগ করে।"""
+    amount = _v2b_num(amount)
+    source = str(source or "").strip(" \t।.,—-:") or "সাধারণ আয়"
+    if not amount or float(amount) <= 0:
+        return {"ok": False, "reason": "bad_amount",
+                "message": "আয়ের পরিমাণটা বুঝলাম না বাবু — এভাবে বলো: "
+                           "আয় লিখো ৫০০ টাকা টিউশনি"}
+    items = _v2b_finance_entries()
+    items.append({"date": str(date.today()), "item": source,
+                  "amount": amount, "type": "income", "source": source})
+    try:
+        save_json(EXPENSES_FILE, items)
+    except Exception as e:
+        return {"ok": False, "reason": "save_failed",
+                "message": "আয়টা লিখতে পারলাম না বাবু: " + str(e)}
+    month = _v2b_finance_month()
+    return {"ok": True, "amount": amount, "source": source,
+            "message": ("লিখে রাখলাম বাবু: আয় " + _v2b_bn(amount)
+                        + " টাকা (" + source + ")। এ মাসে এখন পর্যন্ত আয় "
+                        + _v2b_bn(month["income"]) + " টাকা, খরচ "
+                        + _v2b_bn(month["expense"]) + " টাকা, বাকি "
+                        + _v2b_bn(month["balance"]) + " টাকা।")}
+
+
+def _v2b_finance_month(month=None):
+    """এক মাসের আয়/খরচ/বাকি + খাত অনুযায়ী ভাগ। month='YYYY-MM' বা None।"""
+    if not month or not re.fullmatch(r"\d{4}-\d{2}", str(month)):
+        month = date.today().strftime("%Y-%m")
+    income = expense = 0.0
+    by_source, by_category, count = {}, {}, 0
+    for it in _v2b_finance_entries():
+        if not str(it.get("date", "")).startswith(month):
+            continue
+        try:
+            amt = float(it.get("amount") or 0)
+        except Exception:
+            continue
+        count += 1
+        if str(it.get("type") or "").lower() == "income":
+            income += amt
+            src = str(it.get("source") or it.get("item") or "সাধারণ আয়")
+            by_source[src] = by_source.get(src, 0.0) + amt
+        else:  # type নেই (পুরনো entry) মানেই খরচ — বিদ্যমান format
+            expense += amt
+            cat = _v2b_category(it.get("item"))
+            by_category[cat] = by_category.get(cat, 0.0) + amt
+    return {"ok": True, "month": month,
+            "income": _v2b_num(income), "expense": _v2b_num(expense),
+            "balance": _v2b_num(income - expense),
+            "income_by_source": {k: _v2b_num(v)
+                                 for k, v in by_source.items()},
+            "expense_by_category": {k: _v2b_num(v)
+                                    for k, v in by_category.items()},
+            "entries": count}
+
+
+def _v2b_finance_report(month=None):
+    r = _v2b_finance_month(month)
+    out = ["🧾 মাসিক হিসাব — " + _v2b_bn(r["month"]),
+           "আয়: " + _v2b_bn(r["income"]) + " টাকা",
+           "খরচ: " + _v2b_bn(r["expense"]) + " টাকা",
+           "বাকি: " + _v2b_bn(r["balance"]) + " টাকা"]
+    if r["income_by_source"]:
+        out.append("আয়ের উৎস অনুযায়ী:")
+        for k in sorted(r["income_by_source"],
+                        key=lambda k: -r["income_by_source"][k]):
+            out.append("• " + k + ": "
+                       + _v2b_bn(r["income_by_source"][k]) + " টাকা")
+    if r["expense_by_category"]:
+        out.append("খরচের খাত অনুযায়ী:")
+        for k in sorted(r["expense_by_category"],
+                        key=lambda k: -r["expense_by_category"][k]):
+            out.append("• " + k + ": "
+                       + _v2b_bn(r["expense_by_category"][k]) + " টাকা")
+    if not r["entries"]:
+        out.append("এ মাসে এখনো আয়/খরচ কিছু লেখা নেই বাবু। "
+                   "'আয় লিখো ৫০০ টাকা টিউশনি' আর 'খরচ ৫০ টাকা রিকশা' — "
+                   "এভাবে বললেই খাতায় উঠবে।")
+    r["message"] = "\n".join(out)
+    return r
+
+
+# =====================================================================
+#  চ-৫ ভিডিও-প্রস্তুতি প্যাক + চ-৬ ডুপ্লিকেট ধরা
+#  প্যাক = কাগজপত্রের ফোল্ডার (idea/script/scenes/srt/brief/checklist)।
+#  ভিডিও generation নয় — ভিডিও বানানো আলাদা কাজ, এটা শুধু প্রস্তুতি।
+# =====================================================================
+
+def _v2b_packs_registry():
+    try:
+        data = load_json(DATA / "v2_packs.json", {})
+    except Exception:
+        data = {}
+    if isinstance(data, list):  # পুরনো/অন্য আকার হলেও পড়তে পারি
+        data = {"packs": data}
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get("packs"), list):
+        data["packs"] = []
+    return data
+
+
+def _v2b_packs_save(reg):
+    try:
+        save_json(DATA / "v2_packs.json", reg)
+        return True
+    except Exception:
+        return False
+
+
+def _v2b_slug(idea):
+    s = re.sub(r"[^a-z0-9]+", "-", str(idea or "").lower()).strip("-")
+    s = s[:60].strip("-")
+    if len(s) < 3:
+        try:
+            s = "pack-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        except Exception:
+            s = "pack"
+    return s
+
+
+def _v2b_norm_title(s):
+    s = str(s or "").lower()
+    s = re.sub(r"[।.,!?|—\-_:;\"'()\[\]{}#@]+", " ", s)
+    return " ".join(s.split())
+
+
+def _v2b_similar(a, b):
+    """একই/কাছাকাছি শিরোনাম কিনা: হুবহু, একটা আরেকটার ভেতরে,
+    বা শব্দ মিলের অনুপাত (Jaccard) >= 0.6।"""
+    na, nb = _v2b_norm_title(a), _v2b_norm_title(b)
+    if not na or not nb:
+        return False
+    if na == nb or na in nb or nb in na:
+        return True
+    ta, tb = set(na.split()), set(nb.split())
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / float(len(ta | tb)) >= 0.6
+
+
+def _v2b_existing_packs():
+    """registry + video-packs ফোল্ডার মিলিয়ে বিদ্যমান প্যাকের তালিকা।"""
+    packs, seen = [], set()
+    for p in _v2b_packs_registry().get("packs", []):
+        if isinstance(p, dict) and p.get("title"):
+            packs.append({"title": str(p["title"]),
+                          "slug": str(p.get("slug") or ""),
+                          "path": str(p.get("path") or "")})
+            seen.add(str(p.get("slug") or ""))
+    try:
+        root = BASE / "video-packs"
+        if root.exists():
+            for d in sorted(root.iterdir()):
+                if not d.is_dir() or d.name in seen:
+                    continue
+                title = d.name
+                try:
+                    idea_md = d / "idea.md"
+                    if idea_md.exists():
+                        for ln in idea_md.read_text(
+                                encoding="utf-8",
+                                errors="replace").splitlines():
+                            ln = ln.strip().lstrip("#").strip()
+                            if ln:
+                                title = ln
+                                break
+                except Exception:
+                    pass
+                packs.append({"title": title, "slug": d.name,
+                              "path": str(d)})
+    except Exception:
+        pass
+    return packs
+
+
+def _v2b_pack_files(idea):
+    """প্যাকের ৬টা ফাইলের খসড়া লেখা। script Gemini থাকলে তার, না হলে কাঠামো।"""
+    script_body = _v2b_gemini(
+        "বাংলা অ্যানিমেটেড গল্পের ভিডিওর (৬০-৯০ সেকেন্ড) স্ক্রিপ্টের খসড়া "
+        "লেখো এই আইডিয়া থেকে: " + idea + "\n"
+        "গঠন: প্রথম ৩ সেকেন্ডের hook লাইন, তারপর দৃশ্য ধরে ধরে narration/"
+        "সংলাপ (কে বলছে লিখে), শেষে আবেগী সমাপ্তি + ছোট শিক্ষা। "
+        "গল্পটা যেন সম্পূর্ণ হয়। সহজ বাংলায়।")
+    script_source = "gemini" if script_body else "template"
+    if not script_body:
+        script_body = (
+            "## Hook (প্রথম ৩ সেকেন্ড)\n"
+            "[সবচেয়ে টানটান মুহূর্তটা দিয়ে শুরু — প্রশ্ন বা ধাক্কা]\n\n"
+            "## দৃশ্য ১ — পরিচিতি\nNarration: [কে, কোথায়, কী অবস্থা]\n\n"
+            "## দৃশ্য ২ — সমস্যা/টুইস্ট\nNarration: [ঘটনা মোড় নেয়]\n\n"
+            "## দৃশ্য ৩ — আবেগী মুহূর্ত\nসংলাপ: [মনের কথা]\n\n"
+            "## সমাপ্তি — শিক্ষা\nNarration: [গল্পের শিক্ষা এক লাইনে]\n\n"
+            "(Gemini key থাকলে এই কাঠামোতে পুরো স্ক্রিপ্ট লিখে দিতাম বাবু।)")
+    files = {
+        "idea.md": ("# " + idea + "\n\n"
+                    "- তৈরি: " + _v2b_now() + "\n"
+                    "- ধরন: বাংলা অ্যানিমেটেড গল্প (৬০-৯০ সেকেন্ড)\n"
+                    "- মূল আবেগ: [ভালোবাসা / কষ্ট / বিস্ময় — বেছে নাও]\n"
+                    "- টুইস্ট: [শেষের মোড়টা কী]\n"
+                    "- শিক্ষা: [এক লাইনে]\n"),
+        "script.md": "# স্ক্রিপ্ট খসড়া — " + idea + "\n\n" + script_body + "\n",
+        "scenes.md": ("# দৃশ্য তালিকা — " + idea + "\n\n"
+                      "| # | সময় | দৃশ্য | চরিত্র | ক্যামেরা |\n"
+                      "|---|------|------|--------|----------|\n"
+                      "| ১ | ০-৩সে | Hook — টানটান মুহূর্ত | বড় করে ফ্রেমে | close-up |\n"
+                      "| ২ | ৩-১৫সে | পরিচিতি | | medium |\n"
+                      "| ৩ | ১৫-৪০সে | সমস্যা/টুইস্ট | | medium |\n"
+                      "| ৪ | ৪০-৬৫সে | আবেগী মুহূর্ত | | close-up |\n"
+                      "| ৫ | ৬৫-৯০সে | সমাপ্তি + শিক্ষা | | wide |\n\n"
+                      "মনে রেখো: চরিত্র বড় ও রঙিন, প্রতি ২-৩ সেকেন্ডে দৃশ্য বদল, "
+                      "প্রতি কাটে transition sound, কোনো নীরব ফাঁক নয়।\n"),
+        "subtitles.srt": ("1\n00:00:00,000 --> 00:00:03,000\n"
+                          "[Hook লাইন এখানে]\n\n"
+                          "2\n00:00:03,000 --> 00:00:08,000\n"
+                          "[পরের লাইন]\n\n"
+                          "3\n00:00:08,000 --> 00:00:13,000\n"
+                          "[ভয়েসের সঙ্গে মিলিয়ে বাকি লাইন বসাও]\n"),
+        "thumbnail-brief.md": ("# থাম্বনেইল ব্রিফ — " + idea + "\n\n"
+                               "- বড় মুখ/চরিত্র, স্পষ্ট আবেগ (অবাক/কান্না/হাসি)\n"
+                               "- ৩-৪ শব্দের বড় লেখা, উজ্জ্বল রঙ, গাঢ় outline\n"
+                               "- পেছনে সরল ব্যাকগ্রাউন্ড, একটাই ফোকাস\n"
+                               "- মোবাইলে ছোট আকারেও পড়া যায় কিনা যাচাই করো\n"),
+        "checklist.md": ("# চেকলিস্ট — " + idea + "\n\n"
+                         "- [ ] স্ক্রিপ্ট চূড়ান্ত (গল্প সম্পূর্ণ তো?)\n"
+                         "- [ ] ভয়েস রেকর্ড/জেনারেট\n"
+                         "- [ ] দৃশ্য বানানো (চরিত্র বড়, রঙিন)\n"
+                         "- [ ] সাবটাইটেল/অন-স্ক্রিন লেখা মেলানো\n"
+                         "- [ ] সাউন্ড ডিজাইন (SFX + music, নীরব ফাঁক নয়)\n"
+                         "- [ ] থাম্বনেইল তৈরি\n"
+                         "- [ ] title/tags/description (SEO সাজেশন নেওয়া যায়)\n"
+                         "- [ ] প্রিভিউ দেখে অনুমতি — তারপরই আপলোড\n"),
+    }
+    return files, script_source
+
+
+def _v2b_make_pack(idea, force=False):
+    """চ-৫+চ-৬ মূল কাজ। ডুপ্লিকেট থাকলে force ছাড়া থামে।"""
+    idea = str(idea or "").strip(" :।")
+    if not idea:
+        return {"ok": False, "reason": "no_idea",
+                "message": "কীসের ভিডিও প্যাক বাবু? এভাবে বলো: "
+                           "ভিডিও প্যাক বানাও: <আইডিয়া>"}
+    if not force:
+        for p in _v2b_existing_packs():
+            if _v2b_similar(idea, p["title"]):
+                reg = _v2b_packs_registry()
+                reg["pending"] = {"idea": idea, "created": _v2b_now()}
+                _v2b_packs_save(reg)
+                return {"ok": False, "reason": "duplicate",
+                        "existing": p,
+                        "message": ("থামলাম বাবু — এই গল্পের প্যাক আগেই আছে: "
+                                    "«" + p["title"] + "»"
+                                    + (" (" + p["path"] + ")"
+                                       if p["path"] else "")
+                                    + "। তবু বানাতে চাইলে বলো 'তবু বানাও'।")}
+    slug = _v2b_slug(idea)
+    root = BASE / "video-packs"
+    folder = root / slug
+    n = 2
+    while folder.exists():
+        folder = root / (slug + "-" + str(n))
+        n += 1
+    files, script_source = _v2b_pack_files(idea)
+    try:
+        folder.mkdir(parents=True, exist_ok=False)
+        for name, content in files.items():
+            (folder / name).write_text(content, encoding="utf-8")
+    except Exception as e:
+        return {"ok": False, "reason": "write_failed",
+                "message": "প্যাকের ফোল্ডার বানাতে পারলাম না বাবু: " + str(e)}
+    reg = _v2b_packs_registry()
+    reg["packs"].append({"title": idea, "slug": folder.name,
+                         "path": str(folder), "created": _v2b_now()})
+    reg.pop("pending", None)
+    _v2b_packs_save(reg)
+    try:
+        log_change("ভিডিও প্যাক তৈরি: " + idea)
+    except Exception:
+        pass
+    return {"ok": True, "title": idea, "slug": folder.name,
+            "path": str(folder), "files": sorted(files.keys()),
+            "script_source": script_source,
+            "message": ("📦 ভিডিও-প্রস্তুতি প্যাক বানালাম বাবু: «" + idea + "»\n"
+                        "পথ: " + str(folder) + "\n"
+                        "ফাইল: " + ", ".join(sorted(files.keys())) + "\n"
+                        "স্ক্রিপ্ট: " + ("Gemini-র খসড়া"
+                                       if script_source == "gemini"
+                                       else "কাঠামো (Gemini key থাকলে পুরো "
+                                            "খসড়া লিখে দিতাম)") + "।\n"
+                        "স্পষ্ট করে বলি: এটা প্রস্তুতির কাগজপত্র মাত্র, "
+                        "ভিডিও generation নয় — ভিডিও বানানো এর পরের ধাপ।")}
+
+
+def _v2b_pack_list():
+    packs = _v2b_existing_packs()
+    if not packs:
+        return {"ok": True, "packs": [],
+                "message": "এখনো কোনো ভিডিও প্যাক নেই বাবু। "
+                           "'ভিডিও প্যাক বানাও: <আইডিয়া>' বললেই বানিয়ে দেব।"}
+    out = ["📦 ভিডিও প্যাক তালিকা (" + _v2b_bn(len(packs)) + "টা):"]
+    for i, p in enumerate(packs, 1):
+        out.append(_v2b_bn(i) + ". " + p["title"]
+                   + (" — " + p["path"] if p["path"] else ""))
+    return {"ok": True, "packs": packs, "message": "\n".join(out)}
+
+
+def _v2b_force_pending(arg):
+    """'তবু বানাও' — pending আইডিয়া (বা সঙ্গে দেওয়া আইডিয়া) জোর করে বানায়।"""
+    idea = str(arg or "").strip(" :।")
+    if not idea:
+        try:
+            pending = _v2b_packs_registry().get("pending") or {}
+            idea = str(pending.get("idea") or "")
+        except Exception:
+            idea = ""
+    if not idea:
+        return {"ok": False, "reason": "no_pending",
+                "message": "কোনটা তবু বানাব বাবু? আগে 'ভিডিও প্যাক বানাও: "
+                           "<আইডিয়া>' বলো — ডুপ্লিকেট হলে তখন 'তবু বানাও' "
+                           "বললেই হবে।"}
+    return _v2b_make_pack(idea, force=True)
+
+
+# =====================================================================
+#  Entry points
+# =====================================================================
+
+def v2_handle_b(text, low):
+    """শুধু স্পষ্ট phrase-এ উত্তর; না হলে None (অন্য handler-এর কাজ)।"""
+    try:
+        text = str(text or "")
+        low = str(low or text.lower())
+        t = text.strip()
+        if not t:
+            return None
+
+        # চ-৬ প্যাক তালিকা
+        if "প্যাক তালিকা" in t:
+            return _v2b_pack_list()["message"]
+
+        # চ-৬ ডুপ্লিকেটের পর জোর করে বানানো
+        if t.startswith("তবু বানাও"):
+            return _v2b_force_pending(t[len("তবু বানাও"):])["message"]
+
+        # চ-৫ ভিডিও প্যাক
+        if "ভিডিও প্যাক বানাও" in t:
+            arg = t.split("ভিডিও প্যাক বানাও", 1)[1]
+            return _v2b_make_pack(arg)["message"]
+
+        # চ-১ কমেন্ট খসড়া
+        if "কমেন্টের খসড়া" in t:
+            arg = t.split("কমেন্টের খসড়া", 1)[1]
+            return _v2b_comment_drafts(arg)["message"]
+
+        # চ-২ SEO সাজেশন
+        if "seo" in low and "সাজেশন" in t:
+            arg = re.split(r"seo\s*সাজেশন", t, flags=re.I)[-1]
+            return _v2b_seo(arg)["message"]
+
+        # চ-৩ বহুভাষা প্যাক
+        if "বহুভাষা প্যাক" in t:
+            arg = t.split("বহুভাষা প্যাক", 1)[1]
+            return _v2b_langpack(arg)["message"]
+
+        # চ-৪ আয় লেখা: "আয় লিখো ৫০০ টাকা টিউশনি"
+        if "আয় লিখো" in t or "আয় লেখো" in t:
+            m = re.search(r"([০-৯0-9][০-৯0-9,]*)\s*টাকা\s*(.*)", t)
+            if not m:
+                return ("আয়ের পরিমাণটা বলো বাবু — এভাবে: "
+                        "আয় লিখো ৫০০ টাকা টিউশনি")
+            try:
+                amount = float(_bn_digits(m.group(1)).replace(",", ""))
+            except Exception:
+                return "আয়ের পরিমাণটা বুঝলাম না বাবু — আবার বলো তো।"
+            return _v2b_add_income(amount, m.group(2))["message"]
+
+        # চ-৪ মাসিক হিসাব (চাইলে মাস: "মাসিক হিসাব 2026-11")
+        if "মাসিক হিসাব" in t:
+            m = re.search(r"(\d{4}-\d{2})", _bn_digits(t))
+            return _v2b_finance_report(m.group(1) if m else None)["message"]
+
+        return None
+    except Exception:
+        return None
+
+
+def v2_api_b(action, data):
+    """API entry: চেনা action-এ dict, না হলে None।"""
+    try:
+        data = data if isinstance(data, dict) else {}
+        action = str(action or "").strip()
+
+        if action == "finance_month":
+            return _v2b_finance_report(data.get("month"))
+        if action == "income_add":
+            return _v2b_add_income(data.get("amount"), data.get("source"))
+        if action == "comment_drafts":
+            return _v2b_comment_drafts(data.get("video_id")
+                                       or data.get("video")
+                                       or data.get("url") or "")
+        if action == "seo_suggestion":
+            return _v2b_seo(data.get("video_id") or data.get("title")
+                            or data.get("arg") or "")
+        if action == "lang_pack":
+            return _v2b_langpack(data.get("title") or "")
+        if action == "video_pack":
+            return _v2b_make_pack(data.get("idea") or "",
+                                  force=bool(data.get("force")))
+        if action == "pack_list":
+            return _v2b_pack_list()
+        return None
+    except Exception as e:
+        return {"ok": False, "reason": "error", "message": str(e)}
+
+
+# ================= v2.0 frag_c.py =================
+# =============================================================================
+# frag_c.py — Desktop Sokhi v2.0 worker-3 (MAYA + mic diagnostic pack)
+# Coordinator: এই পুরো ফাইলটা sokhi.py-তে বসাবে (handle_message / API dispatch-এর
+# আগে)। Import-এ শুধু def/constant — কোনো side-effect নেই, কোনো import লাগে না।
+# ব্যবহারযোগ্য global (sokhi.py-তে আগেই আছে): DATA, BASE, load_json, save_json,
+# get_config(), save_config, _gemini_or_none, http_get, queue_toast, log_change,
+# datetime, date, time, re, json, os, sys, subprocess, shutil, Path।
+#
+# Entry point:
+#   v2_handle_c(text, low) -> str | None   (শুধু স্পষ্ট phrase-এ উত্তর, নইলে None)
+#   v2_api_c(action, data) -> dict | None  (অচেনা action-এ None)
+# API action: organize_plan, organize_apply, organize_cancel, organize_delete
+#   (সবসময় অস্বীকার), voice_choices, voice_choose, voice_speed, brightness,
+#   guardian_enroll, guardian_check, guardian_status, guardian_toggle,
+#   mic_diagnostic
+# অন্য public: v2_voice_choice_steps(), v2_guardian_check(features),
+#   v2_guardian_gate(features, is_voice), v2_mic_diagnostic(),
+#   v2_organize_plan(target, override=None), v2_organize_apply(),
+#   v2_set_brightness(level=None, delta=None)
+#
+# Coordinator-এর জন্য জরুরি নোট:
+#  * B5 gate: v2_guardian_gate() শুধু VOICE কমান্ডের পথে ডাকতে হবে (পেজ থেকে
+#    আসা voice-feature সহ)। টাইপ করা chat-এ কখনো ডাকা যাবে না — টাইপ সবসময়
+#    খোলা। পেজে feature বের করা (pitch/energy গড় জাতীয় সংখ্যা) + enrollment
+#    বোতাম coordinator-এর UI কাজ; এখানে শুধু সেভ/মেলানো আছে।
+#  * B2: voice_rate এখানে 0.7–1.4 সীমায় সেভ হয় (ধাপ 0.1)। বিদ্যমান
+#    _clamp_voice_rate() এখন 0.8–1.2-তে আটকায় — কার্যকর গতি পুরোটা পেতে
+#    coordinator-কে ওই clamp 0.7–1.4 করতে হবে, নইলে 0.7/1.3/1.4 সেভ হলেও
+#    শোনা যাবে 0.8/1.2 পর্যন্তই।
+#  * config-এ voice_guardian-এর default এখানে পড়ার সময় False ধরা হয়;
+#    চাইলে get_config()-এ setdefault("voice_guardian", False) যোগ করা যায়।
+#  * সবকিছু FREE / stdlib-only। ফাইল মোছা এই pack-এ নেই — কোথাও unlink দিয়ে
+#    ব্যবহারকারীর ফাইল মোছা হয় না (শুধু নিজের pending-state ফাইল সরানো হয়)।
+# =============================================================================
+
+_V2C_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+# --------------------------------------------------------------- B1 organize
+# (key, বাংলা লেবেল, সাব-ফোল্ডারের নাম, extension সেট) — ক্রমই দেখানোর ক্রম।
+_V2C_CATEGORIES = (
+    ("image", "ছবি", "ছবি",
+     {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico",
+      ".heic", ".heif", ".avif", ".tif", ".tiff"}),
+    ("video", "ভিডিও", "ভিডিও",
+     {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v",
+      ".3gp", ".mpg", ".mpeg"}),
+    ("doc", "নথি", "নথি",
+     {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt",
+      ".rtf", ".odt", ".ods", ".odp", ".csv", ".md", ".epub"}),
+    ("archive", "zip/আর্কাইভ", "zip",
+     {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst"}),
+    ("other", "অন্যান্য", "অন্যান্য", set()),
+)
+_V2C_CATEGORY_FOLDERS = {c[2] for c in _V2C_CATEGORIES}
+# জঞ্জাল-মনে-হওয়া: শুধু তালিকা, কখনো সরানোও নয়, মোছাও নয়।
+_V2C_JUNK_EXTS = {".tmp", ".temp", ".part", ".crdownload", ".download",
+                  ".bak", ".old", ".log"}
+_V2C_JUNK_NAMES = {"desktop.ini", "thumbs.db", "ehthumbs.db", ".ds_store"}
+_V2C_KEEP_EXTS = {".lnk", ".url"}          # Desktop shortcut — যেখানে আছে থাক
+_V2C_PENDING_TTL = 3600                    # পরিকল্পনা ১ ঘণ্টা পর মেয়াদোত্তীর্ণ
+_V2C_PLAN_LIST_CAP = 30                    # chat-এ সর্বোচ্চ এত ফাইলের নাম
+
+# --------------------------------------------------------------- B2 speed
+_V2C_RATE_MIN, _V2C_RATE_MAX, _V2C_RATE_STEP = 0.7, 1.4, 0.1
+
+# --------------------------------------------------------------- B4 voices
+# বিদ্যমান whitelist-এর হুবহু id (TTS_VOICE_WHITELIST + GEMINI_TTS_VOICES)।
+_V2C_VOICE_CHOICES = (
+    {"n": 1, "id": "bn-BD-NabanitaNeural", "label": "নাবনিতা",
+     "engine": "edge", "config_key": "tts_voice",
+     "desc": "নারী কণ্ঠ, বাংলাদেশি বাংলা (Edge)"},
+    {"n": 2, "id": "bn-IN-TanishaaNeural", "label": "তানিশা",
+     "engine": "edge", "config_key": "tts_voice",
+     "desc": "নারী কণ্ঠ (Edge)"},
+    {"n": 3, "id": "bn-BD-PradeepNeural", "label": "প্রদীপ",
+     "engine": "edge", "config_key": "tts_voice",
+     "desc": "পুরুষ কণ্ঠ, বাংলাদেশি বাংলা (Edge)"},
+    {"n": 4, "id": "Aoede", "label": "Gemini Aoede (আওয়েদে)",
+     "engine": "gemini", "config_key": "gemini_voice",
+     "desc": "উষ্ণ নারী কণ্ঠ (Gemini — ফ্রি key লাগবে)"},
+    {"n": 5, "id": "Kore", "label": "Gemini Kore (কোরে)",
+     "engine": "gemini", "config_key": "gemini_voice",
+     "desc": "নারী কণ্ঠ (Gemini — ফ্রি key লাগবে)"},
+    {"n": 6, "id": "Leda", "label": "Gemini Leda (লেডা)",
+     "engine": "gemini", "config_key": "gemini_voice",
+     "desc": "নারী কণ্ঠ (Gemini — ফ্রি key লাগবে)"},
+    {"n": 7, "id": "Callirrhoe", "label": "Gemini Callirrhoe (ক্যালিরো)",
+     "engine": "gemini", "config_key": "gemini_voice",
+     "desc": "নারী কণ্ঠ (Gemini — ফ্রি key লাগবে)"},
+    {"n": 8, "id": "Puck", "label": "Gemini Puck (পাক)",
+     "engine": "gemini", "config_key": "gemini_voice",
+     "desc": "পুরুষ কণ্ঠ (Gemini — ফ্রি key লাগবে)"},
+)
+
+# --------------------------------------------------------------- B5 guardian
+_V2C_GUARDIAN_THRESHOLD = 0.70
+_V2C_GUARDIAN_LIMIT = (
+    "মনে রেখো: এটা হালকা পরীক্ষামূলক সুবিধা, নিরাপত্তা-ব্যবস্থা নয় — বড় মডেল "
+    "ছাড়া শুধু গলার কিছু সংখ্যা (pitch/energy জাতীয়) মিলিয়ে দেখি, তাই ভুল "
+    "হতেই পারে। ভুল হলে ভয় নেই: টাইপ করে লিখলেই সব চলবে, PIN দিয়েও ঢোকা "
+    "যাবে — গার্ডিয়ান শুধু ভয়েস-কমান্ডে কাজ করে, টাইপ করা chat কখনো আটকায় না।")
+
+
+# --------------------------------------------------------------- helpers
+def _v2c_norm_digits(s):
+    try:
+        return (s or "").translate(_V2C_BN_DIGITS)
+    except Exception:
+        return s or ""
+
+
+def _v2c_fmt_size(n):
+    try:
+        n = float(n)
+    except Exception:
+        n = 0
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{int(n)} B"
+
+
+def _v2c_cfg():
+    try:
+        cfg = get_config()
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v2c_save_cfg(cfg):
+    try:
+        save_config(cfg)
+        return True
+    except Exception:
+        return False
+
+
+def _v2c_log(text):
+    try:
+        log_change(text)
+    except Exception:
+        pass
+
+
+def _v2c_data_file(name):
+    return Path(DATA) / name
+
+
+def _v2c_load_state(name):
+    try:
+        obj = load_json(_v2c_data_file(name), {})
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v2c_save_state(name, obj):
+    try:
+        Path(DATA).mkdir(parents=True, exist_ok=True)
+        save_json(_v2c_data_file(name), obj)
+        return True
+    except Exception:
+        return False
+
+
+def _v2c_is_windows():
+    try:
+        return sys.platform.startswith("win")
+    except Exception:
+        return False
+
+
+def _v2c_home():
+    return Path.home()
+
+
+# --------------------------------------------------------------- B1: organize
+def _v2c_target_candidates(target):
+    """Downloads/Desktop-এর সম্ভাব্য পথ, পছন্দের ক্রমে।
+    Desktop-এ OneDrive-এর পথ আগে (Windows known-folder redirection থাকলে
+    আসল Desktop ওটাই), তারপর সাধারণ ~/Desktop।"""
+    home = _v2c_home()
+    onedrive_roots = []
+    for env_key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        try:
+            val = (os.environ.get(env_key) or "").strip()
+        except Exception:
+            val = ""
+        if val:
+            onedrive_roots.append(Path(val))
+    onedrive_roots.append(home / "OneDrive")
+    folder = "Desktop" if target == "desktop" else "Downloads"
+    cands, seen = [], set()
+    for root in onedrive_roots + [home]:
+        p = root / folder
+        key = str(p).lower()
+        if key not in seen:
+            seen.add(key)
+            cands.append(p)
+    # Downloads-এ সাধারণ পথটাই আসল হয় বেশি; OneDrive শুধু fallback।
+    if target != "desktop":
+        cands = [home / folder] + [c for c in cands if c != home / folder]
+    return cands
+
+
+def _v2c_resolve_target(target, override=None):
+    """(root Path | None, বাংলা লেবেল, error বার্তা | None)"""
+    label = "Desktop" if target == "desktop" else "Downloads"
+    if override:
+        root = Path(str(override))
+        label = root.name or label
+    else:
+        cands = _v2c_target_candidates(target)
+        root = None
+        for cand in cands:                       # ফাইল আছে এমন প্রথমটা
+            try:
+                if cand.is_dir() and any(p.is_file() for p in cand.iterdir()):
+                    root = cand
+                    break
+            except Exception:
+                continue
+        if root is None:                         # নইলে আছে এমন প্রথমটা
+            for cand in cands:
+                try:
+                    if cand.is_dir():
+                        root = cand
+                        break
+                except Exception:
+                    continue
+        if root is None:
+            return None, label, (f"{label} ফোল্ডারটা খুঁজে পেলাম না "
+                                 f"(খুঁজেছি: {', '.join(str(c) for c in cands)})।")
+    try:
+        root_r = root.resolve()
+    except Exception:
+        root_r = root
+    # ভুল করে হোম/অ্যাপের নিজের ফোল্ডার গোছানো আটকাই।
+    blocked = set()
+    for p in (_v2c_home(), Path(BASE), Path(DATA)):
+        try:
+            blocked.add(str(p.resolve()).lower())
+        except Exception:
+            blocked.add(str(p).lower())
+    if str(root_r).lower() in blocked or str(root_r) == root_r.anchor:
+        return None, label, ("ওই ফোল্ডারটা গোছাব না — ওটা হোম/অ্যাপের নিজের "
+                             "জায়গা, ওখানে হাত দিলে জরুরি ফাইল সরে যেতে পারে। "
+                             "Downloads বা Desktop গোছাতে বলো।")
+    if not root.is_dir():
+        return None, label, f"ফোল্ডারটা পেলাম না: {root}"
+    return root, label, None
+
+
+def _v2c_category_of(path):
+    ext = path.suffix.lower()
+    for key, label, folder, exts in _V2C_CATEGORIES:
+        if ext in exts:
+            return key, label, folder
+    return "other", "অন্যান্য", "অন্যান্য"
+
+
+def _v2c_is_junk(path, size):
+    name = path.name.lower()
+    if name in _V2C_JUNK_NAMES or name.startswith("~$") \
+            or name.startswith(".~lock."):
+        return True
+    if path.suffix.lower() in _V2C_JUNK_EXTS:
+        return True
+    return size == 0
+
+
+def _v2c_unique_dst(dst):
+    """dst থাকলে 'নাম (1).ext' জাতীয় খালি নাম — কখনো overwrite নয়।"""
+    if not dst.exists():
+        return dst
+    stem, suffix = dst.stem, dst.suffix
+    for i in range(1, 1000):
+        cand = dst.parent / f"{stem} ({i}){suffix}"
+        if not cand.exists():
+            return cand
+    return dst.parent / f"{stem} ({int(time.time())}){suffix}"
+
+
+def v2_organize_plan(target="downloads", override=None):
+    """শুধু পরিকল্পনা বানায় ও pending state সেভ করে — একটা ফাইলও সরায় না।
+    শুধু ওপরের স্তরের ফাইল; সাব-ফোল্ডার/shortcut/জঞ্জাল-মনে-হওয়া ছোঁয়া হয় না।"""
+    target = "desktop" if str(target).lower() == "desktop" else "downloads"
+    root, label, err = _v2c_resolve_target(target, override)
+    if err:
+        return {"ok": False, "target": target, "root": "", "moves": [],
+                "message": err}
+    moves, junk, skipped = [], [], {"folder": 0, "shortcut": 0, "other": 0}
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except Exception as e:
+        return {"ok": False, "target": target, "root": str(root), "moves": [],
+                "message": f"{label} ফোল্ডারটা পড়তে পারলাম না ({e}) — "
+                           "অনুমতিটা একবার দেখে নাও।"}
+    for entry in entries:
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                skipped["folder"] += 1
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                skipped["other"] += 1
+                continue
+            if entry.name.startswith("."):
+                skipped["other"] += 1
+                continue
+            if entry.name in _V2C_CATEGORY_FOLDERS \
+                    or entry.name.lower() == "zip":
+                # category ফোল্ডারের নামেরই ফাইল — সরালে ফোল্ডার বানানো আটকাবে
+                skipped["other"] += 1
+                continue
+            size = entry.stat().st_size
+            if _v2c_is_junk(entry, size):
+                junk.append({"name": entry.name, "path": str(entry),
+                             "size": size})
+                continue
+            if entry.suffix.lower() in _V2C_KEEP_EXTS:
+                skipped["shortcut"] += 1
+                continue
+            _key, _clabel, folder = _v2c_category_of(entry)
+            dst = _v2c_unique_dst(root / folder / entry.name)
+            moves.append({"src": str(entry), "dst": str(dst),
+                          "name": entry.name, "category": folder,
+                          "size": size})
+        except Exception:
+            skipped["other"] += 1
+            continue
+    counts = {}
+    for _key, clabel, folder, _exts in _V2C_CATEGORIES:
+        sel = [m for m in moves if m["category"] == folder]
+        if sel:
+            counts[folder] = {"label": clabel, "count": len(sel),
+                              "bytes": sum(m["size"] for m in sel)}
+    pending = {"target": target, "label": label, "root": str(root),
+               "created_ts": time.time(), "moves": moves, "junk": junk}
+    if moves:
+        _v2c_save_state("v2_organize.json", pending)
+    else:
+        _v2c_save_state("v2_organize.json", {})
+    result = {"ok": True, "target": target, "label": label, "root": str(root),
+              "moves": moves, "junk": junk, "skipped": skipped,
+              "counts": counts, "total_count": len(moves),
+              "total_bytes": sum(m["size"] for m in moves)}
+    result["message"] = _v2c_plan_message(result)
+    return result
+
+
+def _v2c_plan_message(plan):
+    label, root = plan["label"], plan["root"]
+    if not plan["moves"]:
+        lines = [f"{label} ফোল্ডারে গোছানোর মতো ছড়ানো ফাইল পেলাম না — "
+                 f"বেশ পরিষ্কারই আছে।\nপথ: {root}"]
+    else:
+        lines = [f"{label} গোছানোর পরিকল্পনা (এখনো কিছু সরাইনি):",
+                 f"পথ: {root}",
+                 f"মোট {plan['total_count']}টা ফাইল "
+                 f"({_v2c_fmt_size(plan['total_bytes'])}) সাব-ফোল্ডারে যাবে:"]
+        for _key, clabel, folder, _exts in _V2C_CATEGORIES:
+            info = plan["counts"].get(folder)
+            if info:
+                lines.append(f"• {clabel} → ‘{folder}’ ফোল্ডারে: "
+                             f"{info['count']}টা ({_v2c_fmt_size(info['bytes'])})")
+        shown = plan["moves"][:_V2C_PLAN_LIST_CAP]
+        lines.append("কোনটা কোথায় যাবে:")
+        lines += [f"  {m['name']} → {m['category']}/" for m in shown]
+        if len(plan["moves"]) > len(shown):
+            lines.append(f"  …আরও {len(plan['moves']) - len(shown)}টা ফাইল "
+                         "(একই নিয়মে)")
+        lines.append("একই নামের ফাইল আগে থাকলে নতুনটার নামে (1), (2) যোগ "
+                     "হবে — কিছু overwrite হবে না।")
+    if plan["junk"]:
+        lines.append(f"জঞ্জাল মনে হচ্ছে এমন {len(plan['junk'])}টা ফাইল "
+                     "(এগুলো ছোঁব না, শুধু তালিকা দিলাম — মুছা আমার কাজ নয়):")
+        lines += [f"  {j['name']} ({_v2c_fmt_size(j['size'])})"
+                  for j in plan["junk"][:15]]
+        if len(plan["junk"]) > 15:
+            lines.append(f"  …আরও {len(plan['junk']) - 15}টা")
+    sk = plan["skipped"]
+    kept = []
+    if sk.get("folder"):
+        kept.append(f"{sk['folder']}টা সাব-ফোল্ডার")
+    if sk.get("shortcut"):
+        kept.append(f"{sk['shortcut']}টা shortcut")
+    if kept:
+        lines.append("যেখানে আছে সেখানেই থাকবে: " + ", ".join(kept) + "।")
+    if plan["moves"]:
+        lines.append("ঠিক থাকলে বলো ‘হ্যাঁ গোছাও’ — তবেই সরাব। "
+                     "না চাইলে বলো ‘গোছানো বাতিল’।")
+    return "\n".join(lines)
+
+
+def _v2c_pending_plan():
+    pending = _v2c_load_state("v2_organize.json")
+    if not pending.get("moves"):
+        return None, None
+    try:
+        age = time.time() - float(pending.get("created_ts") or 0)
+    except Exception:
+        age = _V2C_PENDING_TTL + 1
+    if age > _V2C_PENDING_TTL:
+        _v2c_save_state("v2_organize.json", {})
+        return None, ("আগের গোছানোর পরিকল্পনাটা পুরোনো হয়ে গেছে, তাই ওটা "
+                      "চালালাম না। আবার বলো ‘ডাউনলোড গোছাও’ বা "
+                      "‘ডেস্কটপ গোছাও’ — নতুন পরিকল্পনা দেখিয়ে তারপর সরাব।")
+    return pending, None
+
+
+def v2_organize_apply():
+    """Pending পরিকল্পনা অনুযায়ী সরায়। একটা ফাইল আটকালে বাকিগুলো চলবে;
+    ব্যর্থগুলো pending-এ থেকে যাবে আবার চেষ্টার জন্য। মোছা কখনো নয়।"""
+    pending, err = _v2c_pending_plan()
+    if err:
+        return {"ok": False, "moved": 0, "failed": [], "message": err}
+    if not pending:
+        return {"ok": False, "moved": 0, "failed": [],
+                "message": "গোছানোর কোনো পরিকল্পনা তৈরি নেই। আগে বলো "
+                           "‘ডাউনলোড গোছাও’ বা ‘ডেস্কটপ গোছাও’ — পরিকল্পনা "
+                           "দেখিয়ে তোমার ‘হ্যাঁ গোছাও’ পেলেই সরাব।"}
+    root = Path(pending.get("root") or "")
+    try:
+        root_r = root.resolve()
+    except Exception:
+        root_r = root
+    moved, failed, per_cat = 0, [], {}
+    for move in pending.get("moves") or []:
+        src = Path(str(move.get("src") or ""))
+        dst = Path(str(move.get("dst") or ""))
+        name = move.get("name") or src.name
+        try:
+            # pending ফাইল বদলে গেলেও যেন বাইরের ফাইল না সরে: src সরাসরি
+            # root-এর নিচে, dst root-এর category সাব-ফোল্ডারের নিচে হতেই হবে।
+            if src.resolve().parent != root_r \
+                    or dst.parent.parent.resolve() != root_r \
+                    or dst.parent.name not in _V2C_CATEGORY_FOLDERS:
+                raise ValueError("পরিকল্পনার বাইরের পথ")
+            if src.is_symlink() or not src.is_file():
+                raise ValueError("ফাইলটা আর নেই/সরে গেছে")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst = _v2c_unique_dst(dst)
+            shutil.move(str(src), str(dst))
+            moved += 1
+            per_cat[dst.parent.name] = per_cat.get(dst.parent.name, 0) + 1
+        except Exception as e:
+            failed.append({"name": name, "src": str(src), "dst": str(dst),
+                           "category": move.get("category") or dst.parent.name,
+                           "size": move.get("size") or 0,
+                           "error": str(e)[:160]})
+    if failed:
+        retry = dict(pending)
+        retry["moves"] = [{k: f[k] for k in ("src", "dst", "name",
+                                             "category", "size")}
+                          for f in failed]
+        retry["created_ts"] = time.time()
+        _v2c_save_state("v2_organize.json", retry)
+    else:
+        _v2c_save_state("v2_organize.json", {})
+    label = pending.get("label") or root.name
+    lines = []
+    if moved:
+        detail = ", ".join(f"{k}-এ {v}টা" for k, v in per_cat.items())
+        lines.append(f"গুছিয়ে দিলাম: {label} থেকে {moved}টা ফাইল সরল "
+                     f"({detail})। কিছুই মুছিনি।")
+    if failed:
+        lines.append(f"{len(failed)}টা ফাইল সরাতে পারলাম না (হয়তো অন্য "
+                     "অ্যাপে খোলা আছে, নয়তো সরে গেছে):")
+        lines += [f"  {f['name']} — {f['error']}" for f in failed[:10]]
+        lines.append("ওগুলো বন্ধ করে আবার ‘হ্যাঁ গোছাও’ বললেই আবার চেষ্টা "
+                     "করব, নইলে ‘গোছানো বাতিল’ বলো।")
+    if not moved and not failed:
+        lines.append("সরানোর মতো কিছু ছিল না।")
+    _v2c_log(f"v2 organize: {label} থেকে {moved}টা ফাইল গোছানো হলো, "
+             f"{len(failed)}টা ব্যর্থ (মোছা হয়নি)")
+    return {"ok": not failed, "moved": moved, "failed": failed,
+            "per_category": per_cat, "message": "\n".join(lines)}
+
+
+def _v2c_delete_refusal():
+    pending = _v2c_load_state("v2_organize.json")
+    junk = pending.get("junk") or []
+    lines = ["থামো — ফাইল মোছা এই গোছানোর কাজে নেই, আর আমি নিজে থেকে "
+             "কখনো কিছু মুছব না (auto-delete একদম নয়)।"]
+    if junk:
+        lines.append("জঞ্জাল মনে হওয়া ফাইলগুলোর তালিকা দিলাম, নিজে চোখে "
+                     "দেখে যাচাই করে Explorer থেকে মুছো:")
+        lines += [f"  {j.get('name')} ({_v2c_fmt_size(j.get('size') or 0)})"
+                  for j in junk[:15]]
+    else:
+        lines.append("আগে ‘ডাউনলোড গোছাও’ বা ‘ডেস্কটপ গোছাও’ বললে জঞ্জাল "
+                     "মনে হওয়া ফাইলের তালিকা দেখিয়ে দেব — মুছতে চাইলে "
+                     "নিজে যাচাই করে Explorer থেকে মুছো।")
+    lines.append("গোছাতে (সরাতে) চাইলে সেটা আমি পরিকল্পনা দেখিয়ে, তোমার "
+                 "‘হ্যাঁ গোছাও’ পেয়েই করব।")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------- B2: speed
+def _v2c_current_rate(cfg):
+    try:
+        rate = float(cfg.get("voice_rate", 1.0))
+    except Exception:
+        rate = 1.0
+    return max(_V2C_RATE_MIN, min(_V2C_RATE_MAX, rate))
+
+
+def _v2c_set_rate(new_rate, why):
+    cfg = _v2c_cfg()
+    old = _v2c_current_rate(cfg)
+    new = round(max(_V2C_RATE_MIN, min(_V2C_RATE_MAX, float(new_rate))), 1)
+    if new == round(old, 1):
+        if why == "slow":
+            return (f"আমি তো সবচেয়ে আস্তেই বলছি এখন ({new:.1f}×) — এর চেয়ে "
+                    "আস্তে করা যাচ্ছে না।")
+        if why == "fast":
+            return (f"আমি তো সবচেয়ে তাড়াতাড়িই বলছি এখন ({new:.1f}×) — "
+                    "এর চেয়ে জোরে গতি বাড়ানো যাচ্ছে না।")
+        return f"আমার বলার গতি এখন {new:.1f}×-ই আছে।"
+    cfg["voice_rate"] = new
+    if not _v2c_save_cfg(cfg):
+        return "গতিটা সেভ করতে পারলাম না — সেটিংস ফাইলে লিখতে সমস্যা হলো।"
+    _v2c_log(f"v2 voice speed: {old:.1f}x -> {new:.1f}x")
+    if why == "slow":
+        return f"ঠিক আছে, আস্তে বলছি এখন থেকে — গতি {new:.1f}× করে দিলাম।"
+    if why == "fast":
+        return (f"ঠিক আছে, তাড়াতাড়ি বলছি এখন থেকে — বলার গতি "
+                f"{new:.1f}× করে দিলাম।")
+    return f"স্বাভাবিক গতিতে ফিরে এলাম — গতি {new:.1f}×।"
+
+
+# --------------------------------------------------------------- B3: brightness
+_V2C_BRIGHTNESS_MANUAL = (
+    "হাতে করতে চাইলে: Windows Settings → System → Display → Brightness "
+    "স্লাইডারটা টানো, অথবা ল্যাপটপের Fn + আলোর বোতাম (সাধারণত F2/F3 বা "
+    "F11/F12) চাপো। আলাদা মনিটর হলে মনিটরের নিজের বোতামেই আলো বদলাতে হয়।")
+
+
+def _v2c_ps(script, timeout=10):
+    """PowerShell চালায়; (returncode, stdout) — কখনো exception নয়।"""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip()
+    except Exception:
+        return -1, ""
+
+
+def _v2c_get_brightness():
+    code, out = _v2c_ps(
+        "(Get-CimInstance -Namespace root/WMI "
+        "-ClassName WmiMonitorBrightness -ErrorAction Stop)"
+        ".CurrentBrightness")
+    if code != 0:
+        return None
+    m = re.search(r"\d+", out or "")
+    return max(0, min(100, int(m.group(0)))) if m else None
+
+
+def v2_set_brightness(level=None, delta=None):
+    """Windows-এ WMI দিয়ে brightness; অন্য OS/ব্যর্থতায় সৎ বার্তা, crash নয়।
+    ল্যাপটপের নিজের স্ক্রিনেই সাধারণত কাজ করে — বাইরের মনিটরে WMI থাকে না।"""
+    try:
+        if level is not None:
+            target = max(0, min(100, int(round(float(level)))))
+        elif delta is not None:
+            if not _v2c_is_windows():
+                return {"ok": False, "level": None,
+                        "message": "এই সিস্টেমটা Windows নয়, তাই এখান থেকে "
+                                   "স্ক্রিনের আলো বদলাতে পারছি না। "
+                                   + _V2C_BRIGHTNESS_MANUAL}
+            current = _v2c_get_brightness()
+            if current is None:
+                return {"ok": False, "level": None,
+                        "message": "স্ক্রিনের বর্তমান আলো কত সেটাই পড়তে "
+                                   "পারলাম না (এই স্ক্রিন/মনিটরে Windows-এর "
+                                   "WMI brightness সুবিধা নেই মনে হচ্ছে), তাই "
+                                   "কমা-বাড়া আন্দাজে করলাম না। নির্দিষ্ট করে "
+                                   "বলতে পারো ‘brightness ৫০’, নইলে "
+                                   + _V2C_BRIGHTNESS_MANUAL}
+            target = max(0, min(100, current + int(delta)))
+        else:
+            return {"ok": False, "level": None,
+                    "message": "কতটা আলো চাও বুঝলাম না — বলো ‘আলো কমাও’, "
+                               "‘আলো বাড়াও’ বা ‘brightness ৫০’।"}
+        if not _v2c_is_windows():
+            return {"ok": False, "level": None,
+                    "message": "এই সিস্টেমটা Windows নয়, তাই এখান থেকে "
+                               "স্ক্রিনের আলো বদলাতে পারছি না। "
+                               + _V2C_BRIGHTNESS_MANUAL}
+        script = (
+            "$m = Get-CimInstance -Namespace root/WMI "
+            "-ClassName WmiMonitorBrightnessMethods -ErrorAction Stop; "
+            "$m | Invoke-CimMethod -MethodName WmiSetBrightness "
+            f"-Arguments @{{Timeout=1; Brightness={target}}} | Out-Null; "
+            "Write-Output OK")
+        code, out = _v2c_ps(script)
+        if code == 0 and "OK" in out:
+            _v2c_log(f"v2 brightness: {target}%")
+            return {"ok": True, "level": target,
+                    "message": f"স্ক্রিনের আলো {target}% করে দিলাম।"}
+        return {"ok": False, "level": None,
+                "message": "আলোটা বদলাতে পারলাম না — এই স্ক্রিনে Windows-এর "
+                           "WMI brightness কাজ করছে না (বাইরের মনিটরে "
+                           "সাধারণত এমনই হয়, ল্যাপটপের নিজের স্ক্রিনে "
+                           "চলে)। " + _V2C_BRIGHTNESS_MANUAL}
+    except Exception:
+        return {"ok": False, "level": None,
+                "message": "আলো বদলাতে গিয়ে সমস্যা হলো, কিছু বদলাইনি। "
+                           + _V2C_BRIGHTNESS_MANUAL}
+
+
+# --------------------------------------------------------------- B4: voices
+def v2_voice_choice_steps():
+    """সেটআপে গলা শুনিয়ে বেছে নেওয়ার ধাপের তালিকা (UI/chat দুটোতেই চলে)।"""
+    return [
+        {"step": 1, "title": "গলার তালিকা দেখো",
+         "instruction": "নিচের গলাগুলো থেকে একটা বেছে নেবে। নাবনিতা/তানিশা/"
+                        "প্রদীপ Edge গলা (key লাগে না); Gemini গলায় ফ্রি "
+                        "Gemini key লাগে।",
+         "choices": [dict(c) for c in _V2C_VOICE_CHOICES]},
+        {"step": 2, "title": "শুনে দেখো",
+         "instruction": "সেটিংসে গিয়ে পছন্দের গলাটা বেছে ‘গলা টেস্ট করো’ "
+                        "বোতাম চাপলেই সেই গলায় শুনতে পাবে। একে একে কয়েকটা "
+                        "শুনে দেখো।"},
+        {"step": 3, "title": "নম্বর বলে বেছে নাও",
+         "instruction": "যেটা পছন্দ, chat-এ বলো যেমন ‘১ নম্বর গলা’ বা "
+                        "‘তানিশার গলা দাও’ — আমি সেভ করে দেব।"},
+        {"step": 4, "title": "নিশ্চিত হও",
+         "instruction": "সেভ হলে আমি জানিয়ে দেব কোন গলা বসেছে; আবার ‘গলা "
+                        "টেস্ট করো’ চেপে শুনে নিলেই সেটআপ শেষ।"},
+    ]
+
+
+def _v2c_voice_list_message():
+    cfg = _v2c_cfg()
+    lines = ["আমার গলা বেছে নিতে পারো এইগুলো থেকে:"]
+    for c in _V2C_VOICE_CHOICES:
+        mark = ""
+        if cfg.get(c["config_key"]) == c["id"] \
+                and (cfg.get("tts_engine") or "edge") == c["engine"]:
+            mark = "  ← এখন এটাই চলছে"
+        lines.append(f"{c['n']}. {c['label']} — {c['desc']}{mark}")
+    lines.append("শুনতে চাইলে সেটিংসে গিয়ে গলাটা বেছে ‘গলা টেস্ট করো’ "
+                 "বোতাম চাপো। পছন্দ হলে এখানে বলো যেমন ‘১ নম্বর গলা’ বা "
+                 "‘তানিশার গলা দাও’ — সেভ করে দেব।")
+    return "\n".join(lines)
+
+
+def _v2c_choose_voice(choice):
+    cfg = _v2c_cfg()
+    cfg[choice["config_key"]] = choice["id"]
+    cfg["tts_engine"] = choice["engine"]
+    if not _v2c_save_cfg(cfg):
+        return {"ok": False,
+                "message": "গলাটা সেভ করতে পারলাম না — সেটিংস ফাইলে "
+                           "লিখতে সমস্যা হলো।"}
+    _v2c_log(f"v2 voice choice: {choice['label']} ({choice['id']})")
+    msg = (f"হয়ে গেছে — এখন থেকে {choice['label']} গলায় বলব। "
+           "সেটিংসে ‘গলা টেস্ট করো’ চেপে শুনে দেখো।")
+    if choice["engine"] == "gemini" and not (cfg.get("gemini_api_key") or ""):
+        msg += (" তবে Gemini key এখনো বসানো নেই — key না বসানো পর্যন্ত "
+                "আপাতত অন্য গলায় বলব; সেটিংসে ফ্রি key বসালেই এই গলা চলবে।")
+    return {"ok": True, "choice": dict(choice), "message": msg}
+
+
+# --------------------------------------------------------------- B5: guardian
+def _v2c_clean_features(features):
+    """সংখ্যার তালিকা যাচাই; খারাপ হলে None। অডিও নয়, শুধু হালকা সংখ্যা।"""
+    try:
+        if not isinstance(features, (list, tuple)):
+            return None
+        vals = [float(x) for x in features]
+    except Exception:
+        return None
+    if not (2 <= len(vals) <= 64):
+        return None
+    if any(v != v or v in (float("inf"), float("-inf")) for v in vals):
+        return None
+    if all(v == 0 for v in vals):
+        return None
+    return vals
+
+
+def _v2c_guardian_state():
+    cfg = _v2c_cfg()
+    saved = _v2c_load_state("v2_guardian.json")
+    enrolled = _v2c_clean_features(saved.get("features"))
+    return {"enabled": bool(cfg.get("voice_guardian", False)),
+            "enrolled": enrolled is not None,
+            "features": enrolled,
+            "samples": int(saved.get("samples") or (1 if enrolled else 0))}
+
+
+def v2_guardian_check(features):
+    """(মিলল কিনা, score 0..1)। আপেক্ষিক দূরত্বভিত্তিক হালকা মিল — pitch/
+    energy-র মতো ভিন্ন মাপের সংখ্যাতেও মোটামুটি চলে। Enrollment না থাকলে
+    (False, 0.0)। এটা নিরাপত্তা-ব্যবস্থা নয় (দেখো _V2C_GUARDIAN_LIMIT)।"""
+    incoming = _v2c_clean_features(features)
+    enrolled = _v2c_guardian_state()["features"]
+    if incoming is None or enrolled is None \
+            or len(incoming) != len(enrolled):
+        return (False, 0.0)
+    total = 0.0
+    for a, b in zip(enrolled, incoming):
+        denom = max(abs(a), abs(b), 1e-9)
+        rel = abs(a - b) / denom
+        total += rel * rel
+    rms = (total / len(enrolled)) ** 0.5
+    score = max(0.0, min(1.0, 1.0 - rms))
+    return (score >= _V2C_GUARDIAN_THRESHOLD, round(score, 3))
+
+
+def v2_guardian_gate(features, is_voice=True):
+    """Voice-কমান্ডের gate। (allowed, score, বার্তা|None)।
+    টাইপ করা chat (is_voice=False) কখনো আটকায় না। Guardian বন্ধ থাকলে বা
+    enrollment না থাকলে gate নিষ্ক্রিয় (আটকায় না, শুধু সতর্কবার্তা)।"""
+    if not is_voice:
+        return (True, 1.0, None)
+    state = _v2c_guardian_state()
+    if not state["enabled"]:
+        return (True, 1.0, None)
+    if not state["enrolled"]:
+        return (True, 0.0,
+                "গার্ডিয়ান চালু আছে কিন্তু তোমার গলা এখনো চেনানো হয়নি, তাই "
+                "আটকাইনি। ‘আমার গলা চিনে রাখো’ বললে চেনানোর পথ দেখিয়ে দেব।")
+    ok, score = v2_guardian_check(features)
+    if ok:
+        return (True, score, None)
+    return (False, score,
+            "গলাটা ঠিক মিলল না বলে ভয়েস-কমান্ডটা নিলাম না। তুমিই হলে "
+            "আরেকবার কাছে থেকে স্পষ্ট করে বলো — নইলে টাইপ করে লিখলেই "
+            "সব চলবে, PIN দিয়েও ঢোকা যাবে। " + _V2C_GUARDIAN_LIMIT)
+
+
+def _v2c_guardian_enroll(features, replace=False):
+    vals = _v2c_clean_features(features)
+    if vals is None:
+        return {"ok": False,
+                "message": "গলার সংখ্যাগুলো ঠিকমতো পাইনি — আবার enrollment "
+                           "করো (শান্ত জায়গায়, কাছে থেকে বলো)।"}
+    saved = _v2c_load_state("v2_guardian.json")
+    old = _v2c_clean_features(saved.get("features"))
+    samples = 1
+    if old is not None and len(old) == len(vals) and not replace:
+        try:
+            samples = max(1, int(saved.get("samples") or 1)) + 1
+        except Exception:
+            samples = 2
+        vals = [(o * (samples - 1) + v) / samples for o, v in zip(old, vals)]
+    record = {"features": vals, "samples": samples,
+              "enrolled_at": datetime.now().isoformat(timespec="seconds")}
+    if not _v2c_save_state("v2_guardian.json", record):
+        return {"ok": False,
+                "message": "গলাটা সেভ করতে পারলাম না — আবার চেষ্টা করো।"}
+    _v2c_log(f"v2 guardian enroll: {samples} নমুনা")
+    state = _v2c_guardian_state()
+    msg = (f"তোমার গলা চিনে রাখলাম ({samples}টা নমুনার গড় সেভ হলো; "
+           "আসল অডিও সেভ হয় না, শুধু কয়েকটা সংখ্যা)। ")
+    msg += ("গার্ডিয়ান এখন চালু আছে। " if state["enabled"] else
+            "চালু করতে বলো ‘গার্ডিয়ান চালু করো’। ")
+    return {"ok": True, "samples": samples, "enabled": state["enabled"],
+            "message": msg + _V2C_GUARDIAN_LIMIT}
+
+
+def _v2c_guardian_toggle(enable):
+    cfg = _v2c_cfg()
+    cfg["voice_guardian"] = bool(enable)
+    if not _v2c_save_cfg(cfg):
+        return {"ok": False,
+                "message": "গার্ডিয়ানের সেটিং সেভ করতে পারলাম না।"}
+    _v2c_log(f"v2 guardian: {'চালু' if enable else 'বন্ধ'}")
+    if not enable:
+        return {"ok": True, "enabled": False,
+                "message": "ভয়েস গার্ডিয়ান বন্ধ করে দিলাম — এখন সবার "
+                           "ভয়েস-কমান্ডই নেব।"}
+    state = _v2c_guardian_state()
+    msg = "ভয়েস গার্ডিয়ান চালু করলাম — ভয়েস-কমান্ডে গলা মিলিয়ে দেখব। "
+    if not state["enrolled"]:
+        msg += ("তবে তোমার গলা এখনো চেনানো হয়নি, তাই চেনানো না হওয়া "
+                "পর্যন্ত কাউকে আটকাব না। ‘আমার গলা চিনে রাখো’ বললেই পথ "
+                "দেখিয়ে দেব। ")
+    return {"ok": True, "enabled": True, "enrolled": state["enrolled"],
+            "message": msg + _V2C_GUARDIAN_LIMIT}
+
+
+def _v2c_guardian_enroll_instructions():
+    state = _v2c_guardian_state()
+    lines = ["তোমার গলা চিনে রাখতে এভাবে করো:",
+             "১) শান্ত জায়গায় মাইকের কাছে বসো।",
+             "২) সেটিংসে ভয়েস গার্ডিয়ানের enrollment বোতাম চেপে ২–৩ বার "
+             "স্বাভাবিক গলায় কিছু বলো (যেমন ‘আসসালামু আলাইকুম, আমি বলছি’)।",
+             "৩) প্রতিবার পেজ গলার হালকা সংখ্যা (pitch/energy জাতীয়) পাঠাবে, "
+             "আমি গড় করে সেভ রাখব — আসল অডিও সেভ হয় না।",
+             "৪) তারপর বলো ‘গার্ডিয়ান চালু করো’।"]
+    if state["enrolled"]:
+        lines.append(f"(আগেই {state['samples']}টা নমুনা সেভ আছে — আবার "
+                     "করলে গড় আরও ভালো হবে।)")
+    lines.append(_V2C_GUARDIAN_LIMIT)
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------- C: mic diagnostic
+def v2_mic_diagnostic():
+    """Config দেখে মাইকের প্রত্যাশিত পথ। সার্ভার থেকে বোঝা যায় না পেজটা
+    Chrome-এ না app-উইন্ডোতে (WebView2) খোলা — সেটা পেজ নিজে জানে
+    (sttMode194)। তাই path = কোন পথ চলার কথা: key থাকলে app-উইন্ডোতেও
+    Gemini STT চলবে (app-gemini), key না থাকলে শুধু Chrome-এর Web Speech
+    (browser), config-এ মাইক বন্ধ থাকলে none।"""
+    cfg = _v2c_cfg()
+    key_set = bool(str(cfg.get("gemini_api_key") or "").strip())
+    mic_off = cfg.get("mic_enabled") is False \
+        or str(cfg.get("voice_input") or "").lower() in ("off", "none",
+                                                         "disabled")
+    if mic_off:
+        path = "none"
+    elif key_set:
+        path = "app-gemini"
+    else:
+        path = "browser"
+    hint = ("Chrome browser-এ খুললে Web Speech (webkitSpeechRecognition) "
+            "দিয়ে সরাসরি শুনি, key লাগে না। App-এর নিজের উইন্ডোতে "
+            "(WebView2) Web Speech থাকে না — সেখানে রেকর্ড করে Gemini "
+            "দিয়ে লেখা হয়, তাই Gemini key লাগে।")
+    steps = [
+        "সেটিংসে মাইকের অবস্থা (micstat লাইন) দেখো, তারপর মাইক টেস্ট "
+        "বোতাম চেপে কিছু বলো — লেখা উঠলেই মাইক ঠিক আছে।",
+        "Windows-এ মাইকের অনুমতি: Settings → Privacy & security → "
+        "Microphone → ‘Microphone access’ চালু রাখো এবং ‘Let desktop apps "
+        "access your microphone’ চালু রাখো।",
+        "Chrome-এ হলে ঠিকানার পাশের তালা/সেটিংস আইকনে চেপে এই সাইটের "
+        "Microphone অনুমতি Allow করে দাও।",
+    ]
+    if key_set:
+        steps.append("Gemini key বসানো আছে, তাই app-উইন্ডোতেও মাইক চলার "
+                     "কথা। তবু না চললে ইন্টারনেট সংযোগটা দেখো (Gemini "
+                     "STT-তে নেট লাগে)।")
+    else:
+        steps.append("Gemini key বসানো নেই — app-উইন্ডোতে মাইক চলবে না। "
+                     "হয় সেটিংসে ফ্রি Gemini key বসাও, নয়তো Chrome "
+                     "browser-এ Sokhi খুলে মাইক ব্যবহার করো।")
+    steps.append("তবু না হলে Sokhi/Chrome একবার বন্ধ করে আবার খোলো; "
+                 "এর মধ্যে টাইপ করে লিখলেই সব কাজ চলবে।")
+    path_bn = {"app-gemini": "App voice (Gemini) — app-উইন্ডোতেও চলবে, "
+                             "Chrome-এও চলবে",
+               "browser": "Browser voice (Web Speech) — শুধু Chrome-এ চলবে",
+               "none": "মাইক বন্ধ করা আছে config-এ"}[path]
+    report = "\n".join(
+        ["🎤 মাইক পরীক্ষার রিপোর্ট:",
+         f"• চলার কথা যে পথে: {path_bn}",
+         f"• Gemini key: {'বসানো আছে' if key_set else 'বসানো নেই'}",
+         f"• {hint}",
+         "পরের ধাপ:"] + [f"{i}. {s}" for i, s in enumerate(steps, 1)])
+    return {"ok": path != "none", "path": path, "key_set": key_set,
+            "web_speech_hint": hint, "steps": steps,
+            "windows_mic_permission":
+                "Settings → Privacy & security → Microphone",
+            "platform": "windows" if _v2c_is_windows() else "other",
+            "message": report}
+
+
+# --------------------------------------------------------------- chat entry
+def v2_handle_c(text, low):
+    """শুধু স্পষ্ট phrase-এ উত্তর; বাকি সবসময় None (অন্য handler চলবে)।
+    Pending পরিকল্পনা থাকলেও অসংলগ্ন মেসেজ আটকায় না।"""
+    try:
+        return _v2c_handle(text, low)
+    except Exception:
+        return None
+
+
+def _v2c_handle(text, low):
+    text = (text or "").strip()
+    low = (low or text.lower()).strip()
+    if not text:
+        return None
+    norm = _v2c_norm_digits(text)
+    norm_low = _v2c_norm_digits(low)
+
+    wants_delete = any(w in text for w in ("মুছে", "মুছো", "মুছতে", "ডিলিট")) \
+        or "delete" in low
+    organize_ctx = any(w in text for w in
+                       ("জঞ্জাল", "ডাউনলোড", "ডেস্কটপ", "গোছা", "গুছি",
+                        "এগুলো", "ওগুলো", "সব ফাইল")) \
+        or "download" in low or "desktop" in low
+    wants_organize = ("গোছাও" in text or "গুছিয়ে দাও" in text
+                      or "গোছাতে" in text or "organize" in low)
+
+    # B1 — বাতিল (শুধু গোছানোর প্রসঙ্গে)
+    if "গোছানো বাতিল" in text or "গোছা বাতিল" in text:
+        _v2c_save_state("v2_organize.json", {})
+        return "গোছানোর পরিকল্পনা বাতিল করে দিলাম — একটা ফাইলও সরাইনি।"
+
+    # B1 — নিশ্চিতকরণ: ‘হ্যাঁ গোছাও’ জাতীয় স্পষ্ট সম্মতি
+    if ("হ্যাঁ" in text or "ঠিক আছে" in text) and wants_organize:
+        return v2_organize_apply()["message"]
+
+    # B1 — মোছার অনুরোধ: এই ফিচারে মোছা নেই, অনুমতি-বার্তা দিয়ে থামি।
+    # (গোছাতেও চাইলে পরিকল্পনা দেখাই, সঙ্গে মোছা হবে না জানিয়ে দিই।)
+    if wants_delete and organize_ctx and not wants_organize:
+        return _v2c_delete_refusal()
+
+    # B1 — পরিকল্পনা
+    if wants_organize and ("ডাউনলোড" in text or "download" in low
+                           or "ডেস্কটপ" in text or "desktop" in low):
+        target = "desktop" if ("ডেস্কটপ" in text or "desktop" in low) \
+            else "downloads"
+        msg = v2_organize_plan(target)["message"]
+        if wants_delete:
+            msg += ("\nআর একটা কথা: জঞ্জাল মুছতে বলেছিলে — মোছা আমি করব "
+                    "না, ওপরের তালিকা দেখে নিজে যাচাই করে Explorer থেকে "
+                    "মুছো।")
+        return msg
+    if wants_organize and ("ফাইল" in text or "জঞ্জাল" in text):
+        return ("কোনটা গোছাব — Downloads না Desktop? বলো ‘ডাউনলোড গোছাও’ "
+                "বা ‘ডেস্কটপ গোছাও’, আগে পরিকল্পনা দেখিয়ে তোমার ‘হ্যাঁ "
+                "গোছাও’ পেলেই সরাব।")
+
+    # B5 — guardian
+    if "গার্ডিয়ান" in text or "guardian" in low:
+        if any(w in text for w in ("আছে কিনা", "আছে কি না", "অবস্থা",
+                                   "চালু আছে", "বন্ধ আছে")):
+            state = _v2c_guardian_state()
+            return (f"ভয়েস গার্ডিয়ান এখন {'চালু' if state['enabled'] else 'বন্ধ'}"
+                    f" আছে; তোমার গলা {'চেনানো আছে' if state['enrolled'] else 'এখনো চেনানো হয়নি'}"
+                    f" ({state['samples']}টা নমুনা)।\n" + _V2C_GUARDIAN_LIMIT)
+        if any(w in text for w in ("বন্ধ", "অফ")) or "off" in low:
+            return _v2c_guardian_toggle(False)["message"]
+        if any(w in text for w in ("চালু", "অন")) or " on" in low:
+            return _v2c_guardian_toggle(True)["message"]
+        state = _v2c_guardian_state()
+        return (f"ভয়েস গার্ডিয়ান এখন {'চালু' if state['enabled'] else 'বন্ধ'}"
+                f" আছে; তোমার গলা {'চেনানো আছে' if state['enrolled'] else 'এখনো চেনানো হয়নি'}"
+                f" ({state['samples']}টা নমুনা)।\n" + _V2C_GUARDIAN_LIMIT)
+    if "গলা চিনে রাখো" in text or "গলা চিনিয়ে" in text \
+            or "আমার গলা চেনো" in text:
+        return _v2c_guardian_enroll_instructions()
+
+    # C — mic diagnostic
+    if ("মাইক" in text or "mic" in low) and any(
+            w in text for w in ("কেন", "চলছে না", "চলে না", "পরীক্ষা",
+                                "টেস্ট", "সমস্যা", "কাজ করছে না")):
+        return v2_mic_diagnostic()["message"]
+
+    # B4 — গলা বেছে নেওয়া: তালিকা
+    if any(p in text for p in ("গলা বেছে নিতে চাই", "গলা বাছতে চাই",
+                               "গলা বদলাতে চাই", "কণ্ঠ বেছে", "গলার তালিকা",
+                               "কোন কোন গলা")):
+        return _v2c_voice_list_message()
+    # B4 — নম্বর/নাম ধরে বাছাই (গলা/কণ্ঠ প্রসঙ্গ থাকতেই হবে)
+    if "গলা" in text or "কণ্ঠ" in text:
+        m = re.search(r"(\d{1,2})\s*নম্বর", norm) \
+            or re.search(r"গলা\s*(\d{1,2})", norm)
+        if m:
+            n = int(m.group(1))
+            for choice in _V2C_VOICE_CHOICES:
+                if choice["n"] == n:
+                    return _v2c_choose_voice(choice)["message"]
+            return (f"{n} নম্বর গলা নেই — ১ থেকে {len(_V2C_VOICE_CHOICES)} "
+                    "নম্বরের মধ্যে বলো। ‘গলা বেছে নিতে চাই’ বললে তালিকা "
+                    "দেখিয়ে দেব।")
+        name_hits = (("নাবনিতা", 1), ("তানিশা", 2), ("প্রদীপ", 3),
+                     ("aoede", 4), ("আওয়েদে", 4), ("kore", 5), ("কোরে", 5),
+                     ("leda", 6), ("লেডা", 6), ("callirrhoe", 7),
+                     ("ক্যালিরো", 7), ("puck", 8), ("পাক", 8))
+        for name, n in name_hits:
+            if name in text or name in low:
+                choice = _V2C_VOICE_CHOICES[n - 1]
+                return _v2c_choose_voice(choice)["message"]
+
+    # B2 — বলার গতি
+    if any(p in text for p in ("স্বাভাবিক গতিতে বলো", "স্বাভাবিক গতিতে",
+                               "আগের গতিতে বলো")) or "normal speed" in low:
+        return _v2c_set_rate(1.0, "normal")
+    if any(p in text for p in ("আস্তে বলো", "আরো আস্তে", "আরও আস্তে",
+                               "ধীরে বলো", "ধীরে ধীরে বলো")) \
+            or "speak slower" in low or "slow down" in low:
+        cfg = _v2c_cfg()
+        return _v2c_set_rate(_v2c_current_rate(cfg) - _V2C_RATE_STEP, "slow")
+    if any(p in text for p in ("জোরে বলো", "তাড়াতাড়ি বলো", "দ্রুত বলো",
+                               "আরো তাড়াতাড়ি", "আরও তাড়াতাড়ি")) \
+            or "speak faster" in low:
+        cfg = _v2c_cfg()
+        return _v2c_set_rate(_v2c_current_rate(cfg) + _V2C_RATE_STEP, "fast")
+
+    # B3 — brightness
+    bright_ctx = "আলো" in text or "ব্রাইটনেস" in text or "brightness" in low
+    if bright_ctx:
+        m = re.search(r"(?:brightness|ব্রাইটনেস|আলো)\s*(\d{1,3})\s*%?",
+                      norm_low) \
+            or re.search(r"আলো\s*(\d{1,3})", norm)
+        if m and ("brightness" in low or "ব্রাইটনেস" in text
+                  or "করো" in text or "%" in text or "আলো" in text):
+            return v2_set_brightness(level=int(m.group(1)))["message"]
+        if any(w in text for w in ("কমাও", "কমিয়ে", "কমান")) \
+                or "brightness down" in low:
+            return v2_set_brightness(delta=-10)["message"]
+        if any(w in text for w in ("বাড়াও", "বাড়িয়ে", "বাড়ান")) \
+                or "brightness up" in low:
+            return v2_set_brightness(delta=10)["message"]
+
+    return None
+
+
+# --------------------------------------------------------------- API entry
+def v2_api_c(action, data):
+    """অচেনা action-এ None; পরিচিত action-এ সবসময় dict {ok, message, ...}।"""
+    try:
+        return _v2c_api(action, data if isinstance(data, dict) else {})
+    except Exception as e:
+        return {"ok": False,
+                "message": f"কাজটা করতে গিয়ে সমস্যা হলো ({str(e)[:120]}) — "
+                           "কিছু বদলাইনি।"}
+
+
+def _v2c_api(action, data):
+    action = str(action or "").strip()
+    if action == "organize_plan":
+        return v2_organize_plan(data.get("target") or "downloads",
+                                override=data.get("path") or data.get("root"))
+    if action == "organize_apply":
+        # Apply মানেই সম্মতি (বোতাম/‘হ্যাঁ গোছাও’) — কিন্তু পরিকল্পনা ছাড়া
+        # সরাসরি apply কখনো নয়, v2_organize_apply সেটা আটকায়।
+        if data.get("confirm") is False:
+            return {"ok": False, "moved": 0,
+                    "message": "সম্মতি পাইনি বলে কিছু সরাইনি।"}
+        return v2_organize_apply()
+    if action == "organize_cancel":
+        _v2c_save_state("v2_organize.json", {})
+        return {"ok": True,
+                "message": "গোছানোর পরিকল্পনা বাতিল — কিছু সরাইনি।"}
+    if action in ("organize_delete", "delete_junk", "organize_clean"):
+        return {"ok": False, "deleted": 0, "message": _v2c_delete_refusal()}
+    if action == "voice_choices":
+        cfg = _v2c_cfg()
+        return {"ok": True,
+                "choices": [dict(c) for c in _V2C_VOICE_CHOICES],
+                "steps": v2_voice_choice_steps(),
+                "current": {"tts_voice": cfg.get("tts_voice"),
+                            "gemini_voice": cfg.get("gemini_voice"),
+                            "tts_engine": cfg.get("tts_engine") or "edge"},
+                "message": _v2c_voice_list_message()}
+    if action == "voice_choose":
+        choice = None
+        if data.get("n") is not None:
+            try:
+                n = int(_v2c_norm_digits(str(data["n"])))
+            except Exception:
+                n = -1
+            for c in _V2C_VOICE_CHOICES:
+                if c["n"] == n:
+                    choice = c
+        elif data.get("voice_id") or data.get("id"):
+            vid = str(data.get("voice_id") or data.get("id"))
+            for c in _V2C_VOICE_CHOICES:
+                if c["id"] == vid:
+                    choice = c
+        if choice is None:
+            return {"ok": False,
+                    "message": "ওই গলাটা তালিকায় নেই — voice_choices থেকে "
+                               "বেছে নাও।"}
+        return _v2c_choose_voice(choice)
+    if action == "voice_speed":
+        if data.get("rate") is not None:
+            try:
+                return {"ok": True,
+                        "message": _v2c_set_rate(float(data["rate"]),
+                                                 "normal")}
+            except Exception:
+                return {"ok": False, "message": "গতিটা সংখ্যা হতে হবে।"}
+        try:
+            delta = float(data.get("delta") or 0)
+        except Exception:
+            delta = 0
+        if delta == 0:
+            cfg = _v2c_cfg()
+            return {"ok": True, "voice_rate": _v2c_current_rate(cfg),
+                    "message": f"বলার গতি এখন "
+                               f"{_v2c_current_rate(cfg):.1f}×।"}
+        cfg = _v2c_cfg()
+        return {"ok": True,
+                "message": _v2c_set_rate(
+                    _v2c_current_rate(cfg) + delta,
+                    "fast" if delta > 0 else "slow")}
+    if action == "brightness":
+        return v2_set_brightness(level=data.get("level"),
+                                 delta=data.get("delta"))
+    if action == "guardian_enroll":
+        return _v2c_guardian_enroll(data.get("features"),
+                                    replace=bool(data.get("replace")))
+    if action == "guardian_check":
+        ok, score = v2_guardian_check(data.get("features"))
+        state = _v2c_guardian_state()
+        return {"ok": ok, "match": ok, "score": score,
+                "enabled": state["enabled"], "enrolled": state["enrolled"],
+                "message": ("গলা মিলেছে।" if ok else
+                            "গলা মেলেনি। টাইপ করে লিখলেই সব চলবে।")}
+    if action == "guardian_status":
+        state = _v2c_guardian_state()
+        return {"ok": True, "enabled": state["enabled"],
+                "enrolled": state["enrolled"], "samples": state["samples"],
+                "message": _V2C_GUARDIAN_LIMIT}
+    if action == "guardian_toggle":
+        return _v2c_guardian_toggle(bool(data.get("enabled")))
+    if action == "mic_diagnostic":
+        return v2_mic_diagnostic()
+    return None
+
+
 HTML = r"""<!DOCTYPE html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13490,6 +17391,11 @@ body.guest #pane-memory,body.guest #convowrap,body.guest #rightcol{display:none!
   <button onclick="testVoice()">গলা টেস্ট করো</button>
   <div id="micstat" class="statline">মাইকের অবস্থা জানা যাচ্ছে…</div>
   <button onclick="testMic194()">🎤 মাইক টেস্ট করো</button>
+  <button onclick="micDiag200()">🩺 মাইক কেন চলছে না?</button>
+  <div class="statline">v2.0: সকালের পড়া <label><input type="checkbox" id="morningstudy" onchange="api('/api/settings',{morning_study:this.checked})"> চালু</label>
+  · Voice Guardian (পরীক্ষামূলক) <label><input type="checkbox" id="voiceguardian" onchange="api('/api/settings',{voice_guardian:this.checked})"> চালু</label></div>
+  <div style="display:flex;gap:6px"><input id="ytkey" type="password" placeholder="YouTube Data API key (ফ্রি, চ্যাটে পাঠাবে না)" style="flex:1"><button onclick="api('/api/settings',{youtube_api_key:document.getElementById('ytkey').value}).then(function(){document.getElementById('ytkey').value='';alert('সেভ হয়েছে')})">সেভ</button></div>
+  <div class="hint">টাইপিং গতি মাপতে <a href="/typing" target="_blank">/typing পেজ</a> খোলো।</div>
   <div style="font-size:13px;margin-top:12px">গলার টোন:
    <select id="tonepreset" onchange="saveTone()"><option>মিষ্টি</option><option>স্বাভাবিক</option><option>প্রাণবন্ত</option></select>
   </div>
@@ -14238,6 +18144,7 @@ async function testKey(){
  document.getElementById('keymsg').textContent='টেস্ট হচ্ছে… একটু অপেক্ষা করো';
  const j=await api('/api/testkey',{});
  document.getElementById('keymsg').textContent=j.message;}
+async function micDiag200(){try{const r=await api('/api/v2',{action:'mic_diagnostic',data:{}});alert((r&&r.message)||JSON.stringify(r))}catch(e){alert('মাইক রিপোর্ট আনা গেল না')}}
 function mic(){
  try{stopSpeak()}catch(e){} /* v1.4 #113 barge-in: মাইক শুরু হলেই বলা থামবে */
  const R=window.SpeechRecognition||window.webkitSpeechRecognition;
@@ -14407,7 +18314,7 @@ armIdle();
  document.getElementById('voicestat').textContent=s.voice_engine?('ভালো গলা চলছে: '+s.voice_engine):(s.voice_edge?'ভালো গলা বসানো আছে — টেস্ট করে দেখো':'ভালো গলার টুল এখনো বসেনি — Sokhi আবার চালালে পেছনে বসবে; টেস্ট বোতামে আসল গলা যাচাই হবে');
  const ve=document.getElementById('voiceengine');if(ve)ve.textContent=s.voice_engine?('গলা: '+s.voice_engine):'';
  if(s.voice_rate!=null){const vr=parseFloat(s.voice_rate);if(!isNaN(vr)){window.voiceRate=vr;const vel=document.getElementById('voicerate');if(vel)vel.value=vr;const vlbl=document.getElementById('voicerateval');if(vlbl)vlbl.textContent=vr.toFixed(2)+'×'}}
- document.getElementById('callname').value=s.call_name||'';
+ document.getElementById('callname').value=s.call_name||'';var _ms=document.getElementById('morningstudy');if(_ms)_ms.checked=!!s.morning_study;var _vg=document.getElementById('voiceguardian');if(_vg)_vg.checked=!!s.voice_guardian;
  document.getElementById('tonepreset').value=s.tts_preset||'মিষ্টি';
  if(s.update_url)document.getElementById('updateurl').value=s.update_url;
   try{loadQR()}catch(e){}
@@ -16318,6 +20225,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "url": _purl, "error": "QR টুল (segno) এখনো বসেনি — ঠিকানাটা ফোনের browser-এ লিখলেই Sokhi খুলবে"})
             except Exception as _qe:
                 return self._json({"ok": False, "url": _purl, "error": f"QR বানাতে সমস্যা হলো: {_qe}"})
+        if self.path == "/typing":
+            body = V2_TYPING_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ("/", "/index.html"):
             body = HTML.encode("utf-8")
             self.send_response(200)
@@ -16340,7 +20255,7 @@ class Handler(BaseHTTPRequestHandler):
                                "knowledge": len(load_json(KNOW_FILE, {})),
                                "auto_upgrade": bool(get_config().get("auto_self_upgrade", True)),
                                "voice_engine": tts_engine_status(), "voice_rate": _clamp_voice_rate(get_config().get("voice_rate", 1.0)),
-                               "tts_preset": get_config().get("tts_preset", "মিষ্টি"), "tts_voice": get_config().get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": get_config().get("browser_voice", ""), "tts_engine": get_config().get("tts_engine", "edge"), "gemini_voice": get_config().get("gemini_voice", "Aoede"), "call_name": get_config().get("call_name", ""), "update_url_set": bool(get_config().get("update_url")), "voice_edge": bool(shutil.which("edge-tts") or shutil.which("edge-tts.exe")), "key_set": bool(get_config().get("gemini_api_key")), "foundation": foundation_status(), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": get_config().get("reply_style", "স্বাভাবিক"), "quiet_start": get_config().get("quiet_start", ""), "quiet_end": get_config().get("quiet_end", ""), "reply_language": get_config().get("reply_language", "বাংলা"), "wake_word": bool(get_config().get("wake_word", False)), "echo_guard": bool(get_config().get("echo_guard", True)), "dim_start": get_config().get("dim_start", ""), "dim_end": get_config().get("dim_end", ""), "dim_level": get_config().get("dim_level", 0.6), "gemini_model": get_config().get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": get_config().get("gemini_model_mode", "auto"), "guest_mode": bool(get_config().get("guest_mode")), "orb_style": get_config().get("orb_style", "blue"), "en_practice": bool(get_config().get("en_practice")), "brain": "smart" if bool(get_config().get("gemini_api_key")) else "offline", "teacher_active": _teacher_public_state()[0], "teacher_label": _teacher_public_state()[1]})
+                               "tts_preset": get_config().get("tts_preset", "মিষ্টি"), "tts_voice": get_config().get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": get_config().get("browser_voice", ""), "tts_engine": get_config().get("tts_engine", "edge"), "gemini_voice": get_config().get("gemini_voice", "Aoede"), "call_name": get_config().get("call_name", ""), "update_url_set": bool(get_config().get("update_url")), "voice_edge": bool(shutil.which("edge-tts") or shutil.which("edge-tts.exe")), "key_set": bool(get_config().get("gemini_api_key")), "foundation": foundation_status(), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": get_config().get("reply_style", "স্বাভাবিক"), "quiet_start": get_config().get("quiet_start", ""), "quiet_end": get_config().get("quiet_end", ""), "reply_language": get_config().get("reply_language", "বাংলা"), "wake_word": bool(get_config().get("wake_word", False)), "echo_guard": bool(get_config().get("echo_guard", True)), "dim_start": get_config().get("dim_start", ""), "dim_end": get_config().get("dim_end", ""), "dim_level": get_config().get("dim_level", 0.6), "gemini_model": get_config().get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": get_config().get("gemini_model_mode", "auto"), "guest_mode": bool(get_config().get("guest_mode")), "orb_style": get_config().get("orb_style", "blue"), "en_practice": bool(get_config().get("en_practice")), "brain": "smart" if bool(get_config().get("gemini_api_key")) else "offline", "teacher_active": _teacher_public_state()[0], "teacher_label": _teacher_public_state()[1], "youtube_key_set": bool(get_config().get("youtube_api_key")), "morning_study": bool(get_config().get("morning_study", True)), "voice_guardian": bool(get_config().get("voice_guardian", False)), "mic_diagnostic": v2_mic_diagnostic()})
         if self.path == "/api/memory":
             if not self._pin_ok():
                 return self._json({"error": "pin"}, 403)
@@ -16413,7 +20328,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt"):
+        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2"):
             return self._json({"error": "not found"}, 404)
         if not self._pin_ok():
             return self._json({"error": "pin"}, 403)
@@ -16433,6 +20348,30 @@ class Handler(BaseHTTPRequestHandler):
                 _vce = (get_config().get("gemini_voice") or "Aoede") if _eng == "gemini" else voice_identity()["voice"]
                 return self._json({"ok": True, "engine": _eng, "voice_engine": tts_engine_status(), "voice": _vce, "rate": VOICE_STATE.get("rate", ""), "pitch": VOICE_STATE.get("pitch", ""), "note": VOICE_STATE.get("note", "")})
             return self._json({"ok": False, "engine": VOICE_STATE.get("engine", ""), "voice_engine": tts_engine_status(), "error": VOICE_STATE.get("error", "অজানা সমস্যা"), "note": VOICE_STATE.get("note", "")})
+        if self.path == "/api/v2":
+            _act = str(data.get("action") or "")
+            _d = data.get("data") if isinstance(data.get("data"), dict) else data
+            try:
+                if _act == "rules_rollback":
+                    v2_rules_snapshot(rules_text(), "rollback-এর আগের অবস্থা")
+                    _prev = v2_rules_rollback(int(_d.get("index", 0)))
+                    if _prev is None:
+                        return self._json({"ok": False, "error": "ওই ইতিহাসটা পেলাম না।"})
+                    RULES_FILE.write_text(_prev + ("\n" if _prev else ""), encoding="utf-8")
+                    log_change("v2.0: নিয়ম rollback করা হলো")
+                    return self._json({"ok": True, "rules": _prev})
+                if _act == "rules_snapshot":
+                    return self._json({"ok": True, "saved": v2_rules_snapshot(rules_text(), str(_d.get("note") or "হাতে সেভ"))})
+                _out = v2_api_a(_act, _d)
+                if _out is None:
+                    _out = v2_api_b(_act, _d)
+                if _out is None:
+                    _out = v2_api_c(_act, _d)
+                if _out is None:
+                    return self._json({"ok": False, "error": "অজানা v2 action"}, 404)
+                return self._json(_out)
+            except Exception as _e:
+                return self._json({"ok": False, "error": f"v2 কাজে সমস্যা: {_e}"}, 500)
         if self.path == "/api/stt":
             return self._json(stt_transcribe(data.get("audio"),
                                              data.get("mime")))
@@ -16448,6 +20387,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body_bytes)
             return
         if self.path == "/api/settings":
+            if "youtube_api_key" in data:
+                cfg = get_config(); cfg["youtube_api_key"] = str(data.get("youtube_api_key") or "").strip()[:200]; save_config(cfg)
+                return self._json({"ok": True, "youtube_key_set": bool(cfg["youtube_api_key"])})
+            if "morning_study" in data:
+                cfg = get_config(); cfg["morning_study"] = bool(data.get("morning_study")); save_config(cfg)
+                return self._json({"ok": True, "morning_study": cfg["morning_study"]})
+            if "voice_guardian" in data:
+                cfg = get_config(); cfg["voice_guardian"] = bool(data.get("voice_guardian")); save_config(cfg)
+                return self._json({"ok": True, "voice_guardian": cfg["voice_guardian"]})
             if "reply_style" in data:
                 _rs = str(data.get("reply_style") or "").strip()
                 if _rs not in ("সংক্ষেপ", "স্বাভাবিক", "বিস্তারিত"):
@@ -16764,7 +20712,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "1.9.5"
+APP_VERSION = "2.0.0"
 
 
 def main():
@@ -16827,6 +20775,8 @@ def main():
         log_change("আপগ্রেড: v1.9.3 — Windows app সংস্করণ: toast queue, /api/phone_qr, guest mode, orb style, media keys, screenshot-vision, clipboard explain, expense book, evening summary, English practice, festival touch")
         register_capability("v194-voicefix", "app-উইন্ডোতে মাইক: Web Speech না থাকলে MediaRecorder + Gemini STT fallback (mic ও live voice), সেটিংসে mic-মোড status + mic টেস্ট; শিক্ষক-সেশন ফাঁদ-মুক্তি (প্রশ্নে escape, ৩০ মিনিট idle expiry, পড়া-চলছে chip)")
         log_change("আপগ্রেড: v1.9.4 — ফিক্স: (১) Windows app (WebView2) উইন্ডোতে mic/live voice চলত না (Web Speech API নেই) — MediaRecorder + /api/stt (Gemini) fallback, mic status + টেস্ট বোতাম; (২) পুরোনো শিক্ষক-সেশন সব বার্তাকে যাচাই-উত্তর ধরে আটকাত — প্রশ্ন/কমান্ড escape, ৩০-মিনিট idle expiry, 'পড়া চলছে' chip + থামানোর বোতাম")
+        register_capability("v200-consolidated", "v2.0: ১৭ NEW (persona, voice-shape, shortcut, নিয়ম-ইতিহাস/rollback, ডায়েরি, সকালের পড়া+৫MCQ, টাইপিং গতি, দোয়া মাসুরা, সার্কুলার-যোগ্যতা, নামাজ-রুটিন, দিনের হিসাব, কমেন্ট খসড়া, SEO, বহুভাষা প্যাক, আয়-খরচ+মাসিক রিপোর্ট, ভিডিও প্যাক, ডুপ্লিকেট ধরা) + MAYA (Downloads/Desktop গুছানো অনুমতি-gate, আস্তে/জোরে বলো, brightness, গলা বেছে নেওয়া, Voice Guardian হালকা default OFF) + মাইক diagnostic")
+        log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
         register_capability("v195-rerelease", "v1.9.4-এর একই ফিক্স (app-উইন্ডো mic/STT fallback + শিক্ষক-সেশন ফাঁদ-মুক্তি) — কোডে নতুন বদল নেই, শুধু সংস্করণ-সংখ্যা")
         log_change("আপগ্রেড: v1.9.5 — 1.9.4-এর একই ফিক্স, সংখ্যা-সংঘর্ষ এড়াতে পুনঃপ্রকাশ (ল্যাপটপের দৈনিক সংস্করণ-শৃঙ্খল আগেই 1.9.4 দেখানোয় updater 1.9.4 নিত না; কোড হুবহু একই)")
     register_capability("core", "কথা, স্মৃতি, PC কমান্ড, আবহাওয়া, খবর, ওয়েব সার্চ")
