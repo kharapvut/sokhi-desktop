@@ -1,7 +1,7 @@
 @echo off
-title Sokhi App Build v2.10.0
+title Sokhi App Build v2.11.0
 echo ================================================
-echo   Sokhi App v2.10.0 (Sokhi.exe) is being built - fast opening, no more not responding...
+echo   Sokhi App v2.11.0 (Sokhi.exe) is being built - separate UI/server, window stays responsive...
 echo   First time may take a few minutes. Please wait.
 echo ================================================
 cd /d %~dp0
@@ -19,6 +19,7 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed --name Sokhi --ico
 if errorlevel 1 goto BUILD_FAIL
 xcopy /e /i /y dist\Sokhi . >nul
 if not exist Sokhi.exe goto COPY_FAIL
+if not exist _internal goto INTERNAL_FAIL
 rmdir /s /q build >nul 2>nul
 rmdir /s /q dist >nul 2>nul
 del /q Sokhi.spec >nul 2>nul
@@ -32,6 +33,7 @@ echo.
 echo   Now double-click the Sokhi icon on your Desktop.
 echo   Sokhi will open in its own window - no browser needed.
 echo   Keep the _internal folder next to Sokhi.exe - do not delete it.
+echo   First open may be slow while Windows Defender scans the new exe - give it a minute.
 echo   Your PIN is in this folder: data\pin.txt
 echo ================================================
 goto END
