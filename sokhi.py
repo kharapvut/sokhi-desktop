@@ -116,6 +116,84 @@ def _bn_digits(s):
         except Exception:
             return s or ""
 
+# ------------------------------------------------- v2.2.1 exe-safe python
+# BUG (12 Dec 2026, Monir laptop v1.9.6): Sokhi.exe is a pywebview
+# launcher, NOT a Python interpreter. Running
+# sys.executable -m py_compile relaunched the app itself
+# and hung until the 15s timeout, so core upgrade always failed.
+# Rule from v2.2.1: NEVER invoke sys.executable as Python unless it
+# really is python*. Syntax checks are in-process compile(); plugin
+# self-tests run in-process (banned-code scan first, same as
+# load_plugins) or in a real python subprocess when one exists.
+
+def _real_python():
+    """Path to a real Python interpreter, or None (frozen Sokhi.exe)."""
+    exe = str(sys.executable or "")
+    name = Path(exe).name.lower()
+    if name.startswith("python") or name in ("py.exe", "py"):
+        return exe
+    for cand in ("python", "python3", "py"):
+        found = shutil.which(cand)
+        if found and Path(found).name.lower().startswith(("python", "py")):
+            # Windows Store stub (WindowsApps\python.exe) just opens the
+            # Store and hangs scripts - never use it.
+            if "windowsapps" in found.lower():
+                continue
+            return found
+    return None
+
+
+def _syntax_ok(code, filename="<sokhi>"):
+    """In-process syntax check. Returns (ok, error_text)."""
+    try:
+        compile(code, str(filename), "exec")
+        return True, ""
+    except SyntaxError as e:
+        return False, f"{e.msg} (line {e.lineno})"
+    except Exception as e:
+        return False, str(e)[:400]
+
+
+_PLUGIN_BANNED = ("import os", "import sys", "import subprocess",
+                  "import socket", "import shutil", "__import__",
+                  "eval(", "exec(", "open(")
+
+
+def _plugin_self_test(path):
+    """Run a plugin's self_test(). Real python -> sandbox subprocess
+    (6s limit). Frozen exe / no python -> banned scan + in-process
+    exec, exactly like load_plugins already does. Returns (ok, err)."""
+    try:
+        code = Path(path).read_text(encoding="utf-8")
+    except Exception as e:
+        return False, str(e)[:200]
+    if any(b in code for b in _PLUGIN_BANNED):
+        return False, "নিষিদ্ধ কোড আছে"
+    py = _real_python()
+    if py:
+        try:
+            out = subprocess.run(
+                [py, "-c",
+                 f"import importlib.util; s=importlib.util.spec_from_file_location('p', r'{path}');"
+                 "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.self_test())"],
+                capture_output=True, text=True, timeout=6)
+            if out.returncode == 0 and "True" in out.stdout:
+                return True, ""
+            return False, (out.stderr or "self_test failed")[-200:]
+        except Exception as e:
+            return False, str(e)[:200]
+    try:
+        ns = {}
+        exec(compile(code, str(path), "exec"), ns)
+        fn = ns.get("self_test")
+        if fn is None:
+            return False, "self_test নেই"
+        _r = fn()
+        return (_r is True), "" if _r is True else "self_test failed"
+    except Exception as e:
+        return False, str(e)[:200]
+
+
 BANGLA_RULES = (
     "\n\n## বাংলা উত্তরের নিয়ম (v0.4 থেকে)\n"
     "১. সবসময় শুদ্ধ, সহজ, পরিষ্কার বাংলা লিপিতে উত্তর দেবে — অযথা ইংরেজি মেশাবে না; "
@@ -576,13 +654,9 @@ def self_upgrade():
     broken_dir = BASE / "plugins_broken"
     for f in sorted(PLUGINS.glob("plugin_*.py")):
         try:
-            out = subprocess.run(
-                [sys.executable, "-c",
-                 f"import importlib.util; s=importlib.util.spec_from_file_location('p', r'{f}');"
-                 "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.self_test())"],
-                capture_output=True, text=True, timeout=6)
-            if out.returncode != 0 or "True" not in out.stdout:
-                raise RuntimeError("self_test failed")
+            _ok, _err = _plugin_self_test(f)  # v2.2.1: exe-safe
+            if not _ok:
+                raise RuntimeError(_err or "self_test failed")
         except Exception:
             broken_dir.mkdir(exist_ok=True)
             shutil.move(str(f), str(broken_dir / f.name))
@@ -645,9 +719,8 @@ def check_core_update():
             return "আপডেট ফাইলটা Sokhi-র বলে মনে হয়নি — নিরাপত্তার জন্য বাতিল করলাম গো।"
         new_file = DRAFTS / "sokhi_new.py"
         new_file.write_text(code, encoding="utf-8")
-        test = subprocess.run([sys.executable, "-m", "py_compile", str(new_file)],
-                              capture_output=True, text=True, timeout=15)
-        if test.returncode != 0:
+        _ok, _err = _syntax_ok(code, new_file)  # v2.2.1: in-process, exe-safe
+        if not _ok:
             return "নতুন ফাইলটা টেস্টে পাস করেনি — বাতিল করলাম গো, পুরোনোটাই চলছে।"
         code_bak = BACKUPS / "code"
         code_bak.mkdir(parents=True, exist_ok=True)
@@ -8393,7 +8466,10 @@ def ensure_edge_tts():
 
     def _install():
         try:
-            subprocess.run([sys.executable, "-m", "pip", "install", "edge-tts"],
+            _py = _real_python()  # v2.2.1: Sokhi.exe দিয়ে pip নয়
+            if not _py:
+                return
+            subprocess.run([_py, "-m", "pip", "install", "edge-tts"],
                            capture_output=True, text=True, timeout=600)
         except Exception:
             pass  # silent by design — Google/browser voices keep working
@@ -8497,8 +8573,8 @@ def _tts_edge(text, out_file, rate=None, pitch=None):
     exe = shutil.which("edge-tts") or shutil.which("edge-tts.exe")
     if exe:
         candidates.append([exe])  # v2.2: exe থাকলে module পথে আবার অপেক্ষা নয়
-    else:
-        candidates.append([sys.executable, "-m", "edge_tts"])
+    elif _real_python():
+        candidates.append([_real_python(), "-m", "edge_tts"])  # v2.2.1 exe-safe
     last = "edge-tts পাওয়া যায়নি"
     for cmd in candidates:
         try:
@@ -9612,13 +9688,9 @@ def create_plugin(name, trigger, response):
     draft.write_text(code, encoding="utf-8")
     # sandbox test: fresh python process, 6 second limit, no network use in it
     try:
-        out = subprocess.run(
-            [sys.executable, "-c",
-             f"import importlib.util; s=importlib.util.spec_from_file_location('p', r'{draft}');"
-             "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.self_test())"],
-            capture_output=True, text=True, timeout=6)
-        if out.returncode != 0 or "True" not in out.stdout:
-            return None, "টেস্টে পাস করেনি ভাইয়া, তাই ইনস্টল করিনি। " + (out.stderr or "")[-200:]
+        _ok, _err = _plugin_self_test(draft)  # v2.2.1: exe-safe
+        if not _ok:
+            return None, "টেস্টে পাস করেনি ভাইয়া, তাই ইনস্টল করিনি। " + (_err or "")[-200:]
     except Exception as e:
         return None, f"টেস্ট চালাতে পারিনি ভাইয়া: {e}"
     shutil.move(str(draft), str(PLUGINS / fname))
@@ -10795,12 +10867,8 @@ def approve_drafts():
     done, failed = [], []
     for draft in files:
         try:
-            out = subprocess.run(
-                [sys.executable, "-c",
-                 f"import importlib.util; s=importlib.util.spec_from_file_location('p', r'{draft}');"
-                 "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.self_test())"],
-                capture_output=True, text=True, timeout=6)
-            if out.returncode == 0 and "True" in out.stdout:
+            _ok, _err = _plugin_self_test(draft)  # v2.2.1: exe-safe
+            if _ok:
                 shutil.move(str(draft), str(PLUGINS / draft.name))
                 done.append(draft.name)
             else:
@@ -12449,10 +12517,9 @@ def _ff_code_extract(raw):
 
 
 def _ff_code_compile(path):
+    # v2.2.1: in-process compile (Sokhi.exe Python নয়)
     try:
-        r = subprocess.run([sys.executable, "-m", "py_compile", str(path)],
-                           capture_output=True, text=True, timeout=20)
-        return r.returncode == 0, (r.stderr or "")[-400:]
+        return _syntax_ok(Path(path).read_text(encoding="utf-8"), path)
     except Exception as e:
         return False, str(e)[:400]
 
@@ -27983,7 +28050,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 
 def main():
@@ -28048,6 +28115,8 @@ def main():
         log_change("আপগ্রেড: v1.9.4 — ফিক্স: (১) Windows app (WebView2) উইন্ডোতে mic/live voice চলত না (Web Speech API নেই) — MediaRecorder + /api/stt (Gemini) fallback, mic status + টেস্ট বোতাম; (২) পুরোনো শিক্ষক-সেশন সব বার্তাকে যাচাই-উত্তর ধরে আটকাত — প্রশ্ন/কমান্ড escape, ৩০-মিনিট idle expiry, 'পড়া চলছে' chip + থামানোর বোতাম")
         register_capability("v200-consolidated", "v2.0: ১৭ NEW (persona, voice-shape, shortcut, নিয়ম-ইতিহাস/rollback, ডায়েরি, সকালের পড়া+৫MCQ, টাইপিং গতি, দোয়া মাসুরা, সার্কুলার-যোগ্যতা, নামাজ-রুটিন, দিনের হিসাব, কমেন্ট খসড়া, SEO, বহুভাষা প্যাক, আয়-খরচ+মাসিক রিপোর্ট, ভিডিও প্যাক, ডুপ্লিকেট ধরা) + MAYA (Downloads/Desktop গুছানো অনুমতি-gate, আস্তে/জোরে বলো, brightness, গলা বেছে নেওয়া, Voice Guardian হালকা default OFF) + মাইক diagnostic")
         log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
+        register_capability("v221-exe-fix", "v2.2.1: জরুরি ফিক্স — Sokhi.exe-কে Python ভেবে py_compile/pip/edge_tts/plugin-test চালানো বন্ধ; syntax যাচাই in-process compile(), plugin self-test exe-safe, আসল python থাকলেই subprocess")
+        log_change("আপগ্রেড: v2.2.1 — exe-safe ফিক্স: আপগ্রেড চেক আর ঝুলবে না (py_compile timeout বাগ)")
         register_capability("v220-notes-audit", "v2.2: নোটের সব আইডিয়া — n8n bridge (local webhook, অনুমতি-gate, টেমপ্লেট), জরুরি ডাক (toast+গলা+Telegram, quiet hours), রিপো লাইব্রেরি পেজ, নিরাপদ ব্রাউজার খসড়া, স্মৃতির স্তর, ডায়াগ্রাম, নিরাপত্তা যাচাই, ডেভেলপার টিম ক্যাটালগ, context manager, গবেষণা মোড, লেকচার রেকর্ডার, ছবি বানানো (model বসালে), mini presence, Voice Guardian enrollment UI, সহজ আপগ্রেড (default GitHub ঠিকানা), perf (gzip, polling কম, দ্রুত voice fallback)")
         log_change("আপগ্রেড: v2.2.0 — নোটের সব আইডিয়া + audit: n8n bridge, জরুরি ডাক, রিপো লাইব্রেরি, লেকচার/ছবি/guardian UI, সহজ আপগ্রেড, দ্রুত খোলা ও গলা")
         register_capability("v210-agent-learnings", "v2.1: ৪ AI-agent ভিডিওর শেখা — personal নোট খোঁজা RAG-lite (local BM25 index, সূত্র দেখায়), brain.md নিয়ম-ফাইল (প্রতিটি Gemini উত্তরে + ইতিহাস/rollback), টিম বোর্ড (গবেষক/লেখক/কোডার/যাচাইকারী live status), ওয়ার্কফ্লো research→summary→speak→save (পাঠানোতে অনুমতি-gate, auto-send নেই), Telegram ফোন-রিমোট (নিজের chat-ই শুধু, ধ্বংসাত্মকে অনুমতি), scheduled proactive কাজের তালিকা এক জায়গায়")
