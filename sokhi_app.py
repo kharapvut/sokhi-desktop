@@ -59,7 +59,7 @@ except Exception:
     edge_tts = None
 
 PORT = 8765
-URL = f"http://localhost:{PORT}"
+URL = f"http://127.0.0.1:{PORT}"  # v2.5: secure context + mic origin
 APP_NAME = "Sokhi"
 
 
@@ -1250,6 +1250,107 @@ def _load_when_ready(window) -> None:
         _log(f"উইন্ডোতে পেজ লোড ব্যর্থ: {e!r}")
 
 
+
+# ------------------------------------------------- v2.5 mic permission
+# কারণ (গবেষণা, 12 Dec 2026): pywebview-এর public API-তে mic
+# permission option নেই; WebView2 default-এ prompt অনিশ্চিত, কখনো
+# নীরবে deny করে, private_mode=True হলে grant persist হয় না।
+# তাই: (১) CoreWebView2 PermissionRequested handler-এ শুধু নিজের
+# origin (127.0.0.1/localhost:8765)-এর Microphone Allow,
+# (২) private_mode=False + নির্দিষ্ট storage_path,
+# (৩) autoplay unlock-এর জন্য browser argument (শুধু নিজের app)।
+# সবই try/except — ব্যর্থ হলে app ভাঙবে না, log-এ নোট থাকবে।
+
+def _webview2_storage() -> str:
+    path = DATA_DIR / "webview2"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return str(path)
+
+
+def _set_autoplay_arg() -> None:
+    try:
+        key = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+        cur = os.environ.get(key, "")
+        flag = "--autoplay-policy=no-user-gesture-required"
+        if flag not in cur:
+            os.environ[key] = (cur + " " + flag).strip()
+    except Exception as e:
+        _log(f"autoplay argument বসানো গেল না: {e!r}")
+
+
+def _core_webview2(window):
+    """window.native থেকে CoreWebView2 বের করার সব পরিচিত পথ।"""
+    native = getattr(window, "native", None)
+    if native is None:
+        return None
+    candidates = []
+    for attr in ("webview", "browser", "control", "_webview"):
+        obj = getattr(native, attr, None)
+        if obj is not None:
+            candidates.append(obj)
+    candidates.append(native)
+    for obj in candidates:
+        for attr in ("CoreWebView2", "core_webview2", "coreWebView2"):
+            core = getattr(obj, attr, None)
+            if core is not None:
+                return core
+    return None
+
+
+def _attach_mic_permission(window) -> bool:
+    core = _core_webview2(window)
+    if core is None:
+        return False
+
+    def _on_permission(sender, args):
+        try:
+            uri = str(getattr(args, "Uri", "") or "")
+            kind = str(getattr(args, "PermissionKind", "") or "")
+            own = ("127.0.0.1" in uri or "localhost" in uri)
+            if own and "Microphone" in kind:
+                state = None
+                try:
+                    from Microsoft.Web.WebView2.Core import \
+                        CoreWebView2PermissionState
+                    state = CoreWebView2PermissionState.Allow
+                except Exception:
+                    try:
+                        state = type(args.State).Allow
+                    except Exception:
+                        state = 1  # Allow enum-এর মান
+                args.State = state
+                _log("mic permission: নিজের origin-এ Allow দেওয়া হলো")
+        except Exception as e:
+            _log(f"mic permission handler-এ ভুল: {e!r}")
+
+    try:
+        core.PermissionRequested += _on_permission
+    except Exception:
+        try:
+            core.add_PermissionRequested(_on_permission)
+        except Exception as e:
+            _log(f"PermissionRequested handler বাঁধা গেল না: {e!r}")
+            return False
+    _log("mic permission handler বসানো হয়েছে (শুধু নিজের origin)")
+    return True
+
+
+def _mic_permission_watcher(window) -> None:
+    """CoreWebView2 তৈরি হতে দেরি হলে কিছুক্ষণ অপেক্ষা করে বাঁধে।"""
+    for _ in range(120):  # সর্বোচ্চ ~30 সেকেন্ড
+        try:
+            if _attach_mic_permission(window):
+                return
+        except Exception:
+            pass
+        time.sleep(0.25)
+    _log("mic permission handler বসানো গেল না — Windows Privacy "
+         "settings ও Settings-এর মাইক টেস্ট দেখো")
+
+
 def _open_pywebview() -> bool:
     global _main_window, _webview_mod
     try:
@@ -1279,7 +1380,16 @@ def _open_pywebview() -> bool:
             _log(f"mini window বানানো গেল না — main চলবে: {e!r}")
         threading.Thread(target=_load_when_ready, args=(window,),
                          daemon=True).start()
-        webview.start()  # উইন্ডো (লুকানো হলেও) চলা পর্যন্ত এখানেই থাকে
+        _set_autoplay_arg()
+        threading.Thread(target=_mic_permission_watcher, args=(window,),
+                         daemon=True).start()
+        try:
+            # private_mode=False + নির্দিষ্ট storage: mic grant persist হবে
+            webview.start(private_mode=False,
+                          storage_path=_webview2_storage())
+        except TypeError:
+            webview.start()  # পুরোনো pywebview হলে আগের মতোই
+        # উইন্ডো (লুকানো হলেও) চলা পর্যন্ত এখানেই থাকে
         return True
     except Exception as e:
         _log(f"pywebview উইন্ডো ব্যর্থ, fallback-এ যাচ্ছি: {e!r}")
