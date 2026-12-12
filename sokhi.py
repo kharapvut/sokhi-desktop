@@ -256,8 +256,22 @@ def save_json(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+_CONFIG_CACHE = {"mtime": None, "cfg": None}
+
+
 def get_config():
-    cfg = load_json(CONFIG_FILE, {})
+    try:
+        _mt = CONFIG_FILE.stat().st_mtime if CONFIG_FILE.exists() else None
+    except Exception:
+        _mt = None
+    if _CONFIG_CACHE["cfg"] is not None and _CONFIG_CACHE["mtime"] == _mt:
+        cfg = json.loads(json.dumps(_CONFIG_CACHE["cfg"]))
+    else:
+        cfg = load_json(CONFIG_FILE, {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        _CONFIG_CACHE["cfg"] = json.loads(json.dumps(cfg))
+        _CONFIG_CACHE["mtime"] = _mt
     cfg.setdefault("gemini_api_key", os.environ.get("GEMINI_API_KEY", ""))
     cfg.setdefault("gemini_model", "gemini-3.8-flash")
     cfg.setdefault("gemini_model_mode", "auto")
@@ -294,6 +308,17 @@ def get_config():
     cfg.setdefault("telegram_bot_token", "")
     cfg.setdefault("telegram_chat_id", "")
     cfg.setdefault("telegram_enabled", False)
+    cfg.setdefault("whatsapp_token", "")
+    cfg.setdefault("whatsapp_phone_number_id", "")
+    cfg.setdefault("whatsapp_verify_token", "")
+    cfg.setdefault("whatsapp_app_secret", "")
+    cfg.setdefault("whatsapp_enabled", False)
+    cfg.setdefault("whatsapp_number", "")
+    cfg.setdefault("whatsapp_display_number", "")
+    cfg.setdefault("whatsapp_verified_at", "")
+    cfg.setdefault("ui_show_rail", True)
+    cfg.setdefault("ui_show_chats", True)
+    cfg.setdefault("ui_show_right", True)
     cfg.setdefault("sched_day_summary", False)
     cfg.setdefault("sched_prayer_routine", False)
     cfg.setdefault("sched_diary_review", False)
@@ -315,6 +340,12 @@ def get_config():
 
 def save_config(cfg):
     save_json(CONFIG_FILE, cfg)
+    try:
+        _CONFIG_CACHE["cfg"] = json.loads(json.dumps(cfg))
+        _CONFIG_CACHE["mtime"] = CONFIG_FILE.stat().st_mtime
+    except Exception:
+        _CONFIG_CACHE["cfg"] = None
+        _CONFIG_CACHE["mtime"] = None
 
 
 TTS_VOICE_WHITELIST = {
@@ -13581,6 +13612,13 @@ def handle_message(text):
             cfg = get_config(); cfg["call_name"] = ""; save_config(cfg)
             return "ঠিক আছে, আজ থেকে আর কোনো নামে ডাকব না — শুধু তুমি বলেই কথা বলব।"
 
+        # --- v2.7 WhatsApp channel অবস্থা
+        try:
+            _v27 = v27_handle(text, low)
+        except Exception:
+            _v27 = None
+        if _v27:
+            return _v27
         # --- v2.6 sub-agent team (coordinator + parallel workers)
         try:
             _v26 = v26_handle(text, low)
@@ -24552,6 +24590,585 @@ def v22_api_c(action, data):
                            % _v22m_address()}
 
 
+# =====================================================================
+# v2.7.0 — Channels-এ WhatsApp (official Business Cloud API foundation)
+# + প্যানেল hide/show অবস্থা।
+# সৎ নীতি: personal WhatsApp-এর unofficial automation নেই (ban ঝুঁকি);
+# token না থাকলে "বসানো হয়নি"; Meta যাচাই না হলে "connected" বলা হয় না;
+# আসা বার্তার উত্তর শুধু খসড়া — Approvals-এ অনুমতি ছাড়া কিছু পাঠানো হয় না,
+# অনুমতির পরও খসড়া প্রস্তুত থাকে, পাঠানো Monir-এর হাতে (click-to-chat)।
+# token/secret শুধু data/config.json-এ, কখনো উত্তরে ফেরত দেওয়া হয় না।
+# =====================================================================
+import hashlib as _v27_hashlib
+import hmac as _v27_hmac
+
+_V27_WA_INBOX_FILE = DATA / "whatsapp_inbox.json"
+_V27_TEST_HOOK = None   # test-এ Graph API-র বদলে mock: fn(url, headers)->(status, dict)
+
+
+def _v27_digits(value):
+    return re.sub(r"\D", "", str(value or ""))
+
+
+def _v27_wa_cfg():
+    cfg = get_config()
+    return {
+        "token": str(cfg.get("whatsapp_token") or "").strip(),
+        "phone_number_id": _v27_digits(cfg.get("whatsapp_phone_number_id")),
+        "verify_token": str(cfg.get("whatsapp_verify_token") or "").strip(),
+        "app_secret": str(cfg.get("whatsapp_app_secret") or "").strip(),
+        "enabled": bool(cfg.get("whatsapp_enabled", False)),
+        "number": _v27_digits(cfg.get("whatsapp_number")),
+        "display_number": str(cfg.get("whatsapp_display_number") or ""),
+        "verified_at": str(cfg.get("whatsapp_verified_at") or ""),
+    }
+
+
+def v27_wa_status():
+    """সৎ অবস্থা — token/secret কখনো ফেরত নয়, শুধু বসানো আছে কিনা।"""
+    c = _v27_wa_cfg()
+    configured = bool(c["token"] and c["phone_number_id"])
+    if not configured:
+        state = "বসানো হয়নি"
+        detail = ("WhatsApp এখনো বসানো হয়নি গো। Official WhatsApp "
+                  "Business Cloud API-র token আর phone-number-id "
+                  "Channels পেজে বসালে তবেই চালু হবে।")
+    elif not c["enabled"]:
+        state = "বসানো আছে, বন্ধ রাখা"
+        detail = "তথ্য বসানো আছে, কিন্তু চালু করা হয়নি।"
+    elif c["verified_at"]:
+        state = "চালু — Meta যাচাই হয়েছে"
+        detail = ("Meta থেকে যাচাই হয়েছে (%s)%s। আসা বার্তা এখানে "
+                  "আসবে, উত্তর খসড়া হয়ে অনুমতির অপেক্ষায় থাকবে।"
+                  % (c["verified_at"],
+                     (" · নম্বর " + c["display_number"])
+                     if c["display_number"] else ""))
+    else:
+        state = "বসানো ও চালু — Meta যাচাই বাকি"
+        detail = ("তথ্য বসানো ও চালু করা আছে, কিন্তু Meta-র সাথে "
+                  "যাচাই এখনো হয়নি — তাই connected বলছি না। "
+                  "\"Meta যাচাই করো\" বোতামে পরীক্ষা করো।")
+    inbox = _v27_wa_inbox_load()
+    return {"ok": True, "configured": configured,
+            "enabled": c["enabled"], "state": state, "detail": detail,
+            "token_set": bool(c["token"]),
+            "phone_number_id_set": bool(c["phone_number_id"]),
+            "verify_token_set": bool(c["verify_token"]),
+            "app_secret_set": bool(c["app_secret"]),
+            "number": c["number"],
+            "display_number": c["display_number"],
+            "verified_at": c["verified_at"],
+            "webhook_path": "/api/whatsapp/webhook",
+            "inbox_count": len(inbox),
+            "pending_drafts": sum(1 for m in inbox
+                                  if m.get("status") == "খসড়া-অপেক্ষায়")}
+
+
+def v27_wa_save(data):
+    data = data if isinstance(data, dict) else {}
+    cfg = get_config()
+    if data.get("clear_token"):
+        cfg["whatsapp_token"] = ""
+        cfg["whatsapp_verified_at"] = ""
+        cfg["whatsapp_display_number"] = ""
+    elif str(data.get("token") or "").strip():
+        cfg["whatsapp_token"] = str(data["token"]).strip()[:500]
+        cfg["whatsapp_verified_at"] = ""
+    if "phone_number_id" in data:
+        pid = _v27_digits(data.get("phone_number_id"))
+        if pid and not (5 <= len(pid) <= 25):
+            return {"ok": False,
+                    "error": "Phone-number-id শুধু সংখ্যা হয় গো — "
+                             "Meta-র পেজ থেকে হুবহু কপি করে বসাও।"}
+        if pid != _v27_digits(cfg.get("whatsapp_phone_number_id")):
+            cfg["whatsapp_verified_at"] = ""
+            cfg["whatsapp_display_number"] = ""
+        cfg["whatsapp_phone_number_id"] = pid
+    if "verify_token" in data:
+        cfg["whatsapp_verify_token"] = str(
+            data.get("verify_token") or "").strip()[:200]
+    if data.get("clear_app_secret"):
+        cfg["whatsapp_app_secret"] = ""
+    elif str(data.get("app_secret") or "").strip():
+        cfg["whatsapp_app_secret"] = str(data["app_secret"]).strip()[:300]
+    if "number" in data:
+        num = _v27_digits(data.get("number"))
+        if num and not (10 <= len(num) <= 15):
+            return {"ok": False,
+                    "error": "নম্বরটা দেশের কোডসহ দাও, যেমন 8801XXXXXXXXX।"}
+        cfg["whatsapp_number"] = num
+    if "enabled" in data:
+        cfg["whatsapp_enabled"] = bool(data.get("enabled"))
+    save_config(cfg)
+    try:
+        log_change("WhatsApp channel সেটিং বদলানো হয়েছে "
+                   "(token/secret দেখানো হয়নি)")
+    except Exception:
+        pass
+    out = v27_wa_status()
+    out["message"] = ("সেভ হয়ে গেছে গো। অবস্থা: %s।" % out["state"])
+    return out
+
+
+def v27_wa_generate_verify():
+    token = "sokhi-" + secrets.token_hex(12)
+    cfg = get_config()
+    cfg["whatsapp_verify_token"] = token
+    save_config(cfg)
+    # verify token গোপন key নয় — Meta-র webhook ফর্মে বসাতে হয়,
+    # তাই একবার দেখানো হয় যাতে কপি করা যায়।
+    return {"ok": True, "verify_token": token,
+            "message": "নতুন verify token বানিয়ে সেভ করলাম — "
+                       "Meta-র webhook ফর্মে হুবহু এটাই বসাও।"}
+
+
+def v27_wa_test():
+    """Meta Graph API দিয়ে সত্যি যাচাই — শুধু বোতাম চাপলেই।"""
+    c = _v27_wa_cfg()
+    if not (c["token"] and c["phone_number_id"]):
+        return {"ok": False,
+                "error": "আগে token আর phone-number-id বসাও গো — "
+                         "না বসালে যাচাই করার কিছু নেই।"}
+    url = ("https://graph.facebook.com/v21.0/%s"
+           "?fields=display_phone_number,verified_name"
+           % c["phone_number_id"])
+    headers = {"Authorization": "Bearer " + c["token"]}
+    try:
+        if _V27_TEST_HOOK is not None:
+            status, payload = _V27_TEST_HOOK(url, headers)
+        else:
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    status = resp.status
+                    payload = json.loads(
+                        resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                try:
+                    payload = json.loads(
+                        exc.read().decode("utf-8") or "{}")
+                except Exception:
+                    payload = {}
+    except Exception as exc:
+        return {"ok": False,
+                "error": "Meta-র কাছে পৌঁছাতে পারলাম না গো (%s) — "
+                         "ইন্টারনেটটা দেখে আবার চেষ্টা করো।"
+                         % type(exc).__name__}
+    if status == 200 and isinstance(payload, dict) \
+            and payload.get("display_phone_number"):
+        cfg = get_config()
+        cfg["whatsapp_display_number"] = str(
+            payload["display_phone_number"])[:40]
+        cfg["whatsapp_verified_at"] = now_str()
+        save_config(cfg)
+        out = v27_wa_status()
+        out["message"] = ("✅ Meta যাচাই হয়ে গেছে গো — নম্বর %s%s।"
+                          % (payload["display_phone_number"],
+                             (" (%s)" % payload["verified_name"])
+                             if payload.get("verified_name") else ""))
+        return out
+    err = ""
+    if isinstance(payload, dict):
+        err = str((payload.get("error") or {}).get("message") or "")
+    return {"ok": False,
+            "error": "Meta যাচাই হলো না গো (HTTP %s)%s — token আর "
+                     "phone-number-id মিলিয়ে দেখো।"
+                     % (status, (": " + err[:160]) if err else "")}
+
+
+def v27_wa_verify_webhook(params):
+    """Meta webhook যাচাই (GET): hub.mode/token মিললে challenge ফেরত।"""
+    def one(key):
+        v = (params or {}).get(key)
+        if isinstance(v, list):
+            v = v[0] if v else ""
+        return str(v or "")
+    c = _v27_wa_cfg()
+    if not c["verify_token"]:
+        return False, ""
+    if one("hub.mode") != "subscribe":
+        return False, ""
+    if not _v27_hmac.compare_digest(one("hub.verify_token"),
+                                    c["verify_token"]):
+        return False, ""
+    return True, one("hub.challenge")
+
+
+def v27_wa_signature_ok(raw_body, signature_header):
+    """App secret বসানো থাকলে X-Hub-Signature-256 যাচাই বাধ্যতামূলক।"""
+    secret = _v27_wa_cfg()["app_secret"]
+    if not secret:
+        return True
+    sig = str(signature_header or "").strip()
+    if not sig.startswith("sha256="):
+        return False
+    expected = _v27_hmac.new(secret.encode("utf-8"),
+                             raw_body or b"",
+                             _v27_hashlib.sha256).hexdigest()
+    return _v27_hmac.compare_digest(sig[7:], expected)
+
+
+def _v27_wa_inbox_load():
+    items = load_json(_V27_WA_INBOX_FILE, [])
+    return [m for m in items if isinstance(m, dict)] \
+        if isinstance(items, list) else []
+
+
+def _v27_wa_draft(name, text):
+    who = (" %s" % name) if name else ""
+    return ("আসসালামু আলাইকুম%s, আপনার বার্তাটা পেয়েছি। "
+            "একটু পরেই উত্তর দিচ্ছি ইনশাআল্লাহ।" % who)
+
+
+def v27_wa_receive(payload):
+    """Webhook-এ আসা বার্তা: inbox + ডায়েরি + task + অনুমতি-খসড়া।
+    নিজে থেকে কোনো উত্তর পাঠানো হয় না।"""
+    c = _v27_wa_cfg()
+    if not c["enabled"]:
+        return {"ok": True, "received": 0, "ignored": True,
+                "message": "WhatsApp channel বন্ধ রাখা — বার্তা নেওয়া হয়নি।"}
+    inbox = _v27_wa_inbox_load()
+    seen = {str(m.get("id")) for m in inbox}
+    received = duplicates = 0
+    try:
+        entries = (payload or {}).get("entry") or []
+        for entry in entries:
+            for change in (entry or {}).get("changes") or []:
+                value = (change or {}).get("value") or {}
+                names = {}
+                for contact in value.get("contacts") or []:
+                    names[str(contact.get("wa_id") or "")] = str(
+                        (contact.get("profile") or {}).get("name") or "")
+                for msg in value.get("messages") or []:
+                    mid = str(msg.get("id") or "")
+                    if mid and mid in seen:
+                        duplicates += 1
+                        continue
+                    sender = _v27_digits(msg.get("from"))
+                    name = names.get(str(msg.get("from") or ""), "")
+                    mtype = str(msg.get("type") or "text")
+                    if mtype == "text":
+                        text = str((msg.get("text") or {}).get("body")
+                                   or "").strip()
+                    else:
+                        text = ("[%s বার্তা — WhatsApp-এ খুলে দেখো]"
+                                % mtype)
+                    record = {
+                        "id": mid or ("wa-%d" % int(time.time() * 1000)),
+                        "from": sender, "name": name[:80],
+                        "text": text[:2000], "type": mtype,
+                        "ts": now_str(), "status": "খসড়া-অপেক্ষায়",
+                        "draft": _v27_wa_draft(name, text),
+                    }
+                    inbox.append(record)
+                    seen.add(record["id"])
+                    received += 1
+                    try:
+                        v2_diary_add(
+                            "WhatsApp বার্তা: %s"
+                            % (name or sender or "অজানা"),
+                            text[:120])
+                    except Exception:
+                        pass
+                    try:
+                        tasks = away_load()
+                        tasks.append({
+                            "text": "WhatsApp উত্তর দাও: %s — %s"
+                                    % (name or sender, text[:80]),
+                            "ts": now_str(), "status": "অপেক্ষায়"})
+                        save_json(AWAY_FILE, tasks[-50:])
+                    except Exception:
+                        pass
+                    try:
+                        pending = _v21_pending_load()
+                        pending.append({
+                            "id": "wa-%s" % record["id"][-24:],
+                            "topic": "WhatsApp উত্তর খসড়া: %s"
+                                     % (name or sender),
+                            "send_to": "WhatsApp %s" % sender,
+                            "saved_path": "", "kind": "whatsapp",
+                            "draft": record["draft"],
+                            "status": V21_STATUS_WAIT,
+                            "created": now_str()})
+                        _v21_pending_save(pending[-100:])
+                    except Exception:
+                        pass
+    except Exception:
+        return {"ok": False, "received": received,
+                "error": "বার্তাটা পড়তে সমস্যা হলো।"}
+    if received:
+        save_json(_V27_WA_INBOX_FILE, inbox[-200:])
+    return {"ok": True, "received": received,
+            "duplicates": duplicates}
+
+
+def v27_ui_state():
+    cfg = get_config()
+    return {"ok": True,
+            "rail": bool(cfg.get("ui_show_rail", True)),
+            "chats": bool(cfg.get("ui_show_chats", True)),
+            "right": bool(cfg.get("ui_show_right", True))}
+
+
+def v27_ui_save(data):
+    data = data if isinstance(data, dict) else {}
+    cfg = get_config()
+    for key, cfg_key in (("rail", "ui_show_rail"),
+                         ("chats", "ui_show_chats"),
+                         ("right", "ui_show_right")):
+        if key in data:
+            cfg[cfg_key] = bool(data.get(key))
+    save_config(cfg)
+    return v27_ui_state()
+
+
+def v27_api(action, data):
+    data = data if isinstance(data, dict) else {}
+    action = str(action or "").strip()
+    try:
+        if action == "wa_status":
+            return v27_wa_status()
+        if action == "wa_save":
+            return v27_wa_save(data)
+        if action == "wa_test":
+            return v27_wa_test()
+        if action == "wa_generate_verify":
+            return v27_wa_generate_verify()
+        if action == "wa_inbox":
+            return {"ok": True,
+                    "items": list(reversed(_v27_wa_inbox_load()))[:50]}
+        if action == "today":
+            return v27_today()
+        if action == "scheduled":
+            return {"ok": True, "items": v21_scheduled_list()}
+        if action == "scheduled_toggle":
+            return v21_scheduled_toggle(data.get("id"),
+                                        enabled=data.get("enabled"))
+        if action == "ui_state":
+            return v27_ui_state()
+        if action == "ui_save":
+            return v27_ui_save(data)
+        return {"ok": False, "error": "অজানা v27 action"}
+    except Exception:
+        return {"ok": False,
+                "error": "কাজটা করতে গিয়ে সমস্যা হলো গো।"}
+
+
+def v27_handle(text, low):
+    raw = str(text or "")
+    lowered = str(low or raw.lower())
+    if ("whatsapp" in lowered or "হোয়াটসঅ্যাপ" in raw) and any(
+            w in raw or w in lowered for w in
+            ("অবস্থা", "বসানো", "চালু", "add", "যোগ", "কীভাবে",
+             "কিভাবে")):
+        st = v27_wa_status()
+        return ("WhatsApp channel-এর অবস্থা: %s। %s\n"
+                "বসাতে চাইলে বাম দিকের Channels-এ WhatsApp কার্ডে "
+                "ধাপে ধাপে লেখা আছে গো। token কখনো চ্যাটে দিও না — "
+                "শুধু ওই কার্ডের ঘরে বসাবে।"
+                % (st["state"], st["detail"]))
+    return None
+
+
+
+
+# ---- v2.7 (২য় অংশ): Today / Scheduled / attachment / status cache ----
+import base64 as _v27_base64
+
+_V27_ATTACH_DIR = DATA / "attachments"
+_V27_ATTACH_MAX = 3
+_V27_ATTACH_MAX_BYTES = 5 * 1024 * 1024
+_V27_TEXT_EXTS = (".txt", ".md", ".csv", ".json", ".log", ".py",
+                  ".html", ".xml", ".ini", ".yaml", ".yml")
+_V27_STATUS_CACHE = {"ts": 0.0, "data": None, "warming": False}
+_V27_STATUS_LOCK = threading.Lock()
+
+
+def v27_today():
+    today = []
+    try:
+        today = [e for e in v2_diary_entries(last_days=1)]
+    except Exception:
+        pass
+    tasks = away_load()
+    pending_tasks = [t for t in tasks if t.get("status") == "অপেক্ষায়"]
+    done_tasks = [t for t in tasks if t.get("status") == "হয়ে গেছে"]
+    team_active = 0
+    try:
+        team_active = int(v26_status().get("active") or 0)
+    except Exception:
+        pass
+    approvals = 0
+    try:
+        approvals = len([p for p in v21_workflow_pending()
+                         if str(p.get("status") or "") not in
+                         ("বাতিল", "অনুমোদিত-খসড়া-প্রস্তুত")])
+    except Exception:
+        pass
+    scheduled_on = []
+    try:
+        scheduled_on = [s for s in v21_scheduled_list()
+                        if s.get("enabled")]
+    except Exception:
+        pass
+    return {"ok": True,
+            "diary_today": list(reversed(today))[:8],
+            "diary_count": len(today),
+            "tasks_pending": pending_tasks[-8:],
+            "tasks_pending_count": len(pending_tasks),
+            "tasks_done_count": len(done_tasks),
+            "team_active": team_active,
+            "approvals_pending": approvals,
+            "scheduled_on": scheduled_on}
+
+
+def v27_save_attachments(items):
+    """Composer থেকে আসা file/image সত্যি সেভ করে।
+    ফেরত: {saved:[{name,path,size,kind}], names, text, image, error}"""
+    out = {"saved": [], "names": [], "text": "", "image": None,
+           "error": ""}
+    if not isinstance(items, list) or not items:
+        return out
+    if len(items) > _V27_ATTACH_MAX:
+        out["error"] = ("একবারে সর্বোচ্চ %dটা ফাইল দেওয়া যাবে গো।"
+                        % _V27_ATTACH_MAX)
+        return out
+    try:
+        _V27_ATTACH_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        out["error"] = "attachment ফোল্ডার বানানো গেল না।"
+        return out
+    texts = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = Path(str(item.get("name") or "file")).name[:120] or "file"
+        data_url = str(item.get("data") or "")
+        m = re.match(r"data:([^;]*);base64,(.*)", data_url, re.S)
+        if not m:
+            out["error"] = "%s ফাইলটা ঠিকমতো আসেনি।" % name
+            return out
+        mime = (m.group(1) or "application/octet-stream").lower()
+        b64 = m.group(2).strip()
+        if len(b64) > int(_V27_ATTACH_MAX_BYTES * 1.4):
+            out["error"] = ("%s ফাইলটা বড় — ৫ MB-এর নিচের ফাইল দাও গো।"
+                            % name)
+            return out
+        try:
+            raw = _v27_base64.b64decode(b64, validate=False)
+        except Exception:
+            out["error"] = "%s ফাইলটা পড়া গেল না।" % name
+            return out
+        if len(raw) > _V27_ATTACH_MAX_BYTES:
+            out["error"] = ("%s ফাইলটা বড় — ৫ MB-এর নিচের ফাইল দাও গো।"
+                            % name)
+            return out
+        safe = re.sub(r"[^\w.\- ]+", "_", name, flags=re.UNICODE)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = _V27_ATTACH_DIR / ("%s-%s" % (stamp, safe))
+        n = 2
+        while path.exists():
+            path = _V27_ATTACH_DIR / ("%s-%d-%s" % (stamp, n, safe))
+            n += 1
+        try:
+            path.write_bytes(raw)
+        except Exception:
+            out["error"] = "%s সেভ করা গেল না।" % name
+            return out
+        kind = "image" if mime.startswith("image/") else "file"
+        out["saved"].append({"name": name, "path": str(path),
+                             "size": len(raw), "kind": kind})
+        out["names"].append(name)
+        if kind == "image" and out["image"] is None:
+            out["image"] = data_url
+        if name.lower().endswith(_V27_TEXT_EXTS) or \
+                mime.startswith("text/"):
+            try:
+                body = raw.decode("utf-8", errors="ignore")[:20000]
+                if body.strip():
+                    texts.append("\n\n[সংযুক্ত ফাইল: %s]\n%s"
+                                 % (name, body))
+            except Exception:
+                pass
+    out["text"] = "".join(texts)
+    if out["saved"]:
+        try:
+            v2_diary_add("attachment পেয়েছি",
+                         ", ".join(out["names"])[:150])
+        except Exception:
+            pass
+    return out
+
+
+def _v27_status_heavy_compute():
+    data = {}
+    try:
+        data["skills"] = len(load_json(CAPS_FILE, [])) \
+            + len(load_plugins())
+    except Exception:
+        data["skills"] = 0
+    try:
+        data["knowledge"] = len(load_json(KNOW_FILE, {}))
+    except Exception:
+        data["knowledge"] = 0
+    try:
+        data["foundation"] = foundation_status()
+    except Exception:
+        data["foundation"] = {}
+    try:
+        data["mic_diagnostic"] = v2_mic_diagnostic()
+    except Exception:
+        data["mic_diagnostic"] = {}
+    try:
+        data["scheduled"] = v21_scheduled_list()
+    except Exception:
+        data["scheduled"] = []
+    try:
+        data["rag_folders"] = v21_rag_folders()
+    except Exception:
+        data["rag_folders"] = []
+    try:
+        data["voice_edge"] = bool(shutil.which("edge-tts")
+                                  or shutil.which("edge-tts.exe"))
+    except Exception:
+        data["voice_edge"] = False
+    return data
+
+
+def v27_status_heavy():
+    """ভারী status অংশ ৩০ সেকেন্ড cache; প্রথমবার background-এ তৈরি হয়,
+    জানালা/সার্ভার আটকে থাকে না।"""
+    now = time.time()
+    with _V27_STATUS_LOCK:
+        cached = _V27_STATUS_CACHE["data"]
+        fresh = cached is not None and \
+            now - _V27_STATUS_CACHE["ts"] < 30
+        if fresh:
+            return dict(cached, warming=False)
+        if not _V27_STATUS_CACHE["warming"]:
+            _V27_STATUS_CACHE["warming"] = True
+
+            def _warm():
+                try:
+                    data = _v27_status_heavy_compute()
+                    with _V27_STATUS_LOCK:
+                        _V27_STATUS_CACHE["data"] = data
+                        _V27_STATUS_CACHE["ts"] = time.time()
+                except Exception:
+                    pass
+                finally:
+                    with _V27_STATUS_LOCK:
+                        _V27_STATUS_CACHE["warming"] = False
+            threading.Thread(target=_warm, daemon=True,
+                             name="sokhi-status-warm").start()
+        if cached is not None:
+            return dict(cached, warming=True)
+    return {"skills": 0, "knowledge": 0, "foundation": {},
+            "mic_diagnostic": {}, "scheduled": [], "rag_folders": [],
+            "voice_edge": False, "warming": True}
+
+
 HTML = r"""<!DOCTYPE html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -24636,8 +25253,23 @@ progress{width:140px;accent-color:var(--accent)}
 .setgroup{margin-bottom:22px}.setgroup>h3{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
 .setrow{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line)}.setrow:last-child{border-bottom:none}.setrow label{flex:1}.setrow label small{display:block;color:var(--muted)}
 .diag{font-size:14px;line-height:2}
-@media(max-width:1180px){#app{grid-template-columns:200px 230px minmax(0,1fr)}#right{display:none}}
-@media(max-width:860px){#app{grid-template-columns:64px minmax(0,1fr)}#chats{display:none}.navitem span,.logo div,.railhead,.spaceitem span{display:none}.logo{justify-content:center}}
+.rtabs{display:flex;gap:6px;margin-bottom:12px}
+.rtab{flex:1;padding:9px 4px;border-radius:10px;font-size:13.5px;font-weight:600}
+.rtab.on{background:var(--accent);border-color:var(--accent);color:#fff}
+#attachChips{display:none;gap:6px;flex-wrap:wrap;max-width:780px;margin:0 auto 8px}
+.achip{display:inline-flex;align-items:center;gap:5px;background:var(--soft);border:1px solid var(--line);border-radius:999px;padding:4px 8px 4px 12px;font-size:13px}
+#attachBtn{font-size:20px;font-weight:600}
+#topAvatar{width:42px;height:42px;border-radius:50%;padding:0;overflow:hidden;flex:none;border:2px solid var(--soft);background:#f9e8ee}
+#topAvatar canvas,#topAvatar img{width:100%;height:100%;object-fit:cover;display:block}
+body.hide-rail #rail{display:none}
+body.hide-chats #chats{display:none}
+body.hide-right #right{display:none}
+.panelbtn{width:38px;height:38px;border-radius:10px;padding:0;font-size:16px;flex:none;background:transparent;border-color:transparent}
+.panelbtn:hover{background:var(--soft)}
+@media(max-width:1180px){#app{grid-template-columns:200px 230px minmax(0,1fr)}#right{display:none}
+ body.show-right-overlay #right{display:block;position:fixed;right:0;top:0;bottom:0;width:min(320px,88vw);z-index:70;box-shadow:-12px 0 40px rgba(60,30,40,.18)}}
+@media(max-width:860px){#app{grid-template-columns:64px minmax(0,1fr)}#chats{display:none}.navitem span,.logo div,.railhead,.spaceitem span{display:none}.logo{justify-content:center}
+ body.show-chats-overlay #chats{display:flex;position:fixed;left:var(--chatleft,64px);top:0;bottom:0;width:min(280px,84vw);z-index:70;box-shadow:12px 0 40px rgba(60,30,40,.18)}}
 </style></head><body>
 <div id="pinGate"><div class="box">
 <div class="logo" style="justify-content:center"><div class="face">S</div></div>
@@ -24670,20 +25302,23 @@ progress{width:140px;accent-color:var(--accent)}
  <h2>Channels</h2>
  <button class="chanitem" onclick="showView('chat')"><span>💬 এই ল্যাপটপ</span><span class="dot on"></span></button>
  <button class="chanitem" onclick="openSettingsAt('phone')"><span>✈️ Telegram (ফোন)</span><span class="dot" id="tgDot"></span></button>
+ <button class="chanitem" onclick="showView('channels')"><span>💬 WhatsApp<br><small class="muted" id="waChanSub">বসানো হয়নি</small></span><span class="dot" id="waDot"></span></button>
  <h2>Side chats</h2>
  <button class="chatitem" onclick="newChat()"><b>＋ নতুন কথা</b><small>নতুন side chat শুরু করো</small></button>
  <div id="convoList"></div>
 </aside>
 
 <main id="center">
- <div id="topbar"><h1 id="viewTitle">Chat</h1><span class="muted" id="brainState"></span>
- <button id="callBtn" title="লাইভ কল" onclick="openCall()">📞</button></div>
+ <div id="topbar"><button class="panelbtn" id="toggleRail" onclick="togglePanel('rail')" title="বাম মেনু লুকাও/দেখাও (Alt+1)">☰</button><button class="panelbtn" id="toggleChats" onclick="togglePanel('chats')" title="Main chat কলাম লুকাও/দেখাও (Alt+2)">🗂️</button><h1 id="viewTitle">Chat</h1><span class="muted" id="brainState"></span><button class="panelbtn" id="toggleRight" onclick="togglePanel('right')" title="ডান tray লুকাও/দেখাও (Alt+3)">◧</button>
+ <button id="topAvatar" title="সখীর avatar — ছবি বদলাতে চাপ দাও" onclick="showView('identity')"><canvas id="topAvatarCanvas" width="96" height="96"></canvas><img id="topAvatarImg" alt="" style="display:none"></button><button id="callBtn" title="লাইভ কল" onclick="openCall()">📞</button></div>
 
  <section class="view on" id="view-chat">
   <div id="messages"></div>
-  <div id="composer"><div class="compbox">
-   <button id="voiceToggle" title="উত্তর গলায় শোনাও চালু/বন্ধ" onclick="toggleVoiceReply()">🔊</button>
+  <div id="composer"><div id="attachChips"></div><div class="compbox">
+   <button id="attachBtn" title="ফাইল/ছবি যোগ করো" onclick="document.getElementById('attachInput').click()">＋</button>
+   <input type="file" id="attachInput" multiple style="display:none" onchange="onAttachPick(this)">
    <textarea id="input" rows="1" placeholder="সখীকে লেখো… (Enter পাঠাবে, Shift+Enter নতুন লাইন)"></textarea>
+   <button id="voiceToggle" title="উত্তর গলায় শোনাও চালু/বন্ধ" onclick="toggleVoiceReply()">🔊</button>
    <button id="micBtn" title="মাইকে বলো" onclick="dictate()">🎙️</button>
    <button id="sendBtn" title="পাঠাও" onclick="sendChat()">➤</button>
   </div><div class="hintline" id="chatHint">সবকিছু এই ল্যাপটপেই থাকে। মোছা/পাঠানোর মতো কাজে সখী আগে অনুমতি চাইবে।</div></div>
@@ -24699,6 +25334,7 @@ progress{width:140px;accent-color:var(--accent)}
  <section class="view" id="view-library"><div class="scroll"><div class="wrap" id="libraryWrap"></div></div></section>
  <section class="view" id="view-space"><div class="scroll"><div class="wrap" id="spaceWrap"></div></div></section>
  <section class="view" id="view-identity"><div class="scroll"><div class="wrap" id="identityWrap"></div></div></section>
+ <section class="view" id="view-channels"><div class="scroll"><div class="wrap" id="channelsWrap"></div></div></section>
  <section class="view" id="view-settings"><div class="scroll"><div class="wrap" id="settingsWrap"></div></div></section>
 </main>
 
@@ -24708,18 +25344,33 @@ progress{width:140px;accent-color:var(--accent)}
   <div class="row" style="justify-content:center;margin-top:10px">
    <button onclick="showView('identity')">নাম ও ছবি বদলাও</button>
    <button class="primary" onclick="openCall()">📞 কল</button></div></div>
- <div class="rcard"><h3 id="teamHead">সাব-এজেন্ট টিম</h3>
-  <div class="row"><input id="teamGoal" class="grow" placeholder="বড় কাজটা লেখো — সখী ভাগ করে টিমকে দেবে…">
-  <button class="primary" onclick="startTeam()">টিম চালাও</button></div>
-  <div id="teamList" class="muted" style="margin-top:8px">লোড হচ্ছে…</div></div>
- <div class="rcard"><h3>Tasks</h3><div id="taskList"></div>
-  <div class="row" style="margin-top:10px"><input id="taskInput" class="grow" placeholder="নতুন কাজ…"><button onclick="addTask()">＋</button></div></div>
- <div class="rcard"><h3>Activities</h3><div id="activityList" class="muted">লোড হচ্ছে…</div>
-  <button class="ghost" onclick="loadActivities(true)">সব দেখো →</button></div>
- <div class="rcard"><h3>Approvals</h3><div id="approvalList" class="muted">লোড হচ্ছে…</div></div>
- <div class="rcard"><h3>Identity</h3><div id="identityMini" class="muted">—</div>
-  <div class="row" style="margin-top:10px"><button onclick="showView('identity')">পরিচয় সাজাও</button>
-  <button onclick="testVoice()">গলা শোনো</button></div></div>
+ <div class="rtabs">
+  <button class="rtab on" data-rtab="activities" onclick="showRightTab('activities')">Activities</button>
+  <button class="rtab" data-rtab="approvals" onclick="showRightTab('approvals')">Approvals</button>
+  <button class="rtab" data-rtab="identity" onclick="showRightTab('identity')">Identity</button>
+ </div>
+ <div class="rtabpage" id="rtab-activities">
+  <div class="rcard"><h3 id="teamHead">সাব-এজেন্ট টিম</h3>
+   <div class="row"><input id="teamGoal" class="grow" placeholder="বড় কাজটা লেখো — সখী ভাগ করে টিমকে দেবে…">
+   <button class="primary" onclick="startTeam()">টিম চালাও</button></div>
+   <div id="teamList" class="muted" style="margin-top:8px">লোড হচ্ছে…</div></div>
+  <div class="rcard"><h3>Tasks</h3><div id="taskList"></div>
+   <div class="row" style="margin-top:10px"><input id="taskInput" class="grow" placeholder="নতুন কাজ…"><button onclick="addTask()">＋</button></div></div>
+  <div class="rcard"><h3>Activities</h3><div id="activityList" class="muted">লোড হচ্ছে…</div>
+   <button class="ghost" onclick="loadActivities(true)">সব দেখো →</button></div>
+ </div>
+ <div class="rtabpage" id="rtab-approvals" style="display:none">
+  <div class="rcard"><h3>Approvals</h3><div id="approvalList" class="muted">লোড হচ্ছে…</div></div>
+ </div>
+ <div class="rtabpage" id="rtab-identity" style="display:none">
+  <div class="rcard"><h3>Identity</h3><div id="identityMini" class="muted">—</div>
+   <div class="row" style="margin-top:10px"><button onclick="showView('identity')">পরিচয় সাজাও</button>
+   <button onclick="testVoice()">গলা শোনো</button></div></div>
+ </div>
+ <div class="rcard"><button class="ghost" id="schedToggle" onclick="toggleScheduled()" style="font-weight:700;padding:0">Scheduled tasks ▸</button>
+  <div id="schedBody" style="display:none;margin-top:8px"><div id="schedList2" class="muted">লোড হচ্ছে…</div>
+  <p class="muted">Scheduled কাজ অ্যাপ খোলা থাকলেই চলবে।</p></div></div>
+ <div class="rcard"><h3>Today — আজ যা হচ্ছে</h3><div id="todayList" class="muted">লোড হচ্ছে…</div></div>
 </aside>
 </div>
 
@@ -24775,14 +25426,14 @@ function showPin(err){$('pinGate').style.display='flex';if(err)$('pinErr').textC
 function savePin(){var v=$('pinInput').value.trim();if(!v)return;localStorage.setItem('sokhi_pin',v);location.reload()}
 $('pinInput').addEventListener('keydown',function(e){if(e.key==='Enter')savePin()});
 
-var TITLES={chat:'Chat',feed:'Feed',ideas:'Ideas',goals:'Goals',library:'Library',space:'Space',identity:'Identity',settings:'Settings'};
+var TITLES={chat:'Chat',feed:'Feed',ideas:'Ideas',goals:'Goals',library:'Library',space:'Space',identity:'Identity',settings:'Settings',channels:'Channels'};
 function showView(name){
  S.view=name;
  document.querySelectorAll('.view').forEach(function(v){v.classList.toggle('on',v.id==='view-'+name)});
  document.querySelectorAll('.navitem[data-view]').forEach(function(b){b.classList.toggle('on',b.dataset.view===name)});
  $('viewTitle').textContent=TITLES[name]||name;
  if(name==='feed')loadFeed(); if(name==='ideas')loadIdeas(); if(name==='goals')loadGoals();
- if(name==='library')loadLibrary(); if(name==='identity')loadIdentity(); if(name==='settings')loadSettings();
+ if(name==='library')loadLibrary(); if(name==='identity')loadIdentity(); if(name==='settings')loadSettings(); if(name==='channels')loadChannels();
  if(name==='chat')scrollMsgs();
 }
 function openSettingsAt(anchor){showView('settings');setTimeout(function(){var el=$('set-'+anchor);if(el)el.scrollIntoView({behavior:'smooth'})},350)}
@@ -24851,21 +25502,47 @@ function addMsg(role,text){
  row.innerHTML=(role==='user'?'':'<div class="ava">'+avaHtml()+'</div>')+'<div class="bubble">'+esc(text)+'</div>';
  $('messages').appendChild(row);scrollMsgs();return row;
 }
+var _allMsgs=[];
 function renderMessages(msgs){
+ _allMsgs=msgs||[];
  $('messages').innerHTML='';
- if(!msgs.length){addMsg('model','আসসালামু আলাইকুম বাবু 🌸 আমি তোমার সখী। লেখো, মাইকে বলো, অথবা উপরের 📞 বোতামে লাইভ কল করো — আমি শুনছি।');return}
- msgs.forEach(function(m){addMsg(m.r==='user'?'user':'model',m.t||'')});
+ if(!_allMsgs.length){addMsg('model','আসসালামু আলাইকুম বাবু 🌸 আমি তোমার সখী। লেখো, মাইকে বলো, অথবা উপরের 📞 বোতামে লাইভ কল করো — আমি শুনছি।');return}
+ var start=Math.max(0,_allMsgs.length-60);
+ if(start>0){
+  var btn=document.createElement('button');
+  btn.textContent='আগের '+start+'টা কথা দেখো';
+  btn.style.cssText='display:block;margin:0 auto 16px';
+  btn.onclick=function(){renderOlderMsgs(start)};
+  $('messages').appendChild(btn);
+ }
+ _allMsgs.slice(start).forEach(function(m){addMsg(m.r==='user'?'user':'model',m.t||'')});
+}
+function renderOlderMsgs(upto){
+ var box=$('messages');var oldH=box.scrollHeight;
+ var frag=document.createDocumentFragment();
+ var holder=document.createElement('div');
+ _allMsgs.slice(0,upto).forEach(function(m){
+  var row=document.createElement('div');
+  row.className='msgrow '+(m.r==='user'?'me':'her');
+  row.innerHTML=(m.r==='user'?'':'<div class="ava">'+avaHtml()+'</div>')
+   +'<div class="bubble">'+esc(m.t||'')+'</div>';
+  holder.appendChild(row);});
+ box.replaceChild(holder,box.firstChild);
+ box.scrollTop=box.scrollHeight-oldH;
 }
 function scrollMsgs(){var m=$('messages');m.scrollTop=m.scrollHeight}
 function toggleVoiceReply(){S.voiceReply=!S.voiceReply;$('voiceToggle').textContent=S.voiceReply?'🔊':'🔇';
  if(!S.voiceReply)stopSpeaking();toast(S.voiceReply?'উত্তর গলায় শোনাবো':'গলা বন্ধ, শুধু লেখা আসবে')}
 async function sendChat(textOverride){
- var text=(textOverride!=null?textOverride:$('input').value).trim();if(!text||S.sending)return;
- if(textOverride==null){$('input').value='';autoGrow()}
- S.sending=true;addMsg('user',text);
+ var text=(textOverride!=null?textOverride:$('input').value).trim();
+ var atts=(textOverride==null&&typeof ATTACH!=='undefined')?ATTACH.slice():[];
+ if((!text&&!atts.length)||S.sending)return;
+ if(textOverride==null){$('input').value='';autoGrow();ATTACH=[];renderAttachChips()}
+ S.sending=true;
+ addMsg('user',text+(atts.length?(text?'\n':'')+'📎 '+atts.map(function(a){return a.name}).join(', '):''));
  var think=addMsg('model','ভাবছি…');think.querySelector('.bubble').classList.add('thinking');
  try{
-  var r=await api('/api/chat',{message:text});
+  var r=await api('/api/chat',{message:text,attachments:atts});
   think.remove();
   var reply=r.reply||r.error||'উত্তর পেলাম না গো, আরেকবার বলো।';
   addMsg('model',reply);
@@ -24907,6 +25584,7 @@ async function loadApprovals(){
  $('approvalList').innerHTML=p.length?p.map(function(x){
   return '<div class="appr"><b>'+esc(x.topic||x.title||'অনুমতির অপেক্ষা')+'</b>'+
   (x.send_to?'<br><span class="muted">পাঠানোর কথা: '+esc(x.send_to)+'</span>':'')+
+  (x.draft?'<br><span class="muted">খসড়া: '+esc(x.draft)+'</span>':'')+
   '<br><span class="muted">'+esc(x.status||'অপেক্ষায়')+'</span>'+
   '<div class="row" style="margin-top:8px"><button class="primary" onclick="decideApproval(\''+x.id+'\',true)">অনুমতি দাও</button>'+
   '<button class="danger" onclick="decideApproval(\''+x.id+'\',false)">না, বাতিল</button></div></div>'}).join('')
@@ -25539,7 +26217,10 @@ async function loadSettings(){
  '<div class="row" style="margin-top:10px"><button class="primary" onclick="saveTelegram(true)">সেভ করে চালু করো</button>'+
  '<button onclick="saveTelegram(false)">বন্ধ রাখো</button>'+
  '<span class="muted">'+(st.telegram_configured?'বসানো আছে':'বসানো নেই')+(st.telegram_enabled?' · চালু':' · বন্ধ')+'</span></div>'+
- '<div class="row" style="margin-top:14px"><button onclick="phoneQr()">📱 একই Wi-Fi-তে ফোনে খোলো (QR)</button></div><div id="qrOut"></div></div>'+
+ '<div class="row" style="margin-top:14px"><button onclick="phoneQr()">📱 একই Wi-Fi-তে ফোনে খোলো (QR)</button></div><div id="qrOut"></div>'+
+ '<div class="setrow" style="margin-top:10px"><label>💬 WhatsApp channel<small>Official Business Cloud API — ধাপে ধাপে add করা, token বসানো আর যাচাই Channels পেজে</small></label>'+
+ '<button class="primary" onclick="showView(\'channels\')">WhatsApp add করো</button></div>'+
+ '<p class="muted">প্যানেল লুকানো/দেখানো: উপরের ☰ 🗂️ ◧ বোতাম, অথবা Alt+1 (বাম মেনু), Alt+2 (Main chat কলাম), Alt+3 (ডান tray)। অবস্থা মনে থাকবে।</p></div>'+
 
  '<div class="card setgroup" id="set-safe"><h3>🛡️ নিরাপত্তা ও আপগ্রেড</h3>'+
  '<p class="muted">মোছা, পাঠানো, চালানো, খরচ, পোস্ট — এসব কাজে সখী আগে তোমার অনুমতি চাইবে (Approvals প্যানেলে আসবে)। PIN: data ফোল্ডারের pin.txt-তে আছে।</p>'+
@@ -25701,6 +26382,337 @@ async function saveSkill(id){
  toast(r.message||r.error||'');if(r.ok)loadSkills();
 }
 
+/* ---------- v2.7 প্যানেল hide/show (বাম / main chat / ডান tray) ---------- */
+function v27(action,data){return api('/api/v27',{action:action,data:data||{}})}
+var PANELS={rail:true,chats:true,right:true};
+var _panelTouched={};
+try{var _savedPanels=JSON.parse(localStorage.getItem('sokhi_panels')||'null');
+ if(_savedPanels)for(var _pk in PANELS)if(_pk in _savedPanels)PANELS[_pk]=!!_savedPanels[_pk];}catch(e){}
+function applyPanels(){
+ var w=window.innerWidth||1200;
+ document.body.classList.toggle('hide-rail',!PANELS.rail);
+ document.body.classList.toggle('hide-chats',!PANELS.chats);
+ document.body.classList.toggle('hide-right',!PANELS.right);
+ /* ছোট window-তে ডান tray / chats কলাম overlay হয়ে আসে, চ্যাট ভাঙে না।
+    প্রথম লোডে ছোট window-তে overlay নিজে থেকে খোলে না — বোতাম চাপলে খুলবে। */
+ document.body.classList.toggle('show-right-overlay',
+   PANELS.right&&w<=1180&&!!_panelTouched.right);
+ document.body.classList.toggle('show-chats-overlay',
+   PANELS.chats&&w<=860&&!!_panelTouched.chats);
+ document.body.style.setProperty('--chatleft',
+   (PANELS.rail&&w<=860)?'64px':'0px');
+ var cols=[];
+ if(PANELS.rail)cols.push(w<=860?'64px':'224px');
+ if(PANELS.chats&&w>860)cols.push(w<=1180?'230px':'264px');
+ cols.push('minmax(0,1fr)');
+ if(PANELS.right&&w>1180)cols.push('302px');
+ var app=$('app');if(app)app.style.gridTemplateColumns=cols.join(' ');
+ [['toggleRail','rail','বাম মেনু'],['toggleChats','chats','Main chat কলাম'],
+  ['toggleRight','right','ডান tray']].forEach(function(t){
+   var b=$(t[0]);if(!b)return;
+   b.setAttribute('aria-pressed',PANELS[t[1]]?'true':'false');
+   b.style.opacity=PANELS[t[1]]?'1':'.45';
+   b.title=t[2]+(PANELS[t[1]]?' লুকাও':' দেখাও')
+     +' (Alt+'+({rail:1,chats:2,right:3}[t[1]])+')';});
+}
+var _panelSaveTimer=null;
+function togglePanel(name){
+ PANELS[name]=!PANELS[name];_panelTouched[name]=true;
+ try{localStorage.setItem('sokhi_panels',JSON.stringify(PANELS))}catch(e){}
+ applyPanels();
+ clearTimeout(_panelSaveTimer);
+ _panelSaveTimer=setTimeout(function(){
+   v27('ui_save',PANELS).catch(function(){});},300);
+}
+async function loadPanelStateServer(){
+ try{var r=await v27('ui_state');
+  if(r&&r.ok){PANELS={rail:!!r.rail,chats:!!r.chats,right:!!r.right};
+   try{localStorage.setItem('sokhi_panels',JSON.stringify(PANELS))}catch(e){}
+   applyPanels();}
+ }catch(e){}
+}
+document.addEventListener('keydown',function(e){
+ if(e.altKey&&!e.ctrlKey&&!e.metaKey){
+  var map={'1':'rail','2':'chats','3':'right'};
+  if(map[e.key]){e.preventDefault();togglePanel(map[e.key]);}
+ }
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='b'){
+  e.preventDefault();togglePanel('rail');}
+});
+window.addEventListener('resize',applyPanels);
+
+/* ---------- v2.7 Channels: WhatsApp add ---------- */
+async function loadChannels(){
+ var w=$('channelsWrap');if(!w)return;
+ w.innerHTML='<div class="card"><p class="muted">লোড হচ্ছে…</p></div>';
+ var st={},inbox=[];
+ try{st=await v27('wa_status')}catch(e){}
+ try{var r=await v27('wa_inbox');inbox=r.items||[]}catch(e){}
+ var dot=$('waDot');if(dot)dot.className='dot'+((st.configured&&st.enabled)?' on':'');
+ var sub=$('waChanSub');if(sub)sub.textContent=st.state||'বসানো হয়নি';
+ var hookUrl=location.origin+(st.webhook_path||'/api/whatsapp/webhook');
+ var html='<div class="card"><h3>💬 WhatsApp channel</h3>'
+  +'<p><b>অবস্থা: '+esc(st.state||'বসানো হয়নি')+'</b></p>'
+  +'<p class="muted">'+esc(st.detail||'')+'</p>'
+  +'<p class="muted">সৎ কথা গো: এটা official <b>WhatsApp Business Cloud API</b> পথ। '
+  +'নিজের personal WhatsApp নম্বরে unofficial automation বসাইনি — ওতে নম্বর ban হওয়ার ঝুঁকি থাকে। '
+  +'Business নম্বর Meta-তে বসালে আসা বার্তা এখানে আসবে, উত্তর খসড়া হয়ে Approvals-এ তোমার অনুমতির অপেক্ষায় থাকবে — সখী নিজে থেকে কিছু পাঠাবে না।</p></div>';
+ html+='<div class="card"><h3>ধাপে ধাপে add করো</h3><ol style="line-height:2;margin:0;padding-left:22px">'
+  +'<li>Meta for Developers-এ app বানিয়ে তাতে <b>WhatsApp</b> product যোগ করো (developers.facebook.com)।</li>'
+  +'<li>WhatsApp → API Setup-এ <b>Phone number ID</b> আর access <b>token</b> পাবে (স্থায়ী token-এর জন্য System User token বানাও)।</li>'
+  +'<li>নিচের ঘরে token আর phone-number-id বসিয়ে সেভ করো। Token শুধু এই ল্যাপটপেই থাকে, চ্যাটে কখনো দিও না।</li>'
+  +'<li>\"Meta যাচাই করো\" চাপো — Meta সাড়া দিলেই বুঝবে ঠিকমতো বসেছে।</li>'
+  +'<li>আসা বার্তা পেতে Meta-তে webhook বসাতে হবে: Callback URL-এ তোমার public HTTPS ঠিকানা + <code>'+esc(st.webhook_path||'/api/whatsapp/webhook')+'</code>, Verify token-এ নিচে বানানো token, আর <b>messages</b> field subscribe করো।</li>'
+  +'<li>খেয়াল রেখো: এই ল্যাপটপের ঠিকানা ('+esc(hookUrl)+') শুধু বাড়ির ভেতরের — Meta বাইরে থেকে এখানে পৌঁছাতে পারবে না। Webhook-এর জন্য public HTTPS ঠিকানা (নিজের domain/tunnel) লাগবে, আর ল্যাপটপ চালু থাকতে হবে।</li></ol></div>';
+ html+='<div class="card"><h3>তথ্য বসাও (শুধু এই ল্যাপটপে থাকে)</h3>'
+  +'<div class="setrow"><label>Access token<small>'+(st.token_set?'বসানো আছে — বদলাতে চাইলে নতুনটা বসাও':'বসানো নেই')+'</small></label>'
+  +'<input id="waToken" type="password" class="grow" placeholder="Token বসাও…"></div>'
+  +'<div class="setrow"><label>Phone number ID<small>'+(st.phone_number_id_set?'বসানো আছে':'Meta-র API Setup পেজে পাবে')+'</small></label>'
+  +'<input id="waPhoneId" class="grow" placeholder="যেমন 123456789012345"></div>'
+  +'<div class="setrow"><label>App secret (ঐচ্ছিক, নিরাপত্তার জন্য ভালো)<small>'+(st.app_secret_set?'বসানো আছে — webhook signature যাচাই চালু':'বসালে ভুয়া webhook আটকাবে')+'</small></label>'
+  +'<input id="waSecret" type="password" class="grow" placeholder="App secret বসাও…"></div>'
+  +'<div class="setrow"><label>তোমার WhatsApp নম্বর (click-to-chat-এর জন্য)<small>দেশের কোডসহ, যেমন 8801XXXXXXXXX</small></label>'
+  +'<input id="waNumber" class="grow" value="'+esc(st.number||'')+'" placeholder="8801XXXXXXXXX"></div>'
+  +'<div class="row" style="margin-top:12px"><button class="primary" onclick="saveWhatsApp(true)">সেভ করে চালু করো</button>'
+  +'<button onclick="saveWhatsApp(false)">বন্ধ রাখো</button>'
+  +'<button onclick="testWhatsApp()">Meta যাচাই করো</button>'
+  +'<button onclick="genVerifyToken()">Verify token বানাও</button></div>'
+  +'<p id="waOut" class="muted"></p>'
+  +'<div class="row" style="margin-top:8px">'
+  +(st.number?'<a href="https://wa.me/'+esc(st.number)+'" target="_blank" rel="noopener"><button>💬 নিজের নম্বরে WhatsApp খোলো</button></a>':'')
+  +'<a href="https://web.whatsapp.com" target="_blank" rel="noopener"><button>🌐 WhatsApp Web খোলো</button></a>'
+  +((st.token_set)?'<button class="danger" onclick="clearWhatsAppToken()">Token মোছো</button>':'')
+  +'</div></div>';
+ html+='<div class="card"><h3>আসা বার্তা ও উত্তর খসড়া</h3>'
+  +(inbox.length?inbox.map(function(m){
+     var link='https://wa.me/'+encodeURIComponent(m.from||'')
+       +'?text='+encodeURIComponent(m.draft||'');
+     return '<div class="listitem"><div class="grow"><b>'+esc(m.name||m.from||'অজানা')+'</b> '
+       +'<small class="muted">'+esc(m.ts||'')+' · '+esc(m.status||'')+'</small><br>'
+       +esc(m.text||'')+'<br><span class="muted">খসড়া: '+esc(m.draft||'')+'</span></div>'
+       +(m.from?'<a href="'+link+'" target="_blank" rel="noopener"><button>খসড়া নিয়ে খোলো</button></a>':'')
+       +'</div>'}).join('')
+    :'<p class="muted">এখনো কোনো WhatsApp বার্তা আসেনি। Webhook বসানো হলে আসা বার্তা এখানে, ডায়েরিতে আর Tasks-এ উঠবে; উত্তর খসড়া Approvals-এ যাবে।</p>')
+  +'</div>';
+ w.innerHTML=html;
+}
+async function saveWhatsApp(enabled){
+ var body={enabled:enabled};
+ if($('waToken').value.trim())body.token=$('waToken').value.trim();
+ if($('waPhoneId').value.trim())body.phone_number_id=$('waPhoneId').value.trim();
+ if($('waSecret').value.trim())body.app_secret=$('waSecret').value.trim();
+ body.number=$('waNumber').value.trim();
+ var r=await v27('wa_save',body);
+ toast(r.ok?(r.message||'সেভ হয়ে গেছে'):(r.error||'হলো না'));
+ loadChannels();
+}
+async function testWhatsApp(){
+ $('waOut').textContent='Meta-র কাছে যাচাই করছি…';
+ var r=await v27('wa_test');
+ $('waOut').textContent=r.ok?(r.message||'যাচাই হয়ে গেছে'):(r.error||'যাচাই হলো না');
+ if(r.ok)loadChannels();
+}
+async function genVerifyToken(){
+ var r=await v27('wa_generate_verify');
+ if(r.ok){$('waOut').innerHTML='Verify token: <b>'+esc(r.verify_token)+'</b><br>'
+   +esc(r.message||'');}
+ else toast(r.error||'হলো না');
+}
+async function clearWhatsAppToken(){
+ if(!confirm('WhatsApp token মুছে ফেলবে? Channel বন্ধ হয়ে যাবে।'))return;
+ var r=await v27('wa_save',{clear_token:true,enabled:false});
+ toast(r.ok?'Token মোছা হয়ে গেছে':(r.error||'হলো না'));loadChannels();
+}
+applyPanels();
+
+/* ---------- v2.7 ডান panel: Activities / Approvals / Identity tab ---------- */
+var _rightTab=localStorage.getItem('sokhi_rtab')||'activities';
+var _schedOpen=localStorage.getItem('sokhi_sched_open')==='1';
+function showRightTab(name){
+ _rightTab=name;
+ try{localStorage.setItem('sokhi_rtab',name)}catch(e){}
+ document.querySelectorAll('.rtab').forEach(function(b){
+  b.classList.toggle('on',b.dataset.rtab===name)});
+ document.querySelectorAll('.rtabpage').forEach(function(p){
+  p.style.display=(p.id==='rtab-'+name)?'block':'none'});
+ if(name==='activities'){loadActivities(false);loadTasks();loadTeam()}
+ if(name==='approvals')loadApprovals();
+}
+function applySchedOpen(){
+ var body=$('schedBody'),btn=$('schedToggle');
+ if(body)body.style.display=_schedOpen?'block':'none';
+ if(btn)btn.textContent=_schedOpen?'Scheduled tasks ▾':'Scheduled tasks ▸';
+}
+function toggleScheduled(){
+ _schedOpen=!_schedOpen;
+ try{localStorage.setItem('sokhi_sched_open',_schedOpen?'1':'0')}catch(e){}
+ applySchedOpen();
+ if(_schedOpen)loadScheduled();
+}
+async function loadScheduled(){
+ var box=$('schedList2');if(!box)return;
+ try{var r=await v27('scheduled');var items=r.items||[];
+  box.innerHTML=items.length?items.map(function(s){
+   return '<div class="task"><span class="grow">'+esc(s.label||s.id)
+    +'<br><small class="muted">'+esc(s.time||'')
+    +(s.last_run?' · শেষ: '+esc(s.last_run):'')+'</small></span>'
+    +'<input type="checkbox" '+(s.enabled?'checked':'')
+    +' onchange="toggleSchedItem(\''+esc(s.id)+'\',this.checked)"></div>'
+   }).join('')
+   :'<p class="muted">কোনো scheduled কাজ নেই।</p>';
+ }catch(e){box.innerHTML='<p class="muted">Scheduled তালিকা আনা গেল না।</p>'}
+}
+async function toggleSchedItem(id,enabled){
+ var r=await v27('scheduled_toggle',{id:id,enabled:enabled});
+ toast(r.ok?'Scheduled কাজ হালনাগাদ হয়ে গেছে':(r.message||r.error||'হলো না'));
+ loadScheduled();loadToday();
+}
+async function loadToday(){
+ var box=$('todayList');if(!box)return;
+ try{var r=await v27('today');
+  var lines=[];
+  lines.push('📔 আজ ডায়েরিতে '+r.diary_count+'টা কাজ'
+    +(r.team_active?' · 🤖 টিমে '+r.team_active+'টা চলছে':''));
+  lines.push('✅ বাকি কাজ '+r.tasks_pending_count+'টা'
+    +' · শেষ '+r.tasks_done_count+'টা'
+    +(r.approvals_pending?' · ⏳ অনুমতির অপেক্ষা '+r.approvals_pending+'টা':''));
+  if(r.scheduled_on&&r.scheduled_on.length)
+   lines.push('⏰ চালু scheduled: '+r.scheduled_on.map(function(s){
+     return esc(s.label||s.id)+' '+(s.time||'')}).join(' · '));
+  var html=lines.map(function(l){return '<div class="act">'+l+'</div>'}).join('');
+  if(r.diary_today&&r.diary_today.length)
+   html+=r.diary_today.slice(0,4).map(function(e){
+    return '<div class="act">'+esc(e.what||'')
+     +'<br><small>'+esc(e.time||'')
+     +(e.result?' · '+esc(String(e.result).slice(0,50)):'')
+     +'</small></div>'}).join('');
+  if(r.tasks_pending&&r.tasks_pending.length)
+   html+='<div class="act"><b>আজ বাকি:</b> '
+    +r.tasks_pending.slice(0,4).map(function(t){
+      return esc(t.text)}).join(' · ')+'</div>';
+  box.innerHTML=html;
+ }catch(e){}
+}
+/* ভারী অংশ lazy: শুধু খোলা tab + Today, idle সময়ে */
+var _origLoadRight=loadRight;
+loadRight=function(){
+ var run=function(){
+  if(!PANELS.right)return;
+  showRightTab(_rightTab);loadToday();
+  if(_schedOpen)loadScheduled();
+ };
+ if(window.requestIdleCallback)requestIdleCallback(run,{timeout:1200});
+ else setTimeout(run,300);
+};
+var _origLoadTeam=loadTeam;
+loadTeam=async function(){
+ if(document.hidden||!PANELS.right||_rightTab!=='activities'){
+  clearTimeout(_teamTimer);
+  _teamTimer=setTimeout(loadTeam,15000);return;}
+ return _origLoadTeam();
+};
+applySchedOpen();showRightTab(_rightTab);
+
+/* ---------- v2.7 composer attachment (+ বোতাম) ---------- */
+var ATTACH=[];
+function renderAttachChips(){
+ var box=$('attachChips');if(!box)return;
+ box.innerHTML=ATTACH.map(function(a,i){
+  return '<span class="achip">'+(a.kind==='image'?'🖼️':'📎')+' '
+   +esc(a.name)+' <small>'+Math.max(1,Math.round(a.size/1024))+' KB</small>'
+   +' <button class="ghost" title="সরাও" onclick="removeAttach('+i+')">✕</button></span>'
+ }).join('');
+ box.style.display=ATTACH.length?'flex':'none';
+}
+function removeAttach(i){ATTACH.splice(i,1);renderAttachChips()}
+function addAttachFiles(files){
+ var list=Array.prototype.slice.call(files||[]);
+ for(var i=0;i<list.length;i++){
+  (function(f){
+   if(ATTACH.length>=3){toast('একবারে সর্বোচ্চ ৩টা ফাইল গো');return}
+   if(f.size>5*1024*1024){toast(f.name+' বড় — ৫ MB-এর নিচের ফাইল দাও');return}
+   var rd=new FileReader();
+   rd.onload=function(){
+    ATTACH.push({name:f.name,mime:f.type||'',size:f.size,
+      kind:(f.type||'').indexOf('image/')===0?'image':'file',
+      data:String(rd.result||'')});
+    renderAttachChips();$('input').focus();};
+   rd.onerror=function(){toast(f.name+' পড়া গেল না')};
+   rd.readAsDataURL(f);
+  })(list[i]);
+ }
+}
+function onAttachPick(input){addAttachFiles(input.files);input.value=''}
+document.addEventListener('paste',function(e){
+ if(!e.clipboardData||!e.clipboardData.files.length)return;
+ if(document.activeElement!==$('input'))return;
+ e.preventDefault();addAttachFiles(e.clipboardData.files);
+});
+document.addEventListener('dragover',function(e){
+ if(e.dataTransfer&&Array.prototype.indexOf.call(
+   e.dataTransfer.types||[],'Files')>=0)e.preventDefault();});
+document.addEventListener('drop',function(e){
+ if(!e.dataTransfer||!e.dataTransfer.files.length)return;
+ e.preventDefault();showView('chat');addAttachFiles(e.dataTransfer.files);
+});
+
+/* ---------- v2.7 উপরের avatar (নিজের আঁকা থ্রি-পিস মেয়ে / নিজের ছবি) ---------- */
+var _avatarBlink=false,_avatarTimer=null;
+function drawTopAvatar(){
+ var c=$('topAvatarCanvas');if(!c)return;
+ var photo=S.identity&&S.identity.photo;
+ var img=$('topAvatarImg');
+ if(photo){c.style.display='none';if(img){img.src=photo;img.style.display='block'}return}
+ c.style.display='block';if(img)img.style.display='none';
+ var x=c.getContext('2d');if(!x)return;
+ var sway=Math.sin(Date.now()/1400)*1.2;
+ x.clearRect(0,0,96,96);
+ /* পেছনের নরম আভা */
+ var g=x.createRadialGradient(38,30,6,48,48,52);
+ g.addColorStop(0,'#ffe3ec');g.addColorStop(1,'#f3c3d4');
+ x.fillStyle=g;x.beginPath();x.arc(48,48,48,0,7);x.fill();
+ /* থ্রি-পিস পোশাক (কামিজ + ওড়না) */
+ x.fillStyle='#2e7d5b';
+ x.beginPath();x.moveTo(22,96);x.quadraticCurveTo(26,66,48+sway,64);
+ x.quadraticCurveTo(70,66,74,96);x.closePath();x.fill();
+ x.strokeStyle='#f6c453';x.lineWidth=5;
+ x.beginPath();x.moveTo(30,96);x.quadraticCurveTo(48+sway,72,66,96);x.stroke();
+ /* চুল */
+ x.fillStyle='#3a2620';
+ x.beginPath();x.ellipse(48+sway,40,24,27,0,0,7);x.fill();
+ x.fillRect(24+sway,38,9,34);x.fillRect(63+sway,38,9,34);
+ /* মুখ */
+ x.fillStyle='#f7cfae';
+ x.beginPath();x.ellipse(48+sway,42,17,19,0,0,7);x.fill();
+ /* চোখ (blink) */
+ x.strokeStyle='#2b2320';x.fillStyle='#2b2320';x.lineWidth=2;
+ [41,55].forEach(function(ex){
+  if(_avatarBlink){x.beginPath();x.moveTo(ex-3+sway,42);
+   x.lineTo(ex+3+sway,42);x.stroke();}
+  else{x.beginPath();x.arc(ex+sway,42,2.4,0,7);x.fill();}});
+ /* ভ্রু, নাক, ঠোঁট, গাল */
+ x.beginPath();x.moveTo(37+sway,36);x.quadraticCurveTo(41+sway,34,45+sway,36);
+ x.moveTo(51+sway,36);x.quadraticCurveTo(55+sway,34,59+sway,36);x.stroke();
+ x.strokeStyle='#c2527a';x.lineWidth=2.4;
+ x.beginPath();x.arc(48+sway,50,5,0.15*Math.PI,0.85*Math.PI);x.stroke();
+ x.fillStyle='rgba(230,120,150,.45)';
+ x.beginPath();x.arc(36+sway,48,4,0,7);x.arc(60+sway,48,4,0,7);x.fill();
+ /* কপালের টিপ */
+ x.fillStyle='#c2527a';x.beginPath();x.arc(48+sway,33,2,0,7);x.fill();
+}
+function startTopAvatar(){
+ drawTopAvatar();
+ clearInterval(_avatarTimer);
+ _avatarTimer=setInterval(function(){
+  if(document.hidden)return;
+  _avatarBlink=true;drawTopAvatar();
+  setTimeout(function(){_avatarBlink=false;drawTopAvatar()},150);
+ },3400);
+}
+var _origRenderIdentity=renderIdentity;
+renderIdentity=function(){_origRenderIdentity();drawTopAvatar()};
+startTopAvatar();
+
 /* ---------- init ---------- */
 function bootStep(t){var b=$('bootStep');if(b)b.textContent=t}
 function bootDone(){var b=$('bootSplash');if(b)b.remove()}
@@ -25719,7 +26731,13 @@ async function init(){
   else renderMessages([]);
   bootDone();
   /* ভারী/কম-জরুরি অংশ পরে: status + ডান প্যানেল (প্রথম স্ক্রিন আগে) */
-  setTimeout(function(){refreshStatus().catch(function(){});loadRight()},250);
+  setTimeout(function(){loadPanelStateServer();
+   var idle=window.requestIdleCallback||function(f){setTimeout(f,600)};
+   idle(function(){refreshStatus().catch(function(){});loadRight();
+    v27('wa_status').then(function(st){var d=$('waDot');
+     if(d)d.className='dot'+((st.configured&&st.enabled)?' on':'');
+     var s=$('waChanSub');if(s)s.textContent=st.state||''}).catch(function(){})});
+  },400);
  }catch(e){bootDone();if(String(e.message)!=='pin')toast('শুরুতে সমস্যা হলো — অ্যাপটা আবার চালাও বাবু')}
 }
 init();
@@ -26963,6 +27981,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         # --- v1.8.0 #47: inline chart SVG (query string থাকে, তাই parse করে)
         _parsed = urllib.parse.urlparse(self.path)
+        if _parsed.path == "/api/whatsapp/webhook":
+            _ok, _challenge = v27_wa_verify_webhook(
+                urllib.parse.parse_qs(_parsed.query))
+            if not _ok:
+                return self._json({"error": "verify token মেলেনি"}, 403)
+            _body = str(_challenge).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(_body)))
+            self.end_headers()
+            self.wfile.write(_body)
+            return
         if _parsed.path == "/api/chart":
             if not self._pin_ok():
                 return self._json({"error": "pin"}, 403)
@@ -27016,17 +28046,18 @@ class Handler(BaseHTTPRequestHandler):
             if not self._pin_ok():
                 return self._json({"error": "pin"}, 403)
             _kick_daily_release()
-            ensure_edge_tts()
             mem, ver = get_memory(), get_version()
-            caps = load_json(CAPS_FILE, [])
+            _heavy = v27_status_heavy()
+            _cfg = get_config()
             return self._json({"ok": True, "version": ver["version"],
-                               "skills": len(caps) + len(load_plugins()),
+                               "status_warming": _heavy.get("warming", False),
+                               "skills": _heavy.get("skills", 0),
                                "interactions": mem["interaction_count"],
                                "facts": len(mem["facts"]),
-                               "knowledge": len(load_json(KNOW_FILE, {})),
-                               "auto_upgrade": bool(get_config().get("auto_self_upgrade", True)),
-                               "voice_engine": tts_engine_status(), "voice_rate": _clamp_voice_rate(get_config().get("voice_rate", 1.0)),
-                               "tts_preset": get_config().get("tts_preset", "মিষ্টি"), "tts_voice": get_config().get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": get_config().get("browser_voice", ""), "tts_engine": get_config().get("tts_engine", "edge"), "gemini_voice": get_config().get("gemini_voice", "Aoede"), "call_name": get_config().get("call_name", ""), "update_url_set": bool(get_config().get("update_url")), "voice_edge": bool(shutil.which("edge-tts") or shutil.which("edge-tts.exe")), "key_set": bool(get_config().get("gemini_api_key")), "foundation": foundation_status(), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": get_config().get("reply_style", "স্বাভাবিক"), "quiet_start": get_config().get("quiet_start", ""), "quiet_end": get_config().get("quiet_end", ""), "reply_language": get_config().get("reply_language", "বাংলা"), "wake_word": bool(get_config().get("wake_word", False)), "echo_guard": bool(get_config().get("echo_guard", True)), "dim_start": get_config().get("dim_start", ""), "dim_end": get_config().get("dim_end", ""), "dim_level": get_config().get("dim_level", 0.6), "gemini_model": get_config().get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": get_config().get("gemini_model_mode", "auto"), "guest_mode": bool(get_config().get("guest_mode")), "orb_style": get_config().get("orb_style", "blue"), "en_practice": bool(get_config().get("en_practice")), "brain": "smart" if bool(get_config().get("gemini_api_key")) else "offline", "teacher_active": _teacher_public_state()[0], "teacher_label": _teacher_public_state()[1], "youtube_key_set": bool(get_config().get("youtube_api_key")), "morning_study": bool(get_config().get("morning_study", True)), "voice_guardian": bool(get_config().get("voice_guardian", False)), "mic_diagnostic": v2_mic_diagnostic(), "telegram_configured": bool(get_config().get("telegram_bot_token") and get_config().get("telegram_chat_id")), "telegram_enabled": bool(get_config().get("telegram_enabled", False)), "rag_folders": v21_rag_folders(), "scheduled": v21_scheduled_list(), "brain_set": (DATA / "brain.md").exists()})
+                               "knowledge": _heavy.get("knowledge", 0),
+                               "auto_upgrade": bool(_cfg.get("auto_self_upgrade", True)),
+                               "voice_engine": tts_engine_status(), "voice_rate": _clamp_voice_rate(_cfg.get("voice_rate", 1.0)),
+                               "tts_preset": _cfg.get("tts_preset", "মিষ্টি"), "tts_voice": _cfg.get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": _cfg.get("browser_voice", ""), "tts_engine": _cfg.get("tts_engine", "edge"), "gemini_voice": _cfg.get("gemini_voice", "Aoede"), "call_name": _cfg.get("call_name", ""), "update_url_set": bool(_cfg.get("update_url")), "voice_edge": _heavy.get("voice_edge", False), "key_set": bool(_cfg.get("gemini_api_key")), "foundation": _heavy.get("foundation", {}), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": _cfg.get("reply_style", "স্বাভাবিক"), "quiet_start": _cfg.get("quiet_start", ""), "quiet_end": _cfg.get("quiet_end", ""), "reply_language": _cfg.get("reply_language", "বাংলা"), "wake_word": bool(_cfg.get("wake_word", False)), "echo_guard": bool(_cfg.get("echo_guard", True)), "dim_start": _cfg.get("dim_start", ""), "dim_end": _cfg.get("dim_end", ""), "dim_level": _cfg.get("dim_level", 0.6), "gemini_model": _cfg.get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": _cfg.get("gemini_model_mode", "auto"), "guest_mode": bool(_cfg.get("guest_mode")), "orb_style": _cfg.get("orb_style", "blue"), "en_practice": bool(_cfg.get("en_practice")), "brain": "smart" if bool(_cfg.get("gemini_api_key")) else "offline", "teacher_active": _teacher_public_state()[0], "teacher_label": _teacher_public_state()[1], "youtube_key_set": bool(_cfg.get("youtube_api_key")), "morning_study": bool(_cfg.get("morning_study", True)), "voice_guardian": bool(_cfg.get("voice_guardian", False)), "mic_diagnostic": _heavy.get("mic_diagnostic", {}), "telegram_configured": bool(_cfg.get("telegram_bot_token") and _cfg.get("telegram_chat_id")), "telegram_enabled": bool(_cfg.get("telegram_enabled", False)), "rag_folders": _heavy.get("rag_folders", []), "scheduled": _heavy.get("scheduled", []), "brain_set": (DATA / "brain.md").exists()})
         if self.path == "/api/memory":
             if not self._pin_ok():
                 return self._json({"error": "pin"}, 403)
@@ -27099,7 +28130,22 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26"):
+        if urllib.parse.urlparse(self.path).path == "/api/whatsapp/webhook":
+            try:
+                _n = int(self.headers.get("Content-Length", 0))
+                _raw = self.rfile.read(_n) if _n > 0 else b""
+            except Exception:
+                _raw = b""
+            if not v27_wa_signature_ok(
+                    _raw, self.headers.get("X-Hub-Signature-256", "")):
+                return self._json({"ok": False,
+                                   "error": "signature মেলেনি"}, 403)
+            try:
+                _payload = json.loads(_raw.decode("utf-8") or "{}")
+            except Exception:
+                _payload = {}
+            return self._json(v27_wa_receive(_payload))
+        if self.path not in ("/api/chat", "/api/settings", "/api/testkey", "/api/tts", "/api/tts_test", "/api/agents", "/api/exam", "/api/notes", "/api/tasks", "/api/rules", "/api/whiteboard", "/api/convos", "/api/memory", "/api/feedback", "/api/pins", "/api/backup", "/api/dailyq", "/api/reminders", "/api/bazaar", "/api/wins", "/api/stt", "/api/v2", "/api/v25", "/api/v26", "/api/v27", "/api/whatsapp/webhook"):
             return self._json({"error": "not found"}, 404)
         if not self._pin_ok():
             return self._json({"error": "pin"}, 403)
@@ -27169,6 +28215,9 @@ class Handler(BaseHTTPRequestHandler):
                                       data.get("data") or {}))
         if self.path == "/api/v26":
             return self._json(v26_api(data.get("action"),
+                                      data.get("data") or {}))
+        if self.path == "/api/v27":
+            return self._json(v27_api(data.get("action"),
                                       data.get("data") or {}))
         if self.path == "/api/stt":
             return self._json(stt_transcribe(data.get("audio"),
@@ -27409,6 +28458,14 @@ class Handler(BaseHTTPRequestHandler):
         _msg = data.get("message", "") or ""
         _regen = bool(data.get("regenerate"))
         _image_raw = data.get("image")
+        _attach = v27_save_attachments(data.get("attachments"))
+        if _attach.get("error"):
+            return self._json({"ok": False, "error": _attach["error"],
+                               "reply": _attach["error"]})
+        if _attach.get("image") and not _image_raw:
+            _image_raw = _attach["image"]
+        _attach_names = _attach.get("names") or []
+        _attach_text = _attach.get("text") or ""
         _extra = {}
         if _regen:
             _store = convos_load()
@@ -27463,8 +28520,12 @@ class Handler(BaseHTTPRequestHandler):
                       "title": _act3.get("title", "")}
         elif _image_raw:
             _img = _parse_image_data_url(_image_raw)
-            _prompt = str(_msg).strip() or "এই ছবিটা দেখে সহজ বাংলায় বুঝিয়ে বলো।"
-            _saved = "[ছবি] " + str(_msg)
+            _prompt = (str(_msg).strip()
+                       or "এই ছবিটা দেখে সহজ বাংলায় বুঝিয়ে বলো।") \
+                + _attach_text
+            _saved = "[ছবি] " + str(_msg) + (
+                ("\n📎 " + ", ".join(_attach_names))
+                if _attach_names else "")
             if not (get_config().get("gemini_api_key") or "").strip():
                 reply = ("ছবিটা বুঝতে হলে আগে সেটিংসে ফ্রি Gemini key বসাতে হবে। "
                          "key বসালেই ছবি দেখে উত্তর দিতে পারব।")
@@ -27482,9 +28543,16 @@ class Handler(BaseHTTPRequestHandler):
             _act = convo_append(_saved, reply)
             _extra = {"convo_id": _act.get("id"), "title": _act.get("title", "")}
         else:
-            reply = apply_call_name(care_suffix(handle_message(_msg)))
-            convo_remember(_msg, reply)
-            _act = convo_append(_msg, reply)
+            _prompt = str(_msg) + _attach_text
+            if _attach_names and not str(_msg).strip():
+                _prompt = ("সংযুক্ত ফাইলটা দেখে সহজ বাংলায় বুঝিয়ে বলো: "
+                           + ", ".join(_attach_names) + _attach_text)
+            reply = apply_call_name(care_suffix(handle_message(_prompt)))
+            _saved_msg = str(_msg) + (
+                ("\n📎 " + ", ".join(_attach_names))
+                if _attach_names else "")
+            convo_remember(_saved_msg, reply)
+            _act = convo_append(_saved_msg, reply)
             _extra = {"convo_id": _act.get("id"), "title": _act.get("title", "")}
         _chat_ms = int((time.perf_counter() - _chat_t0) * 1000)
         try:
@@ -27521,7 +28589,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 
 
 def main():
@@ -27586,6 +28654,8 @@ def main():
         log_change("আপগ্রেড: v1.9.4 — ফিক্স: (১) Windows app (WebView2) উইন্ডোতে mic/live voice চলত না (Web Speech API নেই) — MediaRecorder + /api/stt (Gemini) fallback, mic status + টেস্ট বোতাম; (২) পুরোনো শিক্ষক-সেশন সব বার্তাকে যাচাই-উত্তর ধরে আটকাত — প্রশ্ন/কমান্ড escape, ৩০-মিনিট idle expiry, 'পড়া চলছে' chip + থামানোর বোতাম")
         register_capability("v200-consolidated", "v2.0: ১৭ NEW (persona, voice-shape, shortcut, নিয়ম-ইতিহাস/rollback, ডায়েরি, সকালের পড়া+৫MCQ, টাইপিং গতি, দোয়া মাসুরা, সার্কুলার-যোগ্যতা, নামাজ-রুটিন, দিনের হিসাব, কমেন্ট খসড়া, SEO, বহুভাষা প্যাক, আয়-খরচ+মাসিক রিপোর্ট, ভিডিও প্যাক, ডুপ্লিকেট ধরা) + MAYA (Downloads/Desktop গুছানো অনুমতি-gate, আস্তে/জোরে বলো, brightness, গলা বেছে নেওয়া, Voice Guardian হালকা default OFF) + মাইক diagnostic")
         log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
+        register_capability("v270-whatsapp-panels", "v2.7: Channels-এ WhatsApp add (official Business Cloud API: token/phone-number-id Settings ক্ষেত্র, Meta যাচাই, webhook verify+signature, আসা বার্তা inbox/ডায়েরি/task-এ, উত্তর খসড়া Approvals gate-এ, click-to-chat/WhatsApp Web; personal unofficial automation নেই — ban ঝুঁকি স্পষ্ট, বসানো না হলে সৎ অবস্থা) + বাম section/Main chat কলাম/ডান tray hide-show toggle (বোতাম + Alt+1/2/3, অবস্থা persist, ছোট window-তে overlay)")
+        log_change("আপগ্রেড: v2.7.0 — WhatsApp channel (official পথ, খসড়া-অনুমতি) + প্যানেল hide/show")
         register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
         log_change("আপগ্রেড: v2.6.0 — সাব-এজেন্ট টিম + skills + দ্রুত খোলা")
         register_capability("v250-fresh", "v2.5: পুরো fresh Muse-ধাঁচের সাজ (Chat/Search/Feed/Ideas/Goals/Library/Spaces + Side chats + ডান প্যানেল Tasks/Activities/Approvals/Identity), থ্রি-পিস পরা animated character + নিজের ছবিতে talking মুখ, live call mic/STT/TTS/barge-in ঠিক, সখী নরম গলা preset, mic diagnostic")
@@ -27614,7 +28684,7 @@ def main():
     # তাই জানালা খুলতে দেরি হতো।
     def _deferred_boot():
         time.sleep(2)
-        for _fn in (v26_migrate, v21_telegram_start,
+        for _fn in (v26_migrate, v27_status_heavy, v21_telegram_start,
                     v21_scheduler_start):
             try:
                 _fn()
