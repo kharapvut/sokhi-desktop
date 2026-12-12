@@ -36,6 +36,7 @@ Python-মতো ডাক (mux): sokhi.py ভেতর থেকে মাঝ�
 """
 import base64
 import ctypes
+import faulthandler
 import hashlib
 import json
 import os
@@ -55,6 +56,7 @@ from pathlib import Path
 # ঠিকই ঢুকবে; দরকার হলে sokhi.py নিজে খুঁজে নেয়।
 edge_tts = None
 
+_BOOT_T0 = time.time()
 PORT = 8765
 URL = f"http://127.0.0.1:{PORT}"  # v2.5: secure context + mic origin
 APP_NAME = "Sokhi"
@@ -86,6 +88,24 @@ VERSION_FILE = DATA_DIR / "version.json"
 _IS_WINDOWS = os.name == "nt" or sys.platform.startswith("win")
 
 
+_log_lock = threading.Lock()
+_log_ready = [False]
+
+
+def _log_prepare() -> None:
+    """Once: mkdir + rotate a bloated log (keep the last ~200KB)."""
+    if _log_ready[0]:
+        return
+    _log_ready[0] = True
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1024 * 1024:
+            tail = LOG_FILE.read_bytes()[-200 * 1024:]
+            LOG_FILE.write_bytes(tail)
+    except Exception:
+        pass
+
+
 def _log(msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     try:
@@ -93,11 +113,17 @@ def _log(msg: str) -> None:
     except Exception:
         pass
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with LOG_FILE.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        with _log_lock:
+            _log_prepare()
+            with LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
     except Exception:
         pass
+
+
+def _boot_log(step: str) -> None:
+    """Boot timing per step (ms since launcher start) in sokhi-app.log."""
+    _log(f"BOOT +{int((time.time() - _BOOT_T0) * 1000)}ms {step}")
 
 
 # ------------------------------------------------------- shared state
@@ -182,6 +208,193 @@ def _mux_if_needed() -> bool:
             sys.exit(e.code if isinstance(e.code, int) else 0)
         sys.exit(0)
     return False
+
+
+# ------------------------------------------------- v2.10 single instance
+# A second double-click used to open a second window on the same
+# WebView2 profile; close=tray-hide piled instances up until Windows
+# said "not responding". Now: named mutex (Windows) / lock file
+# (elsewhere); the second launch just asks the first to come forward
+# (data/show-main.flag, watched by the first) and exits.
+_mutex_handle = None
+SHOW_FLAG = DATA_DIR / "show-main.flag"
+QUIT_FLAG = DATA_DIR / ".sokhi-quit"
+
+
+def _acquire_single_instance() -> bool:
+    """True = we are the one instance. False = another is running."""
+    global _mutex_handle
+    if _IS_WINDOWS:
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            handle = kernel32.CreateMutexW(
+                None, False, "Local\\SokhiDesktopSingleInstance")
+            err = ctypes.get_last_error()
+            if handle and err != 183:  # ERROR_ALREADY_EXISTS
+                _mutex_handle = handle
+                return True
+            if handle:
+                kernel32.CloseHandle(handle)
+            return False
+        except Exception as e:
+            _log(f"single-instance mutex ব্যর্থ, lock file পথে যাচ্ছি: {e!r}")
+    # Lock-file fallback (also used on Linux tests)
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        lock = DATA_DIR / "sokhi-instance.lock"
+        if lock.exists():
+            try:
+                pid = int(lock.read_text(encoding="utf-8").strip() or 0)
+            except Exception:
+                pid = 0
+            if pid and pid != os.getpid() and _pid_alive(pid):
+                return False
+        lock.write_text(str(os.getpid()), encoding="utf-8")
+        return True
+    except Exception:
+        return True
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        if _IS_WINDOWS:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == 5
+            code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            kernel32.CloseHandle(handle)
+            return bool(ok and code.value == 259)
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def _request_show_main() -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        SHOW_FLAG.write_text(str(time.time()), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _show_flag_watcher() -> None:
+    while not _quit_event.is_set():
+        try:
+            if SHOW_FLAG.exists():
+                SHOW_FLAG.unlink()
+                _log("দ্বিতীয় চালু ধরা পড়ল — চলমান জানালাটাই সামনে আনছি।")
+                show_main()
+        except Exception:
+            pass
+        _quit_event.wait(1.0)
+
+
+def _light_watchdog_main(pid: int, port: int) -> int:
+    """Tiny watchdog inside the launcher exe (no sokhi.py compile).
+    Restarts Sokhi.exe if the main process dies unexpectedly;
+    respects the quit flag, tray-quit log line and 3/hour limit."""
+    _log(f"light watchdog পাহারা শুরু: pid={pid} port={port}")
+    try:
+        log_size0 = LOG_FILE.stat().st_size if LOG_FILE.exists() else 0
+    except Exception:
+        log_size0 = 0
+    ledger = DATA_DIR / "v28_restarts.json"
+    while True:
+        if QUIT_FLAG.exists():
+            _log("light watchdog: quit flag — পুনরায় চালু নয়, শেষ।")
+            return 0
+        if _pid_alive(pid):
+            time.sleep(5)
+            continue
+        if QUIT_FLAG.exists():
+            return 0
+        try:  # tray quit leaves this line in the log
+            if LOG_FILE.exists():
+                with LOG_FILE.open("rb") as fh:
+                    fh.seek(log_size0)
+                    if "সম্পূর্ণ বন্ধ করা হচ্ছে".encode("utf-8") in fh.read(262144):
+                        _log("light watchdog: tray থেকে বন্ধ — শেষ।")
+                        return 0
+        except Exception:
+            pass
+        if server_up(1.0):
+            _log("light watchdog: আরেকটা Sokhi সাড়া দিচ্ছে — শেষ।")
+            return 0
+        try:
+            stamps = []
+            if ledger.exists():
+                raw = json.loads(ledger.read_text(encoding="utf-8"))
+                stamps = [float(x) for x in (raw.get("restarts") or [])
+                          if time.time() - float(x) < 3600]
+            if len(stamps) >= 3:
+                _log("light watchdog: ঘণ্টায় ৩ বার সীমা শেষ — হাতে চালাও।")
+                return 0
+            stamps.append(time.time())
+            ledger.write_text(json.dumps({"restarts": stamps}),
+                              encoding="utf-8")
+        except Exception:
+            pass
+        try:
+            kwargs = {"cwd": str(APP_DIR),
+                      "stdout": subprocess.DEVNULL,
+                      "stderr": subprocess.DEVNULL,
+                      "stdin": subprocess.DEVNULL}
+            if _IS_WINDOWS:
+                kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen([sys.executable], **kwargs)
+            _log(f"light watchdog: Sokhi পুনরায় চালু (pid={proc.pid})")
+            pid = proc.pid
+            log_size0 = LOG_FILE.stat().st_size if LOG_FILE.exists() else 0
+        except Exception as e:
+            _log(f"light watchdog: পুনরায় চালু ব্যর্থ {e!r}")
+            return 1
+        time.sleep(10)
+
+
+# UI heartbeat: if the main thread stalls >5s, dump all stacks to log
+_heartbeat = {"ts": time.time(), "dumped": False, "armed": False}
+
+
+def _heartbeat_pump() -> None:
+    _heartbeat["ts"] = time.time()
+    _heartbeat["dumped"] = False
+
+
+def _ui_ping_loop(window) -> None:
+    """evaluate_js round-trip = UI thread alive. If the UI hangs this
+    thread blocks inside evaluate_js and the heartbeat goes stale."""
+    _heartbeat["armed"] = True
+    _heartbeat_pump()
+    while not _quit_event.is_set():
+        try:
+            window.evaluate_js("1")
+        except Exception:
+            return
+        _heartbeat_pump()
+        _quit_event.wait(2.0)
+
+
+def _heartbeat_watcher() -> None:
+    while not _quit_event.is_set():
+        time.sleep(2.0)
+        if not _heartbeat["armed"]:
+            continue
+        stall = time.time() - _heartbeat["ts"]
+        if stall > 5 and not _heartbeat["dumped"]:
+            _heartbeat["dumped"] = True
+            _log(f"HEARTBEAT: UI {stall:.0f}s আটকে আছে — stack dump নিচে "
+                 "(এই log-টা Sokhi-কে পাঠাও)")
+            try:
+                _log_prepare()
+                with LOG_FILE.open("a", encoding="utf-8") as fh:
+                    faulthandler.dump_traceback(file=fh, all_threads=True)
+            except Exception as e:
+                _log(f"stack dump ব্যর্থ: {e!r}")
 
 
 # ------------------------------------------------------- settings / state
@@ -445,9 +658,17 @@ def _tray_image():
 
 
 def _quit_app(icon=None, item=None) -> None:
-    """সম্পূর্ণ বন্ধ — শুধু tray মেনু থেকেই ডাকা হয়।"""
+    """সম্পূর্ণ বন্ধ — শুধু tray মেনু থেকেই ডাকা হয়। v2.10 graceful:
+    quit flag (watchdog ফিরবে না), window destroy, mutex ছাড়া; শেষ
+    ভরসা হিসেবেই শুধু os._exit (WebView2 profile lock আটকে না থাকে)।"""
     _log("tray মেনু থেকে সম্পূর্ণ বন্ধ করা হচ্ছে।")
     _quit_event.set()
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        QUIT_FLAG.write_text(time.strftime("%Y-%m-%d %H:%M:%S"),
+                             encoding="utf-8")
+    except Exception:
+        pass
     try:
         tray = icon if icon is not None else _tray_icon
         if tray is not None:
@@ -460,7 +681,15 @@ def _quit_app(icon=None, item=None) -> None:
                 win.destroy()
         except Exception:
             pass
-    os._exit(0)
+    try:
+        lock = DATA_DIR / "sokhi-instance.lock"
+        if lock.exists() and lock.read_text(
+                encoding="utf-8").strip() == str(os.getpid()):
+            lock.unlink()
+    except Exception:
+        pass
+    # Give WebView2 a moment to release the profile, then exit.
+    threading.Timer(1.5, lambda: os._exit(0)).start()
 
 
 def _start_tray() -> None:
@@ -532,6 +761,7 @@ def _start_tray() -> None:
 # ------------------------------------------------------- window helpers
 def show_main() -> None:
     """Main window সামনে আনা (tray মেনু / mini ক্লিক / hotkey থেকে)।"""
+    _heartbeat_pump()
     try:
         win = _main_window
         if win is not None:
@@ -869,6 +1099,8 @@ def _read_clipboard_text_windows():
             size = int(kernel32.GlobalSize(handle))
         except Exception:
             size = 0
+        if size > 400000:  # >200K UTF-16 chars: skip, do not copy
+            return None
         if size and size >= 2:
             raw = ctypes.string_at(ptr, size)
             text = raw.decode("utf-16le", errors="ignore")
@@ -898,13 +1130,13 @@ def _clipboard_loop() -> None:
         _log("clipboard-নজর শুধু Windows-এ — এই সিস্টেমে skip।")
         return
     while not _quit_event.is_set():
-        if _quit_event.wait(1.5):
+        if _quit_event.wait(4.0):
             break
         try:
             if not _setting("clipboard_on"):
                 continue
             text = _read_clipboard_text_windows()
-            if not text:
+            if not text or len(text) > 200000:
                 continue
             if len(text) < 40 or " " not in text:
                 continue
@@ -949,7 +1181,7 @@ def _update_check_once() -> None:
     """চালুর ~৫ সেকেন্ড পর একবার manifest যাচাই — নতুন version থাকলে
     শুধু toast; নিজে কখনো কিছু download/install করে না।"""
     try:
-        if _quit_event.wait(5.0):
+        if _quit_event.wait(0.5):
             return
         update_url = ""
         try:
@@ -1081,48 +1313,37 @@ def _do_explain(path_str: str) -> None:
 
 # ------------------------------------------------- background services
 def _start_background_services() -> None:
-    """সব নতুন পেছনের সেবা — একেকটা আলাদাভাবে, একটা ভাঙলে বাকিগুলো চলে।"""
-    starters = []
-    try:
-        starters.append(
-            ("toast watcher",
-             lambda: threading.Thread(target=_toast_watcher_loop,
-                                      name="sokhi-toast",
-                                      daemon=True).start()))
-    except Exception:
-        pass
-    starters.append(("tray", _start_tray))
-    starters.append(
-        ("hotkey",
-         lambda: threading.Thread(target=_hotkey_loop,
-                                  name="sokhi-hotkey",
-                                  daemon=True).start()))
-    starters.append(
-        ("PC health",
-         lambda: threading.Thread(target=_health_loop,
-                                  name="sokhi-health",
-                                  daemon=True).start()))
-    starters.append(
-        ("eye break",
-         lambda: threading.Thread(target=_eye_break_loop,
-                                  name="sokhi-eye",
-                                  daemon=True).start()))
-    starters.append(
-        ("clipboard",
-         lambda: threading.Thread(target=_clipboard_loop,
-                                  name="sokhi-clipboard",
-                                  daemon=True).start()))
-    starters.append(
-        ("update check",
-         lambda: threading.Thread(target=_update_check_once,
-                                  name="sokhi-update",
-                                  daemon=True).start()))
-    for name, starter in starters:
-        try:
-            starter()
-        except Exception as e:
-            _log(f"background সেবা চালু ব্যর্থ ({name}) — বাকিগুলো "
-                 f"চলবে: {e!r}")
+    """v2.10 boot stagger: tray+hotkey+toast first, the rest spread
+    over 15/30/60s so boot never piles everything into one second."""
+    def _thread(name, fn):
+        return lambda: threading.Thread(target=fn, name=name,
+                                        daemon=True).start()
+    plan = [
+        (0, "toast watcher", _thread("sokhi-toast", _toast_watcher_loop)),
+        (0, "tray", _start_tray),
+        (0, "hotkey", _thread("sokhi-hotkey", _hotkey_loop)),
+        (0, "show-flag", _thread("sokhi-showflag", _show_flag_watcher)),
+        (0, "heartbeat", _thread("sokhi-heartbeat", _heartbeat_watcher)),
+        (15, "clipboard", _thread("sokhi-clipboard", _clipboard_loop)),
+        (30, "update check", _thread("sokhi-update", _update_check_once)),
+        (60, "PC health", _thread("sokhi-health", _health_loop)),
+        (60, "eye break", _thread("sokhi-eye", _eye_break_loop)),
+    ]
+
+    def _run_plan():
+        t0 = time.time()
+        for at, name, starter in plan:
+            wait = at - (time.time() - t0)
+            if wait > 0 and _quit_event.wait(wait):
+                return
+            try:
+                starter()
+                _boot_log(f"background service: {name}")
+            except Exception as e:
+                _log(f"background সেবা চালু ব্যর্থ ({name}) — বাকিগুলো "
+                     f"চলবে: {e!r}")
+    threading.Thread(target=_run_plan, name="sokhi-bg-plan",
+                     daemon=True).start()
 
 
 # ----------------------------------------------------------------- server
@@ -1236,7 +1457,13 @@ except Exception:
 <p>তোমার নিজের AI সঙ্গী — সম্পূর্ণ ফ্রি, তোমার PC-তেই</p></body></html>"""
 
 
+_splash_last = [""]
+
+
 def _splash_step(window, text: str) -> None:
+    if text == _splash_last[0]:
+        return
+    _splash_last[0] = text
     try:
         window.evaluate_js(
             "var e=document.getElementById('step');"
@@ -1258,7 +1485,7 @@ def _load_when_ready(window) -> None:
         if _el >= 3:
             _splash_step(window,
                          f"সার্ভার জাগছে… ({_el} সেকেন্ড) একটু অপেক্ষা করো বাবু")
-        time.sleep(0.25)
+        time.sleep(1.0)
     _splash_step(window, "পেজ খুলছি…")
     try:
         window.load_url(URL)
@@ -1375,6 +1602,7 @@ def _open_pywebview() -> bool:
     except Exception:
         return False
     _webview_mod = webview
+    _set_autoplay_arg()  # v2.10: env BEFORE any window is created
     try:
         window = webview.create_window(
             APP_NAME, html=SPLASH_HTML, js_api=_api, width=1280,
@@ -1389,23 +1617,38 @@ def _open_pywebview() -> bool:
             window.events.minimized += _on_main_minimized
         except Exception as e:
             _log(f"minimized event বাঁধা গেল না: {e!r}")
-        # ভাসমান ছোট্ট Sokhi (mini_on হলে)
-        try:
-            if _setting("mini_on"):
-                _create_mini_window()
-        except Exception as e:
-            _log(f"mini window বানানো গেল না — main চলবে: {e!r}")
         threading.Thread(target=_load_when_ready, args=(window,),
                          daemon=True).start()
-        _set_autoplay_arg()
         threading.Thread(target=_mic_permission_watcher, args=(window,),
                          daemon=True).start()
+
+        def _after_start():
+            # mini window only after the GUI loop is running (creating
+            # it before start() was a cross-thread UI call)
+            _heartbeat_pump()
+            threading.Thread(target=_ui_ping_loop, args=(window,),
+                             name="sokhi-ui-ping", daemon=True).start()
+            try:
+                if _setting("mini_on"):
+                    _create_mini_window()
+            except Exception as e:
+                _log(f"mini window বানানো গেল না — main চলবে: {e!r}")
+            _boot_log("gui loop running, mini window ready")
         try:
-            # private_mode=False + নির্দিষ্ট storage: mic grant persist হবে
-            webview.start(private_mode=False,
+            # v2.10: force EdgeChromium (no silent MSHTML fallback),
+            # private_mode=False + storage: mic grant persists.
+            webview.start(_after_start, gui="edgechromium",
+                          private_mode=False,
                           storage_path=_webview2_storage())
+            _log("renderer: edgechromium (WebView2)")
         except TypeError:
-            webview.start()  # পুরোনো pywebview হলে আগের মতোই
+            try:
+                webview.start(_after_start, private_mode=False,
+                              storage_path=_webview2_storage())
+                _log("renderer: pywebview default (edgechromium arg "
+                     "সমর্থিত নয় এই সংস্করণে)")
+            except TypeError:
+                webview.start()
         # উইন্ডো (লুকানো হলেও) চলা পর্যন্ত এখানেই থাকে
         return True
     except Exception as e:
@@ -1485,6 +1728,13 @@ def open_window(server_thread: threading.Thread | None,
 # ------------------------------------------------------------------- main
 def main() -> int:
     _stdio_to_log()
+    _boot_log("launcher start")
+    if not _acquire_single_instance():
+        _log("Sokhi আগেই চলছে — দ্বিতীয় জানালা নয়, চলমানটাই সামনে "
+             "আনছি।")
+        _request_show_main()
+        return 0
+    _boot_log("single-instance acquired")
     # --explain <path>: mux-এর বাইরে, main-এর একদম শুরুতে ধরা হয়;
     # আসল কাজটা সার্ভার ওঠার পর (_do_explain)।
     explain_path = _parse_explain_arg()
@@ -1526,7 +1776,7 @@ def main() -> int:
                          name="sokhi-boot-watch").start()
 
     def _bg_services():
-        time.sleep(1.5)  # জানালা আগে দেখা যাক
+        time.sleep(0.5)  # জানালা আগে; ভেতরের plan নিজেই stagger করে
         try:
             _start_background_services()
         except Exception as e:
@@ -1543,6 +1793,7 @@ def main() -> int:
         except Exception as e:
             _log(f"--explain সামলাতে ভুল: {e!r}")
 
+    _boot_log("opening window")
     ok = open_window(server_thread, we_started)
     if not ok:
         _log("কোনো উইন্ডোই খোলা গেল না — সার্ভার চালু রেখে অপেক্ষা করছি; "
@@ -1555,6 +1806,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 4 and sys.argv[1] == "--sokhi-watchdog":
+        _stdio_to_log()
+        sys.exit(_light_watchdog_main(int(sys.argv[2]),
+                                      int(sys.argv[3])))
     if _mux_if_needed():
         sys.exit(0)  # mux ভেতরেই exit করেছে; এখানে পৌঁছানোর কথা নয়
     code = 0
