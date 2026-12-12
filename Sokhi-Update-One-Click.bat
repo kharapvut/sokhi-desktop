@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Sokhi Update - one click (v2.12 safe update)
+title Sokhi Update - one click (latest version)
 cd /d "%~dp0"
 echo ================================================
 echo   Sokhi Desktop - one click update to LATEST
