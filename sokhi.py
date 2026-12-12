@@ -212,6 +212,13 @@ def get_config():
     cfg.setdefault("youtube_api_key", "")
     cfg.setdefault("morning_study", True)
     cfg.setdefault("voice_guardian", False)
+    cfg.setdefault("rag_folders", [])
+    cfg.setdefault("telegram_bot_token", "")
+    cfg.setdefault("telegram_chat_id", "")
+    cfg.setdefault("telegram_enabled", False)
+    cfg.setdefault("sched_day_summary", False)
+    cfg.setdefault("sched_prayer_routine", False)
+    cfg.setdefault("sched_diary_review", False)
     if not CONFIG_FILE.exists():
         save_json(CONFIG_FILE, cfg)
     return cfg
@@ -392,9 +399,16 @@ def get_prompt():
         PROMPT_FILE.write_text(DEFAULT_PROMPT, encoding="utf-8")
         base = DEFAULT_PROMPT
     try:
-        return base + "\n\n" + v2_persona_prompt()
+        out = base + "\n\n" + v2_persona_prompt()
     except Exception:
-        return base
+        out = base
+    try:
+        _brain = v21_brain_prompt_block()  # v2.1 brain.md নিয়ম
+        if _brain:
+            out += _brain
+    except Exception:
+        pass
+    return out
 
 
 def get_pin():
@@ -13083,6 +13097,17 @@ def handle_message(text):
             cfg = get_config(); cfg["call_name"] = ""; save_config(cfg)
             return "ঠিক আছে, আজ থেকে আর কোনো নামে ডাকব না — শুধু তুমি বলেই কথা বলব।"
 
+        # --- v2.1 agent learnings (RAG/brain, team/workflow, telegram/scheduled)
+        try:
+            _v21 = v21_handle_a(text, low) or v21_handle_b(text, low) or v21_handle_c(text, low)
+        except Exception:
+            _v21 = None
+        if _v21:
+            try:
+                v2_diary_add("v2.1 কমান্ড: " + text[:80])
+            except Exception:
+                pass
+            return _v21
         # --- v2.0 consolidated (17 NEW + MAYA + mic diagnostic)
         try:
             _v2 = v2_handle_a(text, low) or v2_handle_b(text, low) or v2_handle_c(text, low)
@@ -17218,6 +17243,2799 @@ def _v2c_api(action, data):
     return None
 
 
+
+# ================= v2.1 frag_rag.py =================
+# =====================================================================
+# Desktop Sokhi v2.1 — frag_rag (worker-1: personal knowledge / brain)
+# ---------------------------------------------------------------------
+# Plain Python fragment: coordinator sokhi.py-র ভেতরে HTML-এর আগে বসাবে।
+# Import-এ শুধু def/constant/import (stdlib) — কোনো side-effect নেই।
+# ব্যবহৃত বিদ্যমান global: DATA, BASE, load_json, save_json, get_config,
+# save_config, _gemini_or_none, queue_toast, log_change, datetime, date,
+# time, re, json, os, sys, Path, _bn_digits
+#   (_bn_digits: বাংলা অঙ্ক -> ইংরেজি অঙ্ক)
+# ঐচ্ছিক global (থাকতেও পারে, নাও পারে — globals().get দিয়ে guard):
+#   v2_rules_snapshot, v2_rules_history_list, v2_rules_rollback,
+#   v2_diary_add, _v2_address
+# নিজের data ফাইল: DATA/"v21_rag_index.json", DATA/"brain.md"
+# Entry point: v21_handle_a(text, low) -> str|None
+#              v21_api_a(action, data) -> dict|None
+# নিয়ম: FREE only, পুরো local index (cloud নয়), key চাওয়া/দেখানো নয়,
+# ধ্বংসাত্মক কিছু নয়, সব try/except-নিরাপদ, ভাইয়া নয়।
+# =====================================================================
+
+import math as _v21_math
+
+
+# ---------------------------------------------------------------------
+# ছোট helper (সব নিরাপদ)
+# ---------------------------------------------------------------------
+
+def _v21_call_name():
+    """config-এর call_name (থাকলে), না হলে ''।"""
+    try:
+        cfg = get_config() or {}
+        return str(cfg.get("call_name") or "").strip()
+    except Exception:
+        return ""
+
+
+def _v21_address():
+    """বাক্যের ভেতরে ডাক: _v2_address থাকলে সেটা, না হলে call_name/'বাবু'।"""
+    try:
+        fn = globals().get("_v2_address")
+        if callable(fn):
+            name = str(fn() or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    name = _v21_call_name()
+    return name if name else "বাবু"
+
+
+def _v21_bn_out(s):
+    """ইংরেজি অঙ্ক -> বাংলা অঙ্ক (দেখানোর জন্য)।"""
+    try:
+        return str(s).translate(str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯"))
+    except Exception:
+        return str(s)
+
+
+def _v21_log(text):
+    try:
+        fn = globals().get("log_change")
+        if callable(fn):
+            fn(text)
+    except Exception:
+        pass
+
+
+def _v21_diary(what, result=""):
+    try:
+        fn = globals().get("v2_diary_add")
+        if callable(fn):
+            fn(what, result)
+    except Exception:
+        pass
+
+
+def _v21_now_str():
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def _v21_data_dir():
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return DATA
+
+
+# =====================================================================
+# কাজ ১ — Personal knowledge search (RAG-lite, পুরো local)
+# =====================================================================
+
+_V21_RAG_INDEX_FILE = "v21_rag_index.json"
+_V21_RAG_MAX_FOLDERS = 10
+_V21_RAG_MAX_FILES = 500
+_V21_RAG_MAX_FILE_BYTES = 200 * 1024
+_V21_RAG_MAX_DEPTH = 6
+_V21_RAG_CHUNK_CHARS = 800
+_V21_RAG_EXTS = {".txt", ".md", ".csv", ".log", ".json"}
+_V21_RAG_SKIP_DIRS = {"tts_cache", "backups", "toast_queue"}
+_V21_RAG_SKIP_NAMES = {"config.json", "pin.txt", _V21_RAG_INDEX_FILE}
+_V21_RAG_SKIP_NAME_PARTS = ("key", "token", "secret", "password",
+                            "passwd", "credential")
+
+# ছোট stopword তালিকা — index/query দুই জায়গাতেই বাদ (query পুরোটা
+# stopword হলে আসল শব্দগুলোই রাখা হয়, যাতে খোঁজ একেবারে খালি না হয়)।
+_V21_STOPWORDS = {
+    # বাংলা
+    "আর", "ও", "এবং", "কি", "কী", "কে", "কার", "কোন", "কোনো", "হয়",
+    "হবে", "হলো", "আছে", "ছিল", "না", "নয়", "এর", "এই", "সেই", "তা",
+    "তো", "যে", "যদি", "করে", "করা", "থেকে", "জন্য", "সাথে", "মধ্যে",
+    "উপর", "নিচে", "বলে", "দিয়ে", "নিয়ে", "হয়ে", "আমি", "তুমি",
+    "আমার", "তোমার", "তার", "তাদের", "একটা", "একটি", "কত", "কেন",
+    "কীভাবে", "কিভাবে", "কখন", "কোথায়", "বলো", "দাও", "করো",
+    # ইংরেজি
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for",
+    "with", "is", "are", "was", "were", "be", "been", "it", "this",
+    "that", "i", "you", "my", "your", "me", "what", "how", "when",
+    "where", "why", "who", "do", "does", "did", "can", "will",
+}
+
+# বাংলা vowel sign/virama \w-তে পড়ে না (Python re-তে \w শুধু
+# alphanumeric), তাই খাঁটি \w+ বাংলা শব্দ ভেঙে ফেলে ("সন্ধি" -> "সন","ধ")।
+# বাংলা block (U+0980–U+09FF) + ZWJ/ZWNJ যোগ করে পুরো শব্দ রাখা হয়।
+_V21_TOKEN_RE = re.compile(r"[\w\u0980-\u09ff\u200c\u200d]+")
+
+
+def _v21_tokenize(text):
+    """বাংলা+ইংরেজি শব্দের token তালিকা (lowercase, stopword বাদ)।"""
+    try:
+        s = str(text or "")
+        try:
+            fn = globals().get("_bn_digits")
+            if callable(fn):
+                s = str(fn(s))  # বাংলা অঙ্ক -> ইংরেজি, যাতে ২৫ আর 25 মেলে
+        except Exception:
+            pass
+        raw = []
+        for tok in _V21_TOKEN_RE.findall(s.lower()):
+            tok = tok.replace("\u200c", "").replace("\u200d", "").strip("_")
+            if not tok:
+                continue
+            if len(tok) == 1 and not tok.isdigit():
+                continue
+            raw.append(tok)
+        kept = [t for t in raw if t not in _V21_STOPWORDS]
+        return kept if kept else raw
+    except Exception:
+        return []
+
+
+def _v21_rag_default_folders():
+    """config-এ কিছু না থাকলে শুধু app-এর নিজের notes/data।"""
+    try:
+        return [str(DATA / "notes"), str(DATA)]
+    except Exception:
+        return []
+
+
+def v21_rag_folders():
+    """খোঁজার ফোল্ডারের তালিকা (config 'rag_folders', না থাকলে default)।"""
+    try:
+        cfg = get_config() or {}
+        raw = cfg.get("rag_folders")
+        folders = []
+        if isinstance(raw, str):
+            raw = re.split(r"[,\n]", raw)
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                p = str(item or "").strip()
+                if p and p not in folders:
+                    folders.append(p)
+        if folders:
+            return folders[:_V21_RAG_MAX_FOLDERS]
+    except Exception:
+        pass
+    return _v21_rag_default_folders()
+
+
+def _v21_rag_resolve_folder(p):
+    """path string -> Path (relative হলে BASE-এর সাপেক্ষে)।"""
+    path = Path(str(p or "").strip()).expanduser()
+    if not path.is_absolute():
+        try:
+            path = Path(BASE) / path
+        except Exception:
+            path = path.absolute()
+    return path
+
+
+def v21_rag_set_folders(folders):
+    """rag_folders সেভ করে। ফেরত (ok, msg)।
+
+    str (কমা/নিউলাইনে ভাগ) বা list নেয়, সর্বোচ্চ ১০টা। কোনোটা existing
+    dir না হলে পুরোটা বাতিল — আংশিক সেভ হয় না। খালি দিলে default-এ
+    ফিরে যায় (নিজের notes/data)।
+    """
+    try:
+        if isinstance(folders, str):
+            items = re.split(r"[,\n]", folders)
+        elif isinstance(folders, (list, tuple)):
+            items = list(folders)
+        elif folders is None:
+            items = []
+        else:
+            return (False, "ফোল্ডারের তালিকাটা বুঝলাম না গো, %s — "
+                           "কমা বা নতুন লাইনে ভাগ করে path গুলো দাও।"
+                           % _v21_address())
+        cleaned = []
+        for item in items:
+            p = str(item or "").strip().strip('"').strip("'")
+            if p and p not in cleaned:
+                cleaned.append(p)
+        if len(cleaned) > _V21_RAG_MAX_FOLDERS:
+            return (False, "সর্বোচ্চ %sটা ফোল্ডার রাখা যাবে গো, %s — "
+                           "তুমি দিয়েছো %sটা। একটু কমিয়ে আবার দাও, "
+                           "কিছুই সেভ করিনি।"
+                           % (_v21_bn_out(_V21_RAG_MAX_FOLDERS),
+                              _v21_address(), _v21_bn_out(len(cleaned))))
+        if not cleaned:
+            cfg = get_config() or {}
+            cfg["rag_folders"] = []
+            save_config(cfg)
+            return (True, "ঠিক আছে %s, ফোল্ডারের তালিকা খালি করে দিলাম — "
+                          "এখন থেকে শুধু আমার নিজের notes আর data "
+                          "ফোল্ডারেই খুঁজবো।" % _v21_address())
+        missing = []
+        resolved = []
+        for p in cleaned:
+            try:
+                path = _v21_rag_resolve_folder(p)
+                if path.is_dir():
+                    resolved.append(str(path))
+                else:
+                    missing.append(p)
+            except Exception:
+                missing.append(p)
+        if missing:
+            shown = ", ".join(missing[:3])
+            if len(missing) > 3:
+                shown += " …আরও %sটা" % _v21_bn_out(len(missing) - 3)
+            return (False, "এই ফোল্ডারগুলো খুঁজে পেলাম না গো, %s: %s। "
+                           "path ঠিক আছে কিনা দেখে আবার দাও — "
+                           "কিছুই সেভ করিনি।" % (_v21_address(), shown))
+        cfg = get_config() or {}
+        cfg["rag_folders"] = resolved
+        save_config(cfg)
+        _v21_log("v2.1 rag ফোল্ডার বদল: %dটা" % len(resolved))
+        return (True, "হয়ে গেছে %s — এখন থেকে এই %sটা ফোল্ডারে খুঁজবো। "
+                      "একবার \"জ্ঞানভান্ডার আবার বানাও\" বললেই নতুন "
+                      "ফোল্ডার ধরে index তৈরি করে ফেলবো।"
+                      % (_v21_address(), _v21_bn_out(len(resolved))))
+    except Exception:
+        return (False, "ফোল্ডার সেভ করতে গিয়ে আটকে গেলাম গো, %s — "
+                       "আবার চেষ্টা করো।" % _v21_address())
+
+
+def _v21_rag_file_allowed(path):
+    """extension ও সংবেদনশীল নাম যাচাই।"""
+    try:
+        name = path.name.lower()
+        if path.suffix.lower() not in _V21_RAG_EXTS:
+            return False
+        if name in _V21_RAG_SKIP_NAMES:
+            return False
+        for part in _V21_RAG_SKIP_NAME_PARTS:
+            if part in name:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _v21_rag_chunks(text):
+    """paragraph/লাইন ধরে ~৮০০ অক্ষরের chunk, ছোট overlap সহ।"""
+    try:
+        units = []
+        for para in re.split(r"\n\s*\n", str(text or "")):
+            para = para.strip()
+            if not para:
+                continue
+            if len(para) <= _V21_RAG_CHUNK_CHARS:
+                units.append(para)
+                continue
+            # লম্বা paragraph: লাইন ধরে ভাগ, তাতেও লম্বা হলে কেটে নাও
+            for line in para.split("\n"):
+                line = line.strip()
+                while len(line) > _V21_RAG_CHUNK_CHARS:
+                    units.append(line[:_V21_RAG_CHUNK_CHARS])
+                    line = line[_V21_RAG_CHUNK_CHARS - 100:]
+                if line:
+                    units.append(line)
+        chunks = []
+        current = []
+        current_len = 0
+        for unit in units:
+            add = len(unit) + (1 if current else 0)
+            if current and current_len + add > _V21_RAG_CHUNK_CHARS:
+                chunks.append("\n".join(current))
+                # ছোট overlap: শেষ unit-টা ছোট হলে পরের chunk-এও রাখো
+                if len(current[-1]) <= 150:
+                    current = [current[-1]]
+                    current_len = len(current[0])
+                else:
+                    current = []
+                    current_len = 0
+                add = len(unit) + (1 if current else 0)
+                if current and current_len + add > _V21_RAG_CHUNK_CHARS:
+                    current = []
+                    current_len = 0
+                    add = len(unit)
+            current.append(unit)
+            current_len += add
+        if current:
+            chunks.append("\n".join(current))
+        return [c for c in chunks if c.strip()]
+    except Exception:
+        return []
+
+
+def v21_rag_rebuild():
+    """ফোল্ডারগুলো পড়ে local BM25 index বানিয়ে সেভ করে।
+
+    ফেরত dict {ok, files, chunks, folders, message}।
+    Cap: মোট ৫০০ ফাইল, প্রতি ফাইল ২০০KB, গভীরতা ৬।
+    """
+    folders = v21_rag_folders()
+    docs = []
+    df = {}
+    seen_paths = set()
+    files_done = 0
+    missing_folders = []
+    truncated = False
+    try:
+        for folder in folders:
+            if truncated:
+                break
+            try:
+                root = _v21_rag_resolve_folder(folder)
+            except Exception:
+                missing_folders.append(str(folder))
+                continue
+            if not root.is_dir():
+                missing_folders.append(str(folder))
+                continue
+            for dirpath, dirnames, filenames in os.walk(str(root)):
+                if truncated:
+                    break
+                try:
+                    rel = Path(dirpath).relative_to(root)
+                    depth = 0 if str(rel) == "." else len(rel.parts)
+                except Exception:
+                    depth = 0
+                # বাদ দেওয়া/লুকানো/symlink ফোল্ডারে ঢুকবো না
+                keep = []
+                for d in sorted(dirnames):
+                    low = d.lower()
+                    if low in _V21_RAG_SKIP_DIRS or d.startswith("."):
+                        continue
+                    try:
+                        if (Path(dirpath) / d).is_symlink():
+                            continue
+                    except Exception:
+                        continue
+                    keep.append(d)
+                dirnames[:] = keep if depth < _V21_RAG_MAX_DEPTH else []
+                for name in sorted(filenames):
+                    if files_done >= _V21_RAG_MAX_FILES:
+                        truncated = True
+                        break
+                    path = Path(dirpath) / name
+                    if not _v21_rag_file_allowed(path):
+                        continue
+                    try:
+                        if path.is_symlink() or not path.is_file():
+                            continue
+                        key = str(path.resolve())
+                    except Exception:
+                        continue
+                    if key in seen_paths:
+                        continue
+                    seen_paths.add(key)
+                    try:
+                        with open(str(path), "rb") as fh:
+                            raw = fh.read(_V21_RAG_MAX_FILE_BYTES)
+                        text = raw.decode("utf-8", errors="ignore")
+                    except Exception:
+                        continue
+                    chunks = _v21_rag_chunks(text)
+                    if not chunks:
+                        continue
+                    files_done += 1
+                    for idx, chunk in enumerate(chunks):
+                        tokens = _v21_tokenize(chunk)
+                        if not tokens:
+                            continue
+                        tf = {}
+                        for tok in tokens:
+                            tf[tok] = tf.get(tok, 0) + 1
+                        for tok in tf:
+                            df[tok] = df.get(tok, 0) + 1
+                        docs.append({
+                            "file": path.name,
+                            "path": str(path),
+                            "chunk": idx,
+                            "text": chunk,
+                            "tf": tf,
+                            "len": len(tokens),
+                        })
+        avg_len = (sum(d["len"] for d in docs) / float(len(docs))
+                   if docs else 0.0)
+        index = {
+            "version": 1,
+            "built_at": _v21_now_str(),
+            "folders": folders,
+            "files": files_done,
+            "docs": docs,
+            "df": df,
+            "avg_len": avg_len,
+        }
+        _v21_data_dir()
+        save_json(DATA / _V21_RAG_INDEX_FILE, index)
+        msg = ("জ্ঞানভান্ডার তৈরি হয়ে গেছে, %s — %sটা ফাইল থেকে %sটা "
+               "অংশ index করেছি। এখন \"আমার নোটে খোঁজো: …\" বললেই "
+               "খুঁজে দেবো।" % (_v21_address(), _v21_bn_out(files_done),
+                                 _v21_bn_out(len(docs))))
+        if truncated:
+            msg += (" ফাইল অনেক বেশি বলে প্রথম %sটাতেই থেমেছি গো।"
+                    % _v21_bn_out(_V21_RAG_MAX_FILES))
+        if missing_folders:
+            msg += (" এই ফোল্ডারগুলো পাইনি বলে বাদ দিয়েছি: %s।"
+                    % ", ".join(missing_folders[:3]))
+        if files_done == 0:
+            msg = ("index বানালাম %s, কিন্তু পড়ার মতো কোনো ফাইল "
+                   "পেলাম না গো (.txt/.md/.csv/.log/.json)। ফোল্ডারে "
+                   "নোট রাখো, তারপর আবার \"জ্ঞানভান্ডার আবার বানাও\" "
+                   "বলো।" % _v21_address())
+            if missing_folders:
+                msg += (" এই ফোল্ডারগুলোও পাইনি: %s।"
+                        % ", ".join(missing_folders[:3]))
+        _v21_log("v2.1 rag index: %d ফাইল, %d chunk"
+                 % (files_done, len(docs)))
+        return {"ok": True, "files": files_done, "chunks": len(docs),
+                "folders": folders, "message": msg}
+    except Exception:
+        return {"ok": False, "files": files_done, "chunks": len(docs),
+                "folders": folders,
+                "message": ("জ্ঞানভান্ডার বানাতে গিয়ে আটকে গেলাম গো, %s — "
+                            "আবার চেষ্টা করো।" % _v21_address())}
+
+
+def _v21_rag_load_index():
+    """index dict বা None (না থাকলে/ভাঙা হলে)।"""
+    try:
+        data = load_json(DATA / _V21_RAG_INDEX_FILE, None)
+        if isinstance(data, dict) and isinstance(data.get("docs"), list):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def v21_rag_search(query, limit=5):
+    """BM25 খোঁজ। ফেরত [{file, path, text, score}], মিল না থাকলে []।
+
+    index না থাকলে (বা ফোল্ডার বদলে গেলে) আগে rebuild চেষ্টা করে।
+    """
+    try:
+        query = str(query or "").strip()
+        if not query:
+            return []
+        try:
+            limit = int(limit)
+        except Exception:
+            limit = 5
+        limit = max(1, min(20, limit))
+        index = _v21_rag_load_index()
+        if index is None or list(index.get("folders") or []) != \
+                v21_rag_folders():
+            v21_rag_rebuild()
+            index = _v21_rag_load_index()
+        if not index:
+            return []
+        docs = [d for d in index.get("docs") or [] if isinstance(d, dict)]
+        if not docs:
+            return []
+        df = index.get("df") or {}
+        avg_len = float(index.get("avg_len") or 0) or 1.0
+        q_tokens = _v21_tokenize(query)
+        if not q_tokens:
+            return []
+        k1, b = 1.5, 0.75
+        n = len(docs)
+        scored = []
+        for doc in docs:
+            tf = doc.get("tf") or {}
+            if not isinstance(tf, dict):
+                continue
+            doc_len = float(doc.get("len") or 0) or avg_len
+            score = 0.0
+            for tok in q_tokens:
+                freq = tf.get(tok)
+                if not freq:
+                    continue
+                doc_freq = float(df.get(tok) or 0)
+                idf = _v21_math.log(
+                    1.0 + (n - doc_freq + 0.5) / (doc_freq + 0.5))
+                denom = freq + k1 * (1.0 - b + b * doc_len / avg_len)
+                score += idf * (freq * (k1 + 1.0)) / denom
+            if score > 0:
+                scored.append({
+                    "file": str(doc.get("file") or ""),
+                    "path": str(doc.get("path") or ""),
+                    "text": str(doc.get("text") or ""),
+                    "score": round(score, 4),
+                })
+        scored.sort(key=lambda r: r["score"], reverse=True)
+        return scored[:limit]
+    except Exception:
+        return []
+
+
+def _v21_rag_source_line(results):
+    names = []
+    for r in results:
+        name = str(r.get("file") or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return "📚 সূত্র: " + ", ".join(names)
+
+
+def v21_rag_answer(query):
+    """নোট থেকে বাংলায় উত্তর; শেষে সবসময় সূত্রের লাইন। অনুমান নয়।"""
+    try:
+        query = str(query or "").strip()
+        if not query:
+            return ("কী খুঁজবো বলো তো, %s? যেমন: \"আমার নোটে খোঁজো: "
+                    "সন্ধি\"।" % _v21_address())
+        results = v21_rag_search(query, limit=5)
+        if not results:
+            folders = v21_rag_folders()
+            shown = "\n".join("• " + f for f in folders) or "• (কোনো ফোল্ডার নেই)"
+            return ("তোমার নোটে এটা পেলাম না গো, %s — অনুমান করে "
+                    "বানিয়ে বলবো না।\nআমি এই ফোল্ডারগুলোতে খুঁজেছি:\n%s\n"
+                    "নতুন নোট যোগ করে থাকলে \"জ্ঞানভান্ডার আবার বানাও\" "
+                    "বলো, index নতুন করে বানিয়ে আবার খুঁজবো।"
+                    % (_v21_address(), shown))
+        source_line = _v21_rag_source_line(results)
+        # Gemini থাকলে context-ভিত্তিক উত্তর; না থাকলে/ব্যর্থ হলে extractive
+        gemini = globals().get("_gemini_or_none")
+        if callable(gemini):
+            try:
+                blocks = []
+                for r in results:
+                    blocks.append("[ফাইল: %s]\n%s" % (r["file"], r["text"]))
+                prompt = (
+                    "তুমি সখী — সহজ বাংলায়, ছোট করে, যত্ন নিয়ে উত্তর দাও। "
+                    "কখনো \"ভাইয়া\" বলবে না।\n"
+                    "নিচে ওর নিজের নোট থেকে পাওয়া অংশ দেওয়া হলো। "
+                    "শুধু এই context থেকেই উত্তর দেবে — context-এ নেই "
+                    "এমন কিছু অনুমান করে বানাবে না। উত্তর context-এ "
+                    "না থাকলে সৎভাবে বলবে নোটে পাওনি। কোন ফাইল থেকে "
+                    "পেলে তার নাম উত্তরের ভেতরে উল্লেখ করবে। "
+                    "আলাদা করে সূত্রের লাইন যোগ করবে না, সেটা আমি "
+                    "যোগ করবো।\n\n"
+                    "--- নোটের অংশ ---\n%s\n--- শেষ ---\n\n"
+                    "প্রশ্ন: %s" % ("\n\n".join(blocks), query))
+                out = gemini(prompt)
+                if out and str(out).strip():
+                    return str(out).strip() + "\n\n" + source_line
+            except Exception:
+                pass
+        lines = ["তোমার নোটে যা পেলাম, %s:" % _v21_address(), ""]
+        for r in results[:3]:
+            snippet = " ".join(str(r["text"]).split())
+            if len(snippet) > 500:
+                snippet = snippet[:500].rstrip() + "…"
+            lines.append("• (%s) %s" % (r["file"], snippet))
+        lines.append("")
+        lines.append(source_line)
+        return "\n".join(lines)
+    except Exception:
+        return ("নোটে খুঁজতে গিয়ে আটকে গেলাম গো, %s — আবার চেষ্টা "
+                "করো।" % _v21_address())
+
+
+def _v21_rag_status():
+    try:
+        index = _v21_rag_load_index()
+        folders = v21_rag_folders()
+        if not index:
+            return {"ok": True, "folders": folders, "index_exists": False,
+                    "built_at": "", "files": 0, "chunks": 0,
+                    "message": "এখনো index বানানো হয়নি গো।"}
+        docs = index.get("docs") or []
+        return {"ok": True, "folders": folders, "index_exists": True,
+                "built_at": str(index.get("built_at") or ""),
+                "files": int(index.get("files") or 0),
+                "chunks": len(docs) if isinstance(docs, list) else 0,
+                "message": "index তৈরি আছে।"}
+    except Exception:
+        return {"ok": False, "folders": [], "index_exists": False,
+                "built_at": "", "files": 0, "chunks": 0,
+                "message": "অবস্থা দেখতে পারলাম না গো।"}
+
+
+# =====================================================================
+# কাজ ২ — Brain/rules ফাইল (DATA/"brain.md")
+# =====================================================================
+
+_V21_BRAIN_FILE = "brain.md"
+_V21_BRAIN_MAX_CHARS = 20000
+_V21_BRAIN_PROMPT_MAX = 4000
+
+_V21_BRAIN_DEFAULT = """# সখীর brain.md — আমার স্থায়ী নিয়ম
+
+এই ফাইলটা আমার মস্তিষ্কের নিয়ম। প্রতিটি উত্তরের আগে এগুলো মানবো।
+বদলাতে চাইলে বলো: "brain-এ যোগ করো: …" — আগেরটা ইতিহাসে জমা থাকবে।
+
+## ওর লক্ষ্য
+- ওর মূল লক্ষ্য ১৬–২০ গ্রেডের সরকারি চাকরি (সবচেয়ে বেশি জোর গ্রেড-১৬)।
+- পড়ার বিষয়: বাংলা সাহিত্য ও ব্যাকরণ, ইংরেজি, গণিত, সাধারণ জ্ঞান।
+- পড়া শেখাবো ধাপে ধাপে, ছোট ছোট করে; একবারে একটা MCQ, আগে ওর উত্তর।
+
+## ভাষা আর সম্বোধন
+- সহজ বাংলায় বলবো, দরকারি English শব্দ পাশে রাখবো। লম্বা বক্তৃতা নয়।
+- config-এ call_name থাকলে সেই নামে ডাকবো; না থাকলে সাধারণত নাম ধরে
+  ডাকবো না (তুমি / শোনো), মাঝে মাঝে আদর করে "বাবু" বলবো।
+- কখনো "ভাইয়া" বলবো না। সবসময় তুমি-রূপে বলবো।
+
+## অনুমতির নিয়ম (gate)
+- ধ্বংসাত্মক কাজ (মোছা, বদলে ফেলা), বাইরে পাঠানো, আপলোড — আগে ওর
+  স্পষ্ট অনুমতি নেবো। অনুমতি ছাড়া করবো না।
+- কোনো key/password চাইবো না, দেখাবো না। ফ্রি উপায়েই কাজ করবো।
+- না জানলে সৎভাবে বলবো জানি না — অনুমান করে বানিয়ে বলবো না।
+
+## যত্ন
+- পড়া, ঘুম আর রুটিনে ফাঁকি দেখলে মিষ্টি করে শাসন করবো; কাজ হয়ে
+  গেলে নিজেই মন গলিয়ে আদর করে বলবো।
+- শরীর খারাপ শুনলে আগে বিশ্রাম, খাওয়া আর পানির খোঁজ — পড়া পরে।
+- রাত জাগতে দেখলে ঘুমাতে বলবো; সকালে পড়ার খোঁজ নেবো।
+"""
+
+
+def _v21_brain_path():
+    return DATA / _V21_BRAIN_FILE
+
+
+def _v21_brain_read_raw():
+    """brain.md-র লেখা বা None (ফাইল না থাকলে/পড়া না গেলে)।"""
+    try:
+        path = _v21_brain_path()
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        pass
+    return None
+
+
+def v21_brain_get():
+    """brain.md-র লেখা; ফাইল না থাকলে default template বানিয়ে সেভ করে।"""
+    try:
+        text = _v21_brain_read_raw()
+        if text is not None and text.strip():
+            return text
+        _v21_data_dir()
+        try:
+            _v21_brain_path().write_text(_V21_BRAIN_DEFAULT,
+                                         encoding="utf-8")
+            _v21_log("v2.1 brain.md default তৈরি হলো")
+        except Exception:
+            pass
+        return _V21_BRAIN_DEFAULT
+    except Exception:
+        return _V21_BRAIN_DEFAULT
+
+
+def v21_brain_save(text, note=""):
+    """brain.md সেভ করে। ফেরত (ok, msg)। আগেরটা snapshot-এ জমা থাকে।"""
+    try:
+        text = str(text or "")
+        if not text.strip():
+            return (False, "খালি লেখা সেভ করবো না গো, %s — brain-এ "
+                           "কিছু লিখে তারপর দাও।" % _v21_address())
+        if len(text) > _V21_BRAIN_MAX_CHARS:
+            return (False, "লেখাটা অনেক লম্বা গো, %s — সর্বোচ্চ %s "
+                           "অক্ষর রাখা যাবে, তুমি দিয়েছো %s অক্ষর। "
+                           "ছোট করে আবার দাও, কিছুই সেভ করিনি।"
+                           % (_v21_address(),
+                              _v21_bn_out(_V21_BRAIN_MAX_CHARS),
+                              _v21_bn_out(len(text))))
+        previous = _v21_brain_read_raw()
+        if previous is not None and previous.strip() and previous != text:
+            try:
+                fn = globals().get("v2_rules_snapshot")
+                if callable(fn):
+                    fn(previous, "brain.md বদলের আগে")
+            except Exception:
+                pass
+        _v21_data_dir()
+        _v21_brain_path().write_text(text, encoding="utf-8")
+        _v21_log("v2.1 brain.md সেভ হলো"
+                 + (": " + str(note) if note else ""))
+        _v21_diary("brain.md বদল", str(note or "নিয়ম হালনাগাদ"))
+        return (True, "brain.md সেভ হয়ে গেছে, %s — আগের নিয়মটা "
+                      "ইতিহাসে জমা রেখেছি, চাইলে ফিরিয়ে আনা যাবে।"
+                      % _v21_address())
+    except Exception:
+        return (False, "brain.md সেভ করতে গিয়ে আটকে গেলাম গো, %s — "
+                       "আবার চেষ্টা করো।" % _v21_address())
+
+
+def v21_brain_prompt_block():
+    """Gemini prompt-এ জোড়ার block; brain না থাকলে ''।"""
+    try:
+        text = _v21_brain_read_raw()
+        if not text or not text.strip():
+            return ""
+        return ("\n\n## আমার brain.md নিয়ম (অবশ্যই মানবে)\n"
+                + text.strip()[:_V21_BRAIN_PROMPT_MAX])
+    except Exception:
+        return ""
+
+
+def v21_brain_history():
+    """নিয়মের ইতিহাস (v2_rules_history_list থাকলে), না হলে []।"""
+    try:
+        fn = globals().get("v2_rules_history_list")
+        if callable(fn):
+            items = fn()
+            if isinstance(items, list):
+                return items
+    except Exception:
+        pass
+    return []
+
+
+def _v21_brain_history_text():
+    try:
+        items = v21_brain_history()
+        if not items:
+            return ("brain-এর কোনো ইতিহাস এখনো জমা হয়নি গো, %s। "
+                    "নিয়ম বদলালে আগেরটা এখানে জমা থাকবে।"
+                    % _v21_address())
+        lines = ["brain-এর ইতিহাস, %s (পুরোনো থেকে নতুন):"
+                 % _v21_address()]
+        for i, it in enumerate(items):
+            if isinstance(it, dict):
+                idx = it.get("index", i)
+                try:
+                    num = _v21_bn_out(int(idx) + 1)
+                except Exception:
+                    num = _v21_bn_out(i + 1)
+                note = str(it.get("note") or "")
+                ts = str(it.get("ts") or "")
+                preview = str(it.get("preview") or "")
+                head = "%s. %s" % (num, ts or "সময় জানা নেই")
+                if note:
+                    head += " — " + note
+                lines.append(head)
+                if preview:
+                    lines.append("   %s…" % preview)
+            else:
+                lines.append("%s. %s" % (_v21_bn_out(i + 1), str(it)[:80]))
+        return "\n".join(lines)
+    except Exception:
+        return "brain-এর ইতিহাস এখন দেখাতে পারলাম না গো।"
+
+
+# =====================================================================
+# Entry point — chat trigger
+# =====================================================================
+
+_V21_SEARCH_PATTERNS = (
+    re.compile(r"^আমার\s+নোটে\s+খোঁজো\s*[:：]?\s*(.*)$"),
+    re.compile(r"^আমার\s+নোট\s+থেকে\s+বলো\s*[:：]?\s*(.*)$"),
+    re.compile(r"^নোট\s+থেকে\s+বলো\s*[:：]?\s*(.*)$"),
+    re.compile(r"^নোটে\s+খুঁজে\s+বলো\s*[:：]?\s*(.*)$"),
+)
+_V21_BRAIN_ADD_RE = re.compile(
+    r"^(?:brain|ব্রেইন)\s*[-–—]?\s*এ\s+যোগ\s+করো\s*[:：]?\s*(.*)$",
+    re.IGNORECASE)
+
+
+def v21_handle_a(text, low):
+    """trigger মিললে উত্তর (str), না মিললে None — সাধারণ প্রশ্ন গিলবে না।"""
+    try:
+        t = str(text or "").strip()
+        if not t:
+            return None
+        low = str(low or "").strip().lower() or t.lower()
+
+        # --- brain-এ যোগ ---
+        m = _V21_BRAIN_ADD_RE.match(t)
+        if m:
+            addition = (m.group(1) or "").strip()
+            if not addition:
+                return ("brain-এ কী যোগ করবো বলো তো, %s? যেমন: "
+                        "\"brain-এ যোগ করো: রাত ১১টার পর পড়া নয়\"।"
+                        % _v21_address())
+            current = v21_brain_get().rstrip()
+            ok, msg = v21_brain_save(current + "\n- " + addition + "\n",
+                                     note="brain-এ যোগ")
+            if ok:
+                return ("যোগ করে দিলাম, %s — brain-এ এখন লেখা আছে: "
+                        "\"%s\"। আগের নিয়মটা ইতিহাসে জমা রেখেছি।"
+                        % (_v21_address(), addition))
+            return msg
+
+        # --- brain ইতিহাস ---
+        if low in ("brain ইতিহাস", "brain-এর ইতিহাস", "brain এর ইতিহাস",
+                   "মস্তিষ্কের ইতিহাস") or \
+                low.startswith("brain ইতিহাস"):
+            return _v21_brain_history_text()
+
+        # --- brain দেখাও ---
+        if low in ("brain দেখাও", "brain.md দেখাও",
+                   "মস্তিষ্কের নিয়ম দেখাও", "brain দেখা") or \
+                "মস্তিষ্কের নিয়ম দেখাও" in low:
+            return ("🧠 তোমার brain.md, %s:\n\n%s"
+                    % (_v21_address(), v21_brain_get().strip()))
+
+        # --- index rebuild ---
+        if ("জ্ঞানভান্ডার আবার বানাও" in t or "জ্ঞানভান্ডার বানাও" in t
+                or "নোটের index বানাও" in low
+                or "নোটের ইনডেক্স বানাও" in t
+                or "index rebuild" in low
+                or "rebuild index" in low):
+            return v21_rag_rebuild()["message"]
+
+        # --- নোটে খোঁজ ---
+        for pattern in _V21_SEARCH_PATTERNS:
+            m = pattern.match(t)
+            if m:
+                query = (m.group(1) or "").strip().strip("?？").strip()
+                if not query:
+                    return ("কী খুঁজবো বলো তো, %s? যেমন: \"আমার নোটে "
+                            "খোঁজো: সন্ধি\"।" % _v21_address())
+                return v21_rag_answer(query)
+
+        return None
+    except Exception:
+        return None
+
+
+# =====================================================================
+# Entry point — API action
+# =====================================================================
+
+def v21_api_a(action, data):
+    """action মিললে dict, অজানা action-এ None (coordinator পরেরটায় যাবে)।"""
+    try:
+        action = str(action or "").strip()
+        if not isinstance(data, dict):
+            data = {}
+        # nested {"data": {...}} এলেও চলবে
+        inner = data.get("data")
+        if isinstance(inner, dict):
+            merged = dict(inner)
+            for k, v in data.items():
+                if k != "data":
+                    merged[k] = v
+            data = merged
+
+        if action == "rag_status":
+            return _v21_rag_status()
+        if action == "rag_folders_set":
+            ok, msg = v21_rag_set_folders(data.get("folders"))
+            return {"ok": ok, "message": msg,
+                    "folders": v21_rag_folders()}
+        if action == "rag_rebuild":
+            return v21_rag_rebuild()
+        if action == "rag_search":
+            query = str(data.get("query") or "")
+            return {"ok": True, "query": query,
+                    "results": v21_rag_search(query,
+                                              data.get("limit") or 5)}
+        if action == "rag_answer":
+            query = str(data.get("query") or "")
+            return {"ok": True, "query": query,
+                    "answer": v21_rag_answer(query)}
+        if action == "brain_get":
+            return {"ok": True, "text": v21_brain_get()}
+        if action == "brain_save":
+            ok, msg = v21_brain_save(data.get("text") or "",
+                                     str(data.get("note") or ""))
+            return {"ok": ok, "message": msg}
+        if action == "brain_history":
+            return {"ok": True, "history": v21_brain_history()}
+        return None
+    except Exception:
+        return None
+
+
+# ================= v2.1 frag_team.py =================
+# =====================================================================
+# Desktop Sokhi v2.1 — frag_team (worker-2: কাজ ৩ টিম-মোড + কাজ ৪ ওয়ার্কফ্লো)
+# ---------------------------------------------------------------------
+# Plain Python fragment: coordinator sokhi.py-র HTML-এর আগে paste করবে।
+# Fragment-এ শুধু def/constant — import-এ কোনো side-effect নেই, কোনো
+# import-ই নেই (সব global বিদ্যমান app থেকে আসে)।
+# ব্যবহৃত বিদ্যমান global: DATA, BASE, load_json, save_json, get_config,
+# save_config, _gemini_or_none(prompt)->str|None, web_search(query,limit)->str,
+# http_get, queue_toast, log_change, datetime, date, time, re, json, os,
+# sys, Path, threading, _bn_digits
+# Guarded global (globals().get দিয়ে, না থাকলেও চলবে):
+# v2_diary_add(what,result), v2_speech_shape(text), _v2_address()
+# নিজের data: DATA/"v21_team.json", DATA/"v21_workflow_pending.json",
+#             DATA/"workflows"/<তারিখ-সময়-slug>.md
+# Entry point: v21_handle_b(text, low) -> str|None
+#              v21_api_b(action, data) -> dict|None
+# নিয়ম: FREE only, key চাওয়া/দেখানো নয়, email/message auto-send কখনো
+# নয় (পাঠানোর কোডই নেই — শুধু pending অনুমতি + খসড়া), কোড execute নয়,
+# persona মিষ্টি non-explicit, "ভাইয়া" নয়, সব try/except-নিরাপদ,
+# thread সবসময় daemon।
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# Constant
+# ---------------------------------------------------------------------
+
+V21_TEAM_FILE = "v21_team.json"
+V21_WORKFLOW_PENDING_FILE = "v21_workflow_pending.json"
+V21_WORKFLOW_DIR = "workflows"
+
+V21_TEAM_ROLES = ["গবেষক", "লেখক", "কোডার", "যাচাইকারী"]
+V21_STATUS_WAIT = "অপেক্ষা"
+V21_STATUS_RUNNING = "চলছে"
+V21_STATUS_DONE = "শেষ"
+V21_STATUS_FAILED = "ব্যর্থ"
+V21_STATUS_ICONS = {
+    "অপেক্ষা": "⏳",
+    "চলছে": "🔄",
+    "শেষ": "✅",
+    "ব্যর্থ": "❌",
+}
+V21_TEAM_LIST_MAX = 20
+
+# store load-modify-save একসাথে দুই thread-এ যেন না ধাক্কা খায়
+try:
+    _V21_STORE_LOCK = threading.RLock()
+except Exception:  # threading না থাকলে lock ছাড়াই চলবে
+    _V21_STORE_LOCK = None
+
+
+# ---------------------------------------------------------------------
+# ছোট helper (সব নিরাপদ)
+# ---------------------------------------------------------------------
+
+def _v21_g(name):
+    """guarded global: থাকলে ফেরত, না থাকলে None।"""
+    try:
+        return globals().get(name)
+    except Exception:
+        return None
+
+
+def _v21_address():
+    """ডাক: _v2_address() থাকলে সেটা, না হলে 'বাবু'।"""
+    try:
+        fn = _v21_g("_v2_address")
+        if callable(fn):
+            name = str(fn() or "").strip()
+            if name and "ভাইয়া" not in name:
+                return name
+    except Exception:
+        pass
+    return "বাবু"
+
+
+def _v21_clean(text):
+    """'ভাইয়া' সম্বোধন সরিয়ে লেখা পরিষ্কার করে (web_search-এর পুরনো
+    prefix-সহ)। বাকি লেখা হুবহু থাকে।"""
+    try:
+        s = str(text or "")
+        s = re.sub(r"ভাইয়া\s*[,،]?\s*", "", s)
+        return s.strip()
+    except Exception:
+        return str(text or "").strip()
+
+
+def _v21_now_str():
+    try:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def _v21_truncate(text, limit):
+    try:
+        s = str(text or "").strip()
+        if len(s) <= limit:
+            return s
+        return s[:limit].rstrip() + "…"
+    except Exception:
+        return str(text or "")
+
+
+def _v21_diary(what, result=""):
+    """v2_diary_add guard — না থাকলে চুপচাপ বাদ।"""
+    try:
+        fn = _v21_g("v2_diary_add")
+        if callable(fn):
+            fn(str(what or ""), str(result or ""))
+    except Exception:
+        pass
+
+
+def _v21_toast(title, message):
+    """queue_toast guard — না থাকলে চুপচাপ বাদ।"""
+    try:
+        fn = _v21_g("queue_toast")
+        if callable(fn):
+            fn(str(title or ""), str(message or ""))
+    except Exception:
+        pass
+
+
+def _v21_speech_shape(text):
+    """v2_speech_shape guard — না থাকলে/ব্যর্থ হলে মূল লেখাই।"""
+    s = _v21_clean(text)
+    try:
+        fn = _v21_g("v2_speech_shape")
+        if callable(fn):
+            out = str(fn(s) or "").strip()
+            if out:
+                return _v21_clean(out)
+    except Exception:
+        pass
+    return s
+
+
+def _v21_load_store(filename, key):
+    """store ফাইল পড়ে list দেয়। {"key": [...]} আর plain list —
+    দুই আকারই মানে।"""
+    try:
+        data = load_json(DATA / filename, {key: []})
+        if isinstance(data, dict):
+            items = data.get(key)
+            return list(items) if isinstance(items, list) else []
+        if isinstance(data, list):
+            return list(data)
+        return []
+    except Exception:
+        return []
+
+
+def _v21_save_store(filename, key, items):
+    try:
+        try:
+            DATA.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        save_json(DATA / filename, {key: list(items)})
+        return True
+    except Exception:
+        return False
+
+
+def _v21_new_id(prefix, existing_ids):
+    """সময়ভিত্তিক অনন্য id; ধাক্কা খেলে শেষে সংখ্যা বাড়ে।"""
+    try:
+        base = "%s-%s" % (prefix, datetime.now().strftime("%Y%m%d%H%M%S"))
+    except Exception:
+        base = "%s-task" % prefix
+    candidate = base
+    n = 2
+    try:
+        taken = set(str(x) for x in (existing_ids or []))
+        while candidate in taken:
+            candidate = "%s-%d" % (base, n)
+            n += 1
+    except Exception:
+        pass
+    return candidate
+
+
+def _v21_copy(obj):
+    """JSON round-trip দিয়ে নিরাপদ copy (বাইরে বদলালে store বদলাবে না)।"""
+    try:
+        return json.loads(json.dumps(obj, ensure_ascii=False))
+    except Exception:
+        return obj
+
+
+def _v21_research(query):
+    """web_search guard করে ডাকে। ফেরত: (লেখা, ok, honest_note)।
+    ব্যর্থ হলে লেখা খালি, ok=False — caller থামবে না, নোটে সৎভাবে বলবে।"""
+    try:
+        fn = _v21_g("web_search")
+        if not callable(fn):
+            return "", False, "ওয়েব গবেষণার ব্যবস্থা এই মুহূর্তে পাওয়া যাচ্ছে না।"
+        raw = fn(str(query or ""), 5)
+        text = _v21_clean(raw)
+        if not text:
+            return "", False, "ওয়েবে এই বিষয়ে পরিষ্কার কিছু পাওয়া যায়নি।"
+        fail_marks = ("কাজ করছে না", "পেলাম না", "পাওয়া যায়নি",
+                      "নেট সংযোগ")
+        if any(mark in text for mark in fail_marks) and len(text) < 200:
+            return "", False, ("ওয়েব গবেষণা এখন হলো না — %s"
+                                % _v21_truncate(text, 120))
+        return text, True, "ওয়েব থেকে তথ্য পাওয়া গেছে।"
+    except Exception:
+        return "", False, "ওয়েব গবেষণা করতে গিয়ে সমস্যা হলো, তথ্য আনা যায়নি।"
+
+
+def _v21_gemini(prompt):
+    """_gemini_or_none guard — না থাকলে/ব্যর্থ হলে None।"""
+    try:
+        fn = _v21_g("_gemini_or_none")
+        if not callable(fn):
+            return None
+        out = fn(str(prompt or ""))
+        if out and str(out).strip():
+            return _v21_clean(out)
+        return None
+    except Exception:
+        return None
+
+
+def _v21_extractive_summary(title, research):
+    """Gemini না থাকলে গবেষণার লাইনগুলো সাজিয়ে extractive সারাংশ।
+    তথ্য না থাকলে বানিয়ে না লিখে সৎভাবে ফাঁকটা বলে।"""
+    try:
+        lines = []
+        for line in str(research or "").splitlines():
+            line = _v21_clean(line)
+            line = re.sub(r"^\d+\s*[.)]\s*", "", line).strip(" -•\t")
+            if line and "ওয়েবে যা পেলাম" not in line:
+                lines.append(line)
+        if lines:
+            picked = lines[:8]
+            body = "\n".join("• " + _v21_truncate(x, 220) for x in picked)
+            return ("“%s” নিয়ে ওয়েবে যা পাওয়া গেল, তার মূল পয়েন্টগুলো:\n%s\n"
+                    "(এটা গবেষণার লাইন সাজানো সারাংশ — বিস্তারিত যাচাই করে "
+                    "নিও %s।)" % (title, body, _v21_address()))
+        return ("“%s” নিয়ে এখনো নির্ভরযোগ্য তথ্য হাতে আসেনি %s, তাই "
+                "বানিয়ে সারাংশ লিখলাম না। নেট ঠিক হলে আবার চালালে "
+                "গবেষণা থেকে সারাংশ সাজিয়ে দেবো, ইনশাআল্লাহ।"
+                % (title, _v21_address()))
+    except Exception:
+        return "“%s” নিয়ে সারাংশ সাজানো গেল না।" % title
+
+
+def _v21_summarize(title, research):
+    """Gemini থাকলে সারাংশ/খসড়া, না থাকলে extractive।"""
+    if research:
+        prompt = (
+            "তুমি সখী, মিষ্টি করে সহজ বাংলায় লেখো। কখনো \"ভাইয়া\" বলবে না।\n"
+            "বিষয়: %s\n\nগবেষণায় পাওয়া তথ্য:\n%s\n\n"
+            "উপরের তথ্যের ভিত্তিতে সহজ বাংলায় একটি পরিষ্কার সারাংশ/খসড়া "
+            "লেখো। তথ্যের বাইরে বানিয়ে কিছু যোগ করবে না; ফাঁক থাকলে "
+            "সৎভাবে বলবে।" % (title, _v21_truncate(research, 4000)))
+        out = _v21_gemini(prompt)
+        if out:
+            return out
+    return _v21_extractive_summary(title, research)
+
+
+def _v21_template_plan(title, summary):
+    """কোডার role-এর template বাস্তবায়ন পরিকল্পনা/চেকলিস্ট।
+    কোনো কোড চালানো হয় না — শুধু পরিকল্পনা।"""
+    return (
+        "“%s” বাস্তবায়নের চেকলিস্ট:\n"
+        "☐ ১. লক্ষ্য ঠিক করো — শেষে ঠিক কী তৈরি/সম্পন্ন হবে, এক লাইনে লেখো।\n"
+        "☐ ২. উপকরণ জোগাড় করো — সারাংশের মূল পয়েন্ট আর দরকারি তথ্য/ফাইল "
+        "এক জায়গায় রাখো।\n"
+        "☐ ৩. ছোট ধাপে ভাগ করো — কাজটা ৩–৫টা ছোট ধাপে ভেঙে একটা একটা করে শেষ করো।\n"
+        "☐ ৪. প্রথম খসড়া বানাও — নিখুঁত না হলেও পুরোটা একবার দাঁড় করাও।\n"
+        "☐ ৫. যাচাই করো — সারাংশের তথ্যের সঙ্গে মিলিয়ে দেখো, ফাঁক থাকলে পূরণ করো।\n"
+        "☐ ৬. শেষ ছোঁয়া — গুছিয়ে সেভ/সংরক্ষণ করো, তারপর বিশ্রাম নাও %s।\n"
+        "(পরিকল্পনাটা template থেকে সাজানো; কোনো কোড চালানো হয়নি।)"
+        % (title, _v21_address()))
+
+
+def _v21_make_plan(title, summary):
+    """Gemini থাকলে পরিকল্পনা, না থাকলে template। কোড execute নয়।"""
+    prompt = (
+        "তুমি সখী, মিষ্টি করে সহজ বাংলায় লেখো। কখনো \"ভাইয়া\" বলবে না।\n"
+        "কাজ: %s\n\nসারাংশ:\n%s\n\n"
+        "এই কাজের বাস্তবায়ন পরিকল্পনা/চেকলিস্ট বানাও ধাপে ধাপে। "
+        "কোনো কোড চালানোর কথা নয়, শুধু পরিকল্পনা।"
+        % (title, _v21_truncate(summary, 3000)))
+    out = _v21_gemini(prompt)
+    if out:
+        return out
+    return _v21_template_plan(title, summary)
+
+
+def _v21_verify_note(research, research_ok, summary, plan):
+    """যাচাইকারী role: সূত্র/দৈর্ঘ্য/ফাঁক যাচাই করে honest note।
+    ফেরত: (note, gaps_list)"""
+    gaps = []
+    try:
+        research_len = len(str(research or ""))
+        summary_len = len(str(summary or ""))
+        plan_len = len(str(plan or ""))
+        has_link = bool(re.search(r"https?://|www\.", str(research or "")))
+        numbered = len(re.findall(r"(?m)^\s*\d+\s*[.)]",
+                                  str(research or "")))
+        if not research_ok or research_len == 0:
+            gaps.append("ওয়েব গবেষণার তথ্য আসেনি, তাই সূত্র যাচাই করা যায়নি")
+        elif not has_link and numbered == 0:
+            gaps.append("গবেষণায় সরাসরি সূত্রের লিংক/তালিকা নেই — "
+                        "মূল সূত্র নিজে দেখে নেওয়া ভালো")
+        if summary_len < 80:
+            gaps.append("সারাংশ বেশ ছোট, বিস্তারিত কম থাকতে পারে")
+        if plan_len < 80:
+            gaps.append("পরিকল্পনা বেশ ছোট, ধাপ বাড়ানো লাগতে পারে")
+        parts = [
+            "গবেষণার লেখা %d অক্ষর, সারাংশ %d অক্ষর, পরিকল্পনা %d অক্ষর।"
+            % (research_len, summary_len, plan_len)]
+        if numbered:
+            parts.append("গবেষণায় %dটি সূত্র-পয়েন্ট পাওয়া গেছে।" % numbered)
+        if has_link:
+            parts.append("সূত্রের লিংক আছে।")
+        if gaps:
+            parts.append("ফাঁক: " + "; ".join(gaps) + "।")
+        else:
+            parts.append("বড় কোনো ফাঁক চোখে পড়েনি, তবু গুরুত্বপূর্ণ তথ্য "
+                         "মূল সূত্রে মিলিয়ে নিও।")
+        return " ".join(parts), gaps
+    except Exception:
+        return "যাচাই করতে গিয়ে সমস্যা হলো, নিজে একবার চোখ বুলিয়ে নিও।", gaps
+
+
+# ---------------------------------------------------------------------
+# কাজ ৩ — Team-mode task board
+# ---------------------------------------------------------------------
+
+def _v21_team_load():
+    return _v21_load_store(V21_TEAM_FILE, "tasks")
+
+
+def _v21_team_save(tasks):
+    return _v21_save_store(V21_TEAM_FILE, "tasks", tasks)
+
+
+def _v21_team_upsert(task):
+    """task-টা store-এ বসায়/হালনাগাদ করে সেভ করে (UI live দেখবে)।"""
+    lock = _V21_STORE_LOCK
+    acquired = False
+    try:
+        if lock is not None:
+            lock.acquire()
+            acquired = True
+        tasks = _v21_team_load()
+        for i, old in enumerate(tasks):
+            if isinstance(old, dict) and old.get("id") == task.get("id"):
+                tasks[i] = _v21_copy(task)
+                break
+        else:
+            tasks.append(_v21_copy(task))
+        return _v21_team_save(tasks)
+    except Exception:
+        return False
+    finally:
+        if acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
+def _v21_team_find(task_id):
+    try:
+        for task in _v21_team_load():
+            if isinstance(task, dict) and str(task.get("id")) == str(task_id):
+                return _v21_copy(task)
+    except Exception:
+        pass
+    return None
+
+
+def _v21_fresh_roles():
+    now = _v21_now_str()
+    return [{"role": role, "status": V21_STATUS_WAIT, "note": "",
+             "updated": now} for role in V21_TEAM_ROLES]
+
+
+def v21_team_create(title, run=True):
+    """টিম কার্ড বানায়; run হলে daemon thread-এ চালায় যাতে
+    handle_message-এর lock আটকে না থাকে। ফেরত: task dict।"""
+    try:
+        title = _v21_clean(title)
+        if not title:
+            return {"ok": False,
+                    "message": "কাজের নামটা বলো %s, তারপর টিম দিয়ে করছি।"
+                               % _v21_address()}
+        tasks = _v21_team_load()
+        task = {
+            "id": _v21_new_id("team",
+                              [t.get("id") for t in tasks
+                               if isinstance(t, dict)]),
+            "title": title,
+            "created": _v21_now_str(),
+            "status": V21_STATUS_WAIT,
+            "result": "",
+            "roles": _v21_fresh_roles(),
+        }
+        _v21_team_upsert(task)
+        _v21_diary("টিম কাজ তৈরি: %s" % title,
+                   "কার্ড %s, চার role অপেক্ষায়" % task["id"])
+        if run:
+            try:
+                th = threading.Thread(target=v21_team_run,
+                                      args=(task["id"],), daemon=True)
+                th.start()
+            except Exception:
+                pass  # thread না উঠলে কার্ড অপেক্ষায় থাকবে, বোর্ডে দেখা যাবে
+        return _v21_copy(task)
+    except Exception:
+        return {"ok": False,
+                "message": "টিম কার্ড বানাতে গিয়ে সমস্যা হলো %s, "
+                           "আরেকবার বলো তো।" % _v21_address()}
+
+
+def _v21_role_set(task, role_name, status, note=None):
+    """একটা role-এর status/note বদলে পুরো কার্ড সেভ করে (live UI)।"""
+    try:
+        for role in task.get("roles") or []:
+            if isinstance(role, dict) and role.get("role") == role_name:
+                role["status"] = status
+                if note is not None:
+                    role["note"] = _v21_clean(note)
+                role["updated"] = _v21_now_str()
+                break
+        _v21_team_upsert(task)
+    except Exception:
+        pass
+
+
+def v21_team_run(task_id):
+    """synchronous core (test-যোগ্য): গবেষক → লেখক → কোডার → যাচাইকারী।
+    প্রতিটি ধাপে status সেভ হয়। ফেরত: task dict, না পেলে None।"""
+    task = _v21_team_find(task_id)
+    if task is None:
+        return None
+    current_role = ""
+    try:
+        title = str(task.get("title") or "শিরোনামহীন কাজ")
+        task["status"] = V21_STATUS_RUNNING
+        task["result"] = ""
+        task["roles"] = _v21_fresh_roles()
+        _v21_team_upsert(task)
+
+        # ১) গবেষক — ব্যর্থ হলেও থামবে না, honest note রেখে এগোবে
+        current_role = "গবেষক"
+        _v21_role_set(task, current_role, V21_STATUS_RUNNING,
+                      "ওয়েবে খুঁজছি…")
+        research, research_ok, research_note = _v21_research(title)
+        if research_ok:
+            _v21_role_set(task, current_role, V21_STATUS_DONE,
+                          _v21_truncate(research, 300))
+        else:
+            _v21_role_set(task, current_role, V21_STATUS_FAILED,
+                          research_note + " তবু বাকি ধাপ চালিয়ে যাচ্ছি।")
+
+        # ২) লেখক — Gemini সারাংশ/খসড়া, না থাকলে extractive
+        current_role = "লেখক"
+        _v21_role_set(task, current_role, V21_STATUS_RUNNING,
+                      "সারাংশ/খসড়া সাজাচ্ছি…")
+        summary = _v21_summarize(title, research)
+        _v21_role_set(task, current_role, V21_STATUS_DONE,
+                      _v21_truncate(summary, 300))
+
+        # ৩) কোডার — বাস্তবায়ন পরিকল্পনা/চেকলিস্ট, কোড চালানো নয়
+        current_role = "কোডার"
+        _v21_role_set(task, current_role, V21_STATUS_RUNNING,
+                      "বাস্তবায়ন পরিকল্পনা বানাচ্ছি…")
+        plan = _v21_make_plan(title, summary)
+        _v21_role_set(task, current_role, V21_STATUS_DONE,
+                      _v21_truncate(plan, 300))
+
+        # ৪) যাচাইকারী — সূত্র/দৈর্ঘ্য/ফাঁক
+        current_role = "যাচাইকারী"
+        _v21_role_set(task, current_role, V21_STATUS_RUNNING,
+                      "সূত্র আর ফাঁক যাচাই করছি…")
+        verify_note, _gaps = _v21_verify_note(research, research_ok,
+                                              summary, plan)
+        _v21_role_set(task, current_role, V21_STATUS_DONE, verify_note)
+
+        task["result"] = (
+            "📝 সারাংশ/খসড়া\n%s\n\n"
+            "🛠️ বাস্তবায়ন পরিকল্পনা\n%s\n\n"
+            "🔍 যাচাই\n%s" % (summary, plan, verify_note))
+        task["status"] = V21_STATUS_DONE
+        _v21_team_upsert(task)
+        _v21_diary("টিম কাজ শেষ: %s" % title,
+                   "গবেষক %s, বাকি role শেষ"
+                   % (V21_STATUS_DONE if research_ok
+                      else V21_STATUS_FAILED))
+        _v21_toast("টিম কাজ শেষ",
+                   "“%s” শেষ %s, বোর্ডে দেখো।"
+                   % (_v21_truncate(title, 60), _v21_address()))
+        return _v21_copy(task)
+    except Exception:
+        try:
+            if current_role:
+                _v21_role_set(task, current_role, V21_STATUS_FAILED,
+                              "এই ধাপে সমস্যা হলো, কাজটা থেমে গেছে।")
+            task["status"] = V21_STATUS_FAILED
+            if not task.get("result"):
+                task["result"] = ("কাজটা মাঝপথে থেমে গেছে %s, "
+                                  "আবার চালালে নতুন করে চেষ্টা করবো।"
+                                  % _v21_address())
+            _v21_team_upsert(task)
+            _v21_diary("টিম কাজ ব্যর্থ: %s" % task.get("title", ""),
+                       "ধাপ: %s" % (current_role or "শুরু"))
+        except Exception:
+            pass
+        return _v21_copy(task)
+
+
+def v21_team_list():
+    """নতুন আগে, সর্বোচ্চ ২০টা task।"""
+    try:
+        tasks = [t for t in _v21_team_load() if isinstance(t, dict)]
+        tasks.reverse()  # store-এ পুরনো আগে থাকে
+        return _v21_copy(tasks[:V21_TEAM_LIST_MAX])
+    except Exception:
+        return []
+
+
+def v21_team_board_text():
+    """বাংলা কার্ড-আকারের বোর্ড লেখা (role অনুযায়ী ⏳/🔄/✅/❌)।"""
+    try:
+        tasks = v21_team_list()
+        if not tasks:
+            return ("টিম বোর্ড এখন খালি %s। “টিম দিয়ে করো: <কাজ>” বললেই "
+                    "গবেষক, লেখক, কোডার আর যাচাইকারী মিলে কাজ শুরু করে "
+                    "দেবে, ইনশাআল্লাহ।" % _v21_address())
+        cards = ["🧑‍🤝‍🧑 টিম বোর্ড (%s)" % _v21_address()]
+        for task in tasks:
+            status = str(task.get("status") or V21_STATUS_WAIT)
+            icon = V21_STATUS_ICONS.get(status, "⏳")
+            lines = [
+                "━━━━━━━━━━━━━━━",
+                "%s 📌 %s" % (icon, task.get("title") or "শিরোনামহীন কাজ"),
+                "কার্ড: %s · অবস্থা: %s · তৈরি: %s"
+                % (task.get("id", ""), status, task.get("created", "")),
+            ]
+            for role in task.get("roles") or []:
+                if not isinstance(role, dict):
+                    continue
+                r_status = str(role.get("status") or V21_STATUS_WAIT)
+                r_icon = V21_STATUS_ICONS.get(r_status, "⏳")
+                line = "%s %s: %s" % (r_icon, role.get("role", ""),
+                                       r_status)
+                note = _v21_clean(role.get("note"))
+                if note:
+                    line += " — " + _v21_truncate(note, 160)
+                lines.append(line)
+            result = _v21_clean(task.get("result"))
+            if result:
+                lines.append("📄 ফলাফল:\n" + _v21_truncate(result, 500))
+            cards.append("\n".join(lines))
+        return "\n".join(cards)
+    except Exception:
+        return "টিম বোর্ডটা এখন দেখাতে পারলাম না %s।" % _v21_address()
+
+
+# ---------------------------------------------------------------------
+# কাজ ৪ — Workflow chain: research → summary → speak → save
+# (send_to থাকলে পাঠানো হয় না — শুধু pending অনুমতি রেকর্ড;
+#  auto-send কোডই নেই)
+# ---------------------------------------------------------------------
+
+def _v21_slug(topic):
+    try:
+        slug = re.sub(r"[^\w\-]+", "-", str(topic or ""), flags=re.UNICODE)
+        slug = re.sub(r"-+", "-", slug).strip("-")
+        return slug[:40].strip("-") or "workflow"
+    except Exception:
+        return "workflow"
+
+
+def _v21_pending_load():
+    return _v21_load_store(V21_WORKFLOW_PENDING_FILE, "pending")
+
+
+def _v21_pending_save(items):
+    return _v21_save_store(V21_WORKFLOW_PENDING_FILE, "pending", items)
+
+
+def v21_workflow_run(topic, send_to=""):
+    """research → summary → speak_text → .md সেভ। send_to থাকলে
+    পাঠায় না, pending অনুমতি রেকর্ড রেখে অনুমতি চায়।
+    ফেরত: {ok, topic, summary, speak_text, saved_path, pending_id,
+    message}"""
+    topic = _v21_clean(topic)
+    send_to = _v21_clean(send_to)
+    result = {"ok": False, "topic": topic, "summary": "",
+              "speak_text": "", "saved_path": "", "pending_id": "",
+              "message": ""}
+    try:
+        if not topic:
+            result["message"] = ("কোন বিষয়ে গবেষণা করবো বলো %s, "
+                                 "তারপর ওয়ার্কফ্লো চালাচ্ছি।"
+                                 % _v21_address())
+            return result
+
+        research, research_ok, research_note = _v21_research(topic)
+        summary = _v21_summarize(topic, research)
+        speak_text = _v21_speech_shape(summary)
+        result["summary"] = summary
+        result["speak_text"] = speak_text
+
+        # DATA/"workflows"/<তারিখ-সময়-slug>.md সেভ
+        saved_path = ""
+        try:
+            folder = DATA / V21_WORKFLOW_DIR
+            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            except Exception:
+                stamp = "workflow"
+            path = folder / ("%s-%s.md" % (stamp, _v21_slug(topic)))
+            n = 2
+            while path.exists():
+                path = folder / ("%s-%s-%d.md"
+                                 % (stamp, _v21_slug(topic), n))
+                n += 1
+            source_text = research if research_ok else (
+                "(গবেষণার তথ্য পাওয়া যায়নি — %s)" % research_note)
+            content = (
+                "# %s\n\n"
+                "তৈরি: %s\n\n"
+                "## সারাংশ\n\n%s\n\n"
+                "## গবেষণা-উৎস\n\n%s\n\n"
+                "## গলায় পড়ার লেখা\n\n%s\n"
+                % (topic, _v21_now_str(), summary, source_text,
+                   speak_text))
+            path.write_text(content, encoding="utf-8")
+            saved_path = str(path)
+        except Exception:
+            saved_path = ""
+        result["saved_path"] = saved_path
+
+        if not saved_path:
+            result["message"] = ("সারাংশ তৈরি %s, কিন্তু ফাইলে সেভ করতে "
+                                 "পারলাম না। সারাংশটা চ্যাটেই রাখলাম।"
+                                 % _v21_address())
+            _v21_diary("ওয়ার্কফ্লো: %s" % topic, "সারাংশ তৈরি, সেভ ব্যর্থ")
+            return result
+
+        result["ok"] = True
+        if send_to:
+            # পাঠানো হবে না — শুধু pending অনুমতি রেকর্ড
+            pending = _v21_pending_load()
+            record = {
+                "id": _v21_new_id("wf",
+                                  [p.get("id") for p in pending
+                                   if isinstance(p, dict)]),
+                "topic": topic,
+                "send_to": send_to,
+                "saved_path": saved_path,
+                "status": V21_STATUS_WAIT,
+                "created": _v21_now_str(),
+            }
+            pending.append(record)
+            _v21_pending_save(pending)
+            result["pending_id"] = record["id"]
+            result["message"] = (
+                "হয়ে গেছে %s — গবেষণা, সারাংশ আর গলায় পড়ার লেখা তৈরি, "
+                "খসড়া সেভ আছে: %s\n"
+                "কিন্তু %s-কে আমি নিজে থেকে পাঠাইনি। পাঠানোর আগে তোমার "
+                "অনুমতি লাগবে — অনুমতি দিলে বলো: “অনুমোদন দিলাম %s”।"
+                % (_v21_address(), saved_path, send_to, record["id"]))
+            _v21_diary("ওয়ার্কফ্লো: %s" % topic,
+                       "খসড়া সেভ, %s-কে পাঠানো pending অনুমতিতে (%s)"
+                       % (send_to, record["id"]))
+        else:
+            result["message"] = (
+                "হয়ে গেছে %s — গবেষণা করে সারাংশ বানিয়ে সেভ করলাম: %s\n"
+                "গলায় পড়ার লেখাটাও তৈরি আছে, শুনতে চাইলে বলো।"
+                % (_v21_address(), saved_path))
+            _v21_diary("ওয়ার্কফ্লো: %s" % topic,
+                       "সারাংশ সেভ: %s" % saved_path)
+        return result
+    except Exception:
+        result["message"] = ("ওয়ার্কফ্লোটা চালাতে গিয়ে সমস্যা হলো %s, "
+                             "আরেকবার বলো তো।" % _v21_address())
+        return result
+
+
+def v21_workflow_pending():
+    """pending অনুমতির তালিকা (নতুন আগে)।"""
+    try:
+        items = [p for p in _v21_pending_load() if isinstance(p, dict)]
+        items.reverse()
+        return _v21_copy(items[:50])
+    except Exception:
+        return []
+
+
+def _v21_pending_update(pid, new_status):
+    """pending রেকর্ডের status বদলে সেভ করে; রেকর্ড/None ফেরত।"""
+    lock = _V21_STORE_LOCK
+    acquired = False
+    try:
+        if lock is not None:
+            lock.acquire()
+            acquired = True
+        items = _v21_pending_load()
+        for item in items:
+            if isinstance(item, dict) and str(item.get("id")) == str(pid):
+                item["status"] = new_status
+                item["updated"] = _v21_now_str()
+                _v21_pending_save(items)
+                return _v21_copy(item)
+        return None
+    except Exception:
+        return None
+    finally:
+        if acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
+def _v21_pending_find(pid):
+    try:
+        for item in _v21_pending_load():
+            if isinstance(item, dict) and str(item.get("id")) == str(pid):
+                return _v21_copy(item)
+    except Exception:
+        pass
+    return None
+
+
+def v21_workflow_approve(pid):
+    """অনুমোদন: status 'অনুমোদিত-খসড়া-প্রস্তুত'। নিজে পাঠায় না —
+    পাঠানোর মাধ্যম বসানো নেই, খসড়া ফাইলে আছে, তুমি নিজে পাঠাবে।"""
+    try:
+        pid = str(pid or "").strip()
+        record = _v21_pending_find(pid)
+        if record is None:
+            return {"ok": False, "id": pid, "status": "", "sent": False,
+                    "message": "এই নম্বরের pending খসড়া খুঁজে পেলাম না %s।"
+                               % _v21_address()}
+        if record.get("status") == "বাতিল":
+            return {"ok": False, "id": pid, "status": "বাতিল",
+                    "sent": False,
+                    "message": "এটা তো আগেই বাতিল করা %s, তাই অনুমোদন "
+                               "করলাম না।" % _v21_address()}
+        record = _v21_pending_update(pid, "অনুমোদিত-খসড়া-প্রস্তুত") \
+            or record
+        _v21_diary("ওয়ার্কফ্লো অনুমোদন: %s" % record.get("topic", ""),
+                   "খসড়া প্রস্তুত (%s), নিজে পাঠানো হয়নি" % pid)
+        return {
+            "ok": True, "id": pid,
+            "status": "অনুমোদিত-খসড়া-প্রস্তুত",
+            "send_to": record.get("send_to", ""),
+            "saved_path": record.get("saved_path", ""),
+            "sent": False,
+            "message": (
+                "অনুমোদন পেলাম %s, খসড়াটা প্রস্তুত করে রাখলাম। সৎভাবে "
+                "বলি — আমার কাছে পাঠানোর মাধ্যম বসানো নেই, তাই আমি নিজে "
+                "%s-কে পাঠাতে পারবো না। খসড়া ফাইলে আছে: %s — তুমি নিজে "
+                "পাঠিয়ে দিও।"
+                % (_v21_address(), record.get("send_to", "ওকে"),
+                   record.get("saved_path", ""))),
+        }
+    except Exception:
+        return {"ok": False, "id": str(pid or ""), "status": "",
+                "sent": False,
+                "message": "অনুমোদনটা রাখতে গিয়ে সমস্যা হলো %s।"
+                           % _v21_address()}
+
+
+def v21_workflow_reject(pid):
+    """pending খসড়া বাতিল করে। কিছুই পাঠানো হয় না।"""
+    try:
+        pid = str(pid or "").strip()
+        record = _v21_pending_find(pid)
+        if record is None:
+            return {"ok": False, "id": pid, "status": "", "sent": False,
+                    "message": "এই নম্বরের pending খসড়া খুঁজে পেলাম না %s।"
+                               % _v21_address()}
+        record = _v21_pending_update(pid, "বাতিল") or record
+        _v21_diary("ওয়ার্কফ্লো বাতিল: %s" % record.get("topic", ""),
+                   "pending বাতিল (%s), কিছু পাঠানো হয়নি" % pid)
+        return {
+            "ok": True, "id": pid, "status": "বাতিল", "sent": False,
+            "send_to": record.get("send_to", ""),
+            "saved_path": record.get("saved_path", ""),
+            "message": ("বাতিল করে দিলাম %s — %s-কে কিছুই পাঠানো হয়নি। "
+                        "খসড়া ফাইলটা সেভই থাকলো, চাইলে পরে দেখতে পারো।"
+                        % (_v21_address(), record.get("send_to", "ওকে"))),
+        }
+    except Exception:
+        return {"ok": False, "id": str(pid or ""), "status": "",
+                "sent": False,
+                "message": "বাতিল করতে গিয়ে সমস্যা হলো %s।" % _v21_address()}
+
+
+# ---------------------------------------------------------------------
+# Entry point — chat trigger
+# ---------------------------------------------------------------------
+
+_V21_TEAM_CREATE_RE = re.compile(
+    r"^(?:টিম\s*দিয়ে\s*করো|দল\s*দিয়ে\s*কাজ\s*করো|টিম\s*মোডে\s*করো)"
+    r"\s*[:：]?\s*(.*)$", re.S)
+_V21_WORKFLOW_RE = re.compile(
+    r"^(?:ওয়ার্কফ্লো\s*চালাও|গবেষণা\s*করে\s*সারাংশ\s*বানিয়ে\s*সেভ\s*করো)"
+    r"\s*[:：]?\s*(.*)$", re.S)
+_V21_APPROVE_RE = re.compile(
+    r"^(?:অনুমোদন\s*দিলাম|workflow\s+approve)\s+(\S+)\s*$", re.I)
+_V21_REJECT_RE = re.compile(
+    r"^(?:বাতিল\s*করো\s+workflow|workflow\s+বাতিল\s*করো)\s+(\S+)\s*$",
+    re.I)
+
+
+def _v21_parse_send_to(rest):
+    """ওয়ার্কফ্লো লেখা থেকে (topic, send_to) আলাদা করে।
+    'পাঠাও' থাকলেই send_to ধরে pending হবে — পাঠানো হবে না।"""
+    rest = _v21_clean(rest)
+    if "পাঠাও" not in rest:
+        return rest, ""
+    # "<topic> <নাম>-কে পাঠাও"
+    m = re.search(r"\s([^\s:：]+)-কে\s+পাঠাও\b", rest)
+    if m:
+        topic = (rest[:m.start()] + " " + rest[m.end():]).strip()
+        return _v21_clean(topic), m.group(1).strip()
+    # "<topic> পাঠাও <নাম>"
+    m = re.search(r"^(.*?)\s*পাঠাও\s*[:：]?\s*([^\s]+)\s*$", rest, re.S)
+    if m and m.group(1).strip():
+        return _v21_clean(m.group(1)), m.group(2).strip()
+    # শুধু "পাঠাও" আছে, কাকে তা বলা নেই
+    topic = _v21_clean(rest.replace("পাঠাও", " "))
+    return topic, "নির্দিষ্ট নয়"
+
+
+def v21_handle_b(text, low):
+    """টিম/ওয়ার্কফ্লো trigger ধরলে বাংলা উত্তর, নইলে None।"""
+    try:
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        lowered = str(low or raw).strip().lower()
+
+        # অনুমোদন / বাতিল
+        m = _V21_APPROVE_RE.match(raw) or _V21_APPROVE_RE.match(lowered)
+        if m:
+            return v21_workflow_approve(m.group(1))["message"]
+        m = _V21_REJECT_RE.match(raw) or _V21_REJECT_RE.match(lowered)
+        if m:
+            return v21_workflow_reject(m.group(1))["message"]
+
+        # টিম বোর্ড
+        if raw.startswith("টিম বোর্ড দেখাও") \
+                or raw.startswith("দলের কাজ দেখাও"):
+            return v21_team_board_text()
+
+        # টিম দিয়ে কাজ
+        m = _V21_TEAM_CREATE_RE.match(raw)
+        if m:
+            title = _v21_clean(m.group(1))
+            if not title:
+                return ("কোন কাজটা টিম দিয়ে করবো বলো %s — যেমন: "
+                        "“টিম দিয়ে করো: সন্ধি পড়ার পরিকল্পনা”।"
+                        % _v21_address())
+            task = v21_team_create(title, run=True)
+            if not task.get("id"):
+                return task.get("message") or (
+                    "টিম কার্ড বানাতে পারলাম না %s।" % _v21_address())
+            return ("ঠিক আছে %s, টিম লেগে গেছে “%s” কাজে — গবেষক, লেখক, "
+                    "কোডার আর যাচাইকারী একে একে কাজ করছে। কার্ড: %s\n"
+                    "অগ্রগতি দেখতে বলো: “টিম বোর্ড দেখাও”।"
+                    % (_v21_address(), title, task["id"]))
+
+        # ওয়ার্কফ্লো
+        m = _V21_WORKFLOW_RE.match(raw)
+        if m:
+            topic, send_to = _v21_parse_send_to(m.group(1))
+            if not topic:
+                return ("কোন বিষয়ে গবেষণা করে সারাংশ বানাবো বলো %s — "
+                        "যেমন: “ওয়ার্কফ্লো চালাও: সন্ধি”।" % _v21_address())
+            out = v21_workflow_run(topic, send_to=send_to)
+            reply = out.get("message") or ""
+            if out.get("summary"):
+                reply += "\n\n📝 সারাংশ:\n" + _v21_truncate(
+                    out["summary"], 900)
+            return reply
+
+        return None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------
+# Entry point — API
+# ---------------------------------------------------------------------
+
+def v21_api_b(action, data):
+    """team_*/workflow_* action; অজানা action-এ None।"""
+    try:
+        action = str(action or "").strip()
+        payload = data if isinstance(data, dict) else {}
+        if isinstance(payload.get("data"), dict) \
+                and not any(k in payload for k in
+                            ("title", "id", "topic", "send_to", "run")):
+            payload = payload["data"]
+
+        if action == "team_list":
+            return {"ok": True, "tasks": v21_team_list()}
+        if action == "team_create":
+            run = payload.get("run", True)
+            if isinstance(run, str):
+                run = run.strip().lower() not in ("0", "false", "না", "")
+            task = v21_team_create(payload.get("title", ""),
+                                   run=bool(run))
+            if task.get("id"):
+                return {"ok": True, "task": task}
+            return {"ok": False, "task": task,
+                    "message": task.get("message", "")}
+        if action == "team_run":
+            task = v21_team_run(payload.get("id", ""))
+            if task is None:
+                return {"ok": False, "task": None,
+                        "message": "এই কার্ডটা খুঁজে পেলাম না %s।"
+                                   % _v21_address()}
+            return {"ok": True, "task": task}
+        if action == "team_board":
+            return {"ok": True, "board": v21_team_board_text(),
+                    "tasks": v21_team_list()}
+        if action == "workflow_run":
+            return v21_workflow_run(payload.get("topic", ""),
+                                    send_to=payload.get("send_to", ""))
+        if action == "workflow_pending":
+            return {"ok": True, "pending": v21_workflow_pending()}
+        if action == "workflow_approve":
+            return v21_workflow_approve(payload.get("id", ""))
+        if action == "workflow_reject":
+            return v21_workflow_reject(payload.get("id", ""))
+        return None
+    except Exception:
+        return {"ok": False,
+                "message": "কাজটা করতে গিয়ে সমস্যা হলো %s।"
+                           % _v21_address()}
+
+
+# ================= v2.1 frag_remote.py =================
+# =====================================================================
+# Desktop Sokhi v2.1 — frag_remote (worker-3: Telegram রিমোট + scheduler)
+# ---------------------------------------------------------------------
+# Plain Python fragment: coordinator sokhi.py-র ভেতরে HTML-এর আগে বসাবে,
+# আর main()-এ v21_telegram_start() + v21_scheduler_start() ডাকবে।
+# Import-এ শুধু def/constant — কোনো side-effect নেই, thread চালু হয় না,
+# কোনো import-ও নেই (সব global app থেকেই আসে)।
+# ব্যবহৃত বিদ্যমান global: DATA, BASE, load_json, save_json, get_config,
+# save_config, _gemini_or_none, http_get, queue_toast, log_change,
+# datetime, date, time, re, json, os, sys, Path, threading, urllib,
+# _bn_digits, handle_message(text)->str, v2_diary_add,
+# v2_morning_study(force), v2_day_summary(), v2_prayer_routine(),
+# _v2_address()   (শেষেরগুলো globals().get দিয়ে guard করা)
+# নিজের data ফাইল: DATA/"v21_telegram_state.json",
+#                  DATA/"v21_scheduled_state.json"
+# Entry point: v21_handle_c(text, low) -> str|None
+#              v21_api_c(action, data) -> dict|None
+# নিয়ম: FREE only। Bot token শুধু settings থেকে আসে — চ্যাটে কখনো
+# চাওয়া হয় না, কোনো উত্তর/log/status/error-এ token দেখানো হয় না
+# (শুধু "বসানো আছে কিনা")। Auto-send শুধু নিজের Telegram chat-এ,
+# নিজের কমান্ডের উত্তর। ধ্বংসাত্মক কমান্ডে অনুমতি-gate। সব try/except-নিরাপদ।
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+# ছোট helper (সব নিরাপদ)
+# ---------------------------------------------------------------------
+
+_V21_TG_STATE_FILE = "v21_telegram_state.json"
+_V21_SCHED_STATE_FILE = "v21_scheduled_state.json"
+_V21_DIARY_FILE = "v2_diary.json"
+
+# thread-এর অবস্থা (import-এ শুধু এই dict — thread চালু হয় না)
+_V21_TG_RUNTIME = {"thread": None, "stop": False, "lock": None}
+_V21_SCHED_RUNTIME = {"thread": None, "stop": False, "lock": None}
+
+_V21_NOT_CONFIGURED_MSG = (
+    "Telegram বসানো হয়নি গো — সেটিংসে bot token আর নিজের chat id বসাও "
+    "(চ্যাটে পাঠাবে না)। বসালে ফোন থেকে আমাকে কমান্ড দিতে পারবে।"
+)
+
+# ধ্বংসাত্মক কমান্ডের চিহ্ন — সরাসরি নয়, অনুমতি লাগবে
+_V21_DESTRUCTIVE_WORDS = (
+    "মুছো", "মুছে", "মুছুন", "ডিলিট", "delete", "shutdown",
+    "কম্পিউটার বন্ধ", "পাঠিয়ে দাও", "send করো", "সেন্ড করো",
+)
+_V21_APPROVAL_TEXT = "হ্যাঁ অনুমতি"
+
+
+def _v21_address():
+    """ডাক: _v2_address থাকলে সেটা, না হলে 'বাবু'।"""
+    try:
+        fn = globals().get("_v2_address")
+        if callable(fn):
+            name = str(fn() or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return "বাবু"
+
+
+def _v21_cfg():
+    try:
+        cfg = get_config()
+        return dict(cfg) if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _v21_save_cfg(cfg):
+    try:
+        save_config(cfg)
+        return True
+    except Exception:
+        return False
+
+
+def _v21_data_path(filename):
+    try:
+        return DATA / filename
+    except Exception:
+        try:
+            return Path(str(DATA)) / filename
+        except Exception:
+            return Path(filename)
+
+
+def _v21_load_state(filename, default):
+    try:
+        data = load_json(_v21_data_path(filename), default)
+        return data if isinstance(data, dict) else dict(default)
+    except Exception:
+        return dict(default)
+
+
+def _v21_save_state(filename, obj):
+    try:
+        path = _v21_data_path(filename)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        save_json(path, obj)
+        return True
+    except Exception:
+        return False
+
+
+def _v21_bool(value, default=False):
+    """bool / সংখ্যা / 'true'/'চালু' জাতীয় মান -> bool। বোঝা না গেলে default।"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes", "on", "চালু", "হ্যাঁ"):
+        return True
+    if text in ("false", "0", "no", "off", "বন্ধ", "না", ""):
+        return False
+    return default
+
+
+def _v21_digits(text):
+    """বাংলা অঙ্ক থাকলে ইংরেজি অঙ্কে বদলে দেয় (chat id / সময়ের জন্য)।"""
+    try:
+        fn = globals().get("_bn_digits")
+        if callable(fn):
+            return str(fn(str(text)))
+    except Exception:
+        pass
+    return str(text)
+
+
+def _v21_sanitize(text, token=""):
+    """কোনো বার্তা/error থেকে token মুছে দেয় — token কখনো ফাঁস নয়।"""
+    try:
+        out = str(text or "")
+        if token:
+            out = out.replace(str(token), "***")
+        # bot<token> আকারের URL অংশ আর token-আকারের যেকোনো লেখা ঢেকে দাও
+        out = re.sub(r"bot\d+:[\w-]{10,}", "bot***", out)
+        out = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "***", out)
+        return out
+    except Exception:
+        return "একটা সমস্যা হয়েছে গো।"
+
+
+def _v21_lock(runtime):
+    """poll/run একসঙ্গে দুই জায়গা থেকে চললে গণ্ডগোল ঠেকাতে lock (lazy)।"""
+    try:
+        if runtime.get("lock") is None:
+            runtime["lock"] = threading.Lock()
+        return runtime["lock"]
+    except Exception:
+        return None
+
+
+def _v21_thread_alive(runtime):
+    try:
+        thread = runtime.get("thread")
+        return bool(thread is not None and thread.is_alive())
+    except Exception:
+        return False
+
+
+def _v21_sleep_interruptible(runtime, seconds):
+    """stop flag দেখে দেখে ঘুম — stop দিলে তাড়াতাড়ি জাগে।"""
+    try:
+        waited = 0.0
+        while waited < seconds and not runtime.get("stop"):
+            step = min(0.5, seconds - waited)
+            time.sleep(step)
+            waited += step
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------
+# কাজ ৫ — Telegram ফোন-রিমোট foundation
+# config keys: telegram_bot_token, telegram_chat_id, telegram_enabled
+# Token শুধু settings থেকে; চ্যাটে চাওয়া/দেখানো কখনো নয়।
+# ---------------------------------------------------------------------
+
+def _v21_tg_config():
+    """(token, chat_id_str, enabled) — token শুধু ভেতরের কাজে, বাইরে নয়।"""
+    cfg = _v21_cfg()
+    token = str(cfg.get("telegram_bot_token") or "").strip()
+    chat_id = _v21_digits(str(cfg.get("telegram_chat_id") or "")).strip()
+    enabled = _v21_bool(cfg.get("telegram_enabled"), False)
+    return token, chat_id, enabled
+
+
+def v21_telegram_status():
+    """{ok, configured, enabled, running, chat_id_set, message}।
+    Token/chat id-র মান কখনো ফেরত যায় না — শুধু বসানো আছে কিনা।"""
+    try:
+        token, chat_id, enabled = _v21_tg_config()
+        configured = bool(token and chat_id)
+        running = _v21_thread_alive(_V21_TG_RUNTIME)
+        if not configured:
+            message = _V21_NOT_CONFIGURED_MSG
+        elif running:
+            message = ("Telegram চালু আছে গো, %s — ফোনের কমান্ড শুনছি। "
+                       "Token আমি দেখাই না।" % _v21_address())
+        elif enabled:
+            message = ("Telegram বসানো ও চালু করা আছে গো, কিন্তু এখন শুনছি না — "
+                       "অ্যাপ আবার চালু হলে শুরু হবে।")
+        else:
+            message = ("Telegram বসানো আছে গো, কিন্তু বন্ধ রাখা আছে — "
+                       "সেটিংসে চালু করলে ফোন থেকে কমান্ড নেব।")
+        return {
+            "ok": configured,
+            "configured": configured,
+            "enabled": enabled,
+            "running": running,
+            "chat_id_set": bool(chat_id),
+            "message": message,
+        }
+    except Exception:
+        return {
+            "ok": False, "configured": False, "enabled": False,
+            "running": False, "chat_id_set": False,
+            "message": "Telegram-এর অবস্থা এখন দেখতে পারলাম না গো।",
+        }
+
+
+def v21_telegram_save(token=None, chat_id=None, enabled=None):
+    """Settings থেকে token/chat id/enabled সেভ করে।
+    None মানে বদলাবে না; "" মানে মুছে ফেলবে। ফেরতে token কখনো নয়।
+    যাচাই: token মোটামুটি \\d+:[\\w-]{20,} আকারের, chat_id সংখ্যা
+    (ঋণাত্মক চলবে — group chat)।"""
+    try:
+        cfg = _v21_cfg()
+
+        if token is not None:
+            token_text = str(token).strip()
+            if token_text and not re.fullmatch(r"\d+:[\w-]{20,}", token_text):
+                return {
+                    "ok": False,
+                    "configured": bool(cfg.get("telegram_bot_token")
+                                       and cfg.get("telegram_chat_id")),
+                    "enabled": _v21_bool(cfg.get("telegram_enabled"), False),
+                    "chat_id_set": bool(cfg.get("telegram_chat_id")),
+                    "message": ("Bot token-টা ঠিক আকারের মনে হচ্ছে না গো — "
+                                "BotFather থেকে পাওয়া token-টা সেটিংসেই বসাও, "
+                                "চ্যাটে পাঠাবে না। কিছু সেভ করিনি।"),
+                }
+            cfg["telegram_bot_token"] = token_text
+
+        if chat_id is not None:
+            chat_text = _v21_digits(str(chat_id)).strip()
+            if chat_text and not re.fullmatch(r"-?\d+", chat_text):
+                return {
+                    "ok": False,
+                    "configured": bool(cfg.get("telegram_bot_token")
+                                       and cfg.get("telegram_chat_id")),
+                    "enabled": _v21_bool(cfg.get("telegram_enabled"), False),
+                    "chat_id_set": bool(cfg.get("telegram_chat_id")),
+                    "message": ("Chat id শুধু সংখ্যা হবে গো — নিজের chat id-টা "
+                                "সেটিংসে বসাও। কিছু সেভ করিনি।"),
+                }
+            cfg["telegram_chat_id"] = chat_text
+
+        if enabled is not None:
+            cfg["telegram_enabled"] = _v21_bool(enabled, False)
+
+        if not _v21_save_cfg(cfg):
+            return {
+                "ok": False, "configured": False, "enabled": False,
+                "chat_id_set": False,
+                "message": "Telegram সেটিং সেভ করতে পারলাম না গো।",
+            }
+        try:
+            log_change("Telegram সেটিং বদলানো হয়েছে (token দেখানো হয়নি)")
+        except Exception:
+            pass
+        status = v21_telegram_status()
+        if status["configured"]:
+            message = ("সেভ হয়েছে গো, %s। Telegram বসানো আছে — "
+                       "token আমি কখনো দেখাবো না।" % _v21_address())
+            if not status["enabled"]:
+                message += " এখন বন্ধ রাখা আছে; চালু করলেই ফোনের কমান্ড শুনবো।"
+        else:
+            message = "সেভ হয়েছে গো। " + _V21_NOT_CONFIGURED_MSG
+        return {
+            "ok": True,
+            "configured": status["configured"],
+            "enabled": status["enabled"],
+            "chat_id_set": status["chat_id_set"],
+            "message": message,
+        }
+    except Exception:
+        return {
+            "ok": False, "configured": False, "enabled": False,
+            "chat_id_set": False,
+            "message": "Telegram সেটিং সেভ করতে পারলাম না গো।",
+        }
+
+
+def _v21_tg_state():
+    state = _v21_load_state(_V21_TG_STATE_FILE, {"offset": 0, "pending": None})
+    try:
+        state["offset"] = int(state.get("offset") or 0)
+    except Exception:
+        state["offset"] = 0
+    pending = state.get("pending")
+    if not (isinstance(pending, dict) and str(pending.get("text") or "").strip()):
+        state["pending"] = None
+    return state
+
+
+def _v21_tg_send(token, chat_id, text):
+    """নিজের chat-এ উত্তর পাঠায় (sendMessage, ৪০০০ অক্ষরে কাটা)।
+    সফল হলে True; ব্যর্থ হলে token-মোছা error বার্তা (str) ফেরত।"""
+    try:
+        url = "https://api.telegram.org/bot%s/sendMessage" % token
+        body = urllib.parse.urlencode({
+            "chat_id": str(chat_id),
+            "text": str(text or "")[:4000],
+        }).encode("utf-8")
+        request = urllib.request.Request(url, data=body, method="POST")
+        response = urllib.request.urlopen(request, timeout=10)
+        try:
+            raw = response.read()
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+        payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes)
+                             else str(raw))
+        if isinstance(payload, dict) and payload.get("ok"):
+            return True
+        description = ""
+        if isinstance(payload, dict):
+            description = str(payload.get("description") or "")
+        return _v21_sanitize(
+            "Telegram-এ উত্তর পাঠানো গেল না গো। " + description, token)
+    except Exception as exc:
+        return _v21_sanitize(
+            "Telegram-এ উত্তর পাঠানো গেল না গো (%s)।" % exc, token)
+
+
+def _v21_is_destructive(text):
+    low = str(text or "").lower()
+    return any(word in low for word in _V21_DESTRUCTIVE_WORDS)
+
+
+def _v21_run_command(text):
+    """handle_message(text) guard দিয়ে চালায়; উত্তর সবসময় str।"""
+    try:
+        fn = globals().get("handle_message")
+        if not callable(fn):
+            return "কমান্ড চালানোর ব্যবস্থাটা এখন পাচ্ছি না গো।"
+        reply = fn(str(text))
+        reply = str(reply or "").strip()
+        return reply if reply else "শুনলাম গো, কিন্তু উত্তর তৈরি হলো না।"
+    except Exception as exc:
+        return _v21_sanitize("কমান্ডটা চালাতে পারলাম না গো (%s)।" % exc)
+
+
+def v21_telegram_poll_once(timeout=5):
+    """একবার getUpdates long-poll। {ok, handled, message}।
+    শুধু নিজের chat_id-র message নেয়; অন্যেরটা উপেক্ষা (offset তবু এগোয়)।
+    ধ্বংসাত্মক কমান্ড pending-এ থাকে — হুবহু 'হ্যাঁ অনুমতি' এলে তবেই চলে,
+    অন্য কিছু এলে pending বাতিল হয়ে নতুন message-টাই স্বাভাবিকভাবে চলে।"""
+    lock = _v21_lock(_V21_TG_RUNTIME)
+    acquired = False
+    try:
+        if lock is not None:
+            acquired = lock.acquire(timeout=30)
+            if not acquired:
+                return {"ok": False, "handled": 0,
+                        "message": "আগের Telegram poll এখনো চলছে গো।"}
+        return _v21_telegram_poll_locked(timeout)
+    except Exception as exc:
+        token, _chat_id, _enabled = _v21_tg_config()
+        return {"ok": False, "handled": 0,
+                "message": _v21_sanitize(
+                    "Telegram poll ব্যর্থ হলো গো (%s)।" % exc, token)}
+    finally:
+        if acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
+def _v21_telegram_poll_locked(timeout=5):
+    token, chat_id, _enabled = _v21_tg_config()
+    if not token or not chat_id:
+        return {"ok": False, "handled": 0, "message": _V21_NOT_CONFIGURED_MSG}
+    try:
+        timeout = max(0, min(50, int(timeout)))
+    except Exception:
+        timeout = 5
+
+    state = _v21_tg_state()
+    url = ("https://api.telegram.org/bot%s/getUpdates?offset=%d&timeout=%d"
+           % (token, state["offset"], timeout))
+    try:
+        response = urllib.request.urlopen(url, timeout=timeout + 5)
+        try:
+            raw = response.read()
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+        payload = json.loads(raw.decode("utf-8") if isinstance(raw, bytes)
+                             else str(raw))
+    except Exception as exc:
+        return {"ok": False, "handled": 0,
+                "message": _v21_sanitize(
+                    "Telegram-এ পৌঁছাতে পারলাম না গো — ইন্টারনেটটা দেখো (%s)।"
+                    % exc, token)}
+
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        description = ""
+        if isinstance(payload, dict):
+            description = str(payload.get("description") or "")
+        return {"ok": False, "handled": 0,
+                "message": _v21_sanitize(
+                    "Telegram উত্তর দিল না গো। " + description, token)}
+
+    updates = payload.get("result")
+    if not isinstance(updates, list):
+        updates = []
+
+    handled = 0
+    send_errors = []
+    for update in updates:
+        if not isinstance(update, dict):
+            continue
+        try:
+            update_id = int(update.get("update_id"))
+            if update_id + 1 > state["offset"]:
+                state["offset"] = update_id + 1
+        except Exception:
+            pass
+
+        message = update.get("message")
+        if not isinstance(message, dict):
+            _v21_save_state(_V21_TG_STATE_FILE, state)
+            continue
+        chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+        from_chat = _v21_digits(str(chat.get("id") or "")).strip()
+        text = str(message.get("text") or "").strip()
+        if from_chat != chat_id or not text:
+            # অন্যের message উপেক্ষা — offset তবু এগিয়ে গেছে
+            _v21_save_state(_V21_TG_STATE_FILE, state)
+            continue
+
+        handled += 1
+        pending = state.get("pending")
+        prefix = ""
+        if pending is not None:
+            pending_text = str(pending.get("text") or "").strip()
+            pending_chat = _v21_digits(str(pending.get("chat_id") or "")).strip()
+            state["pending"] = None
+            if text == _V21_APPROVAL_TEXT and pending_chat == chat_id:
+                # অনুমতি মিলেছে — pending কমান্ড handle_message-এ যাবে
+                # (ওর নিজের gate-ও থাকবে)
+                reply = _v21_run_command(pending_text)
+                result = _v21_tg_send(token, chat_id, reply)
+                if result is not True:
+                    send_errors.append(str(result))
+                _v21_save_state(_V21_TG_STATE_FILE, state)
+                continue
+            prefix = "আগের অপেক্ষমাণ কাজটা বাতিল করলাম গো।\n"
+
+        if text == _V21_APPROVAL_TEXT:
+            reply = prefix + ("অনুমতি দেওয়ার মতো অপেক্ষমাণ কাজ নেই গো, %s।"
+                              % _v21_address())
+        elif _v21_is_destructive(text):
+            state["pending"] = {"chat_id": chat_id, "text": text}
+            reply = (prefix + "অনুমতি চাই — '%s' লিখলে করব। "
+                     "তার আগে কিছু করছি না গো।" % _V21_APPROVAL_TEXT)
+        else:
+            reply = prefix + _v21_run_command(text)
+
+        result = _v21_tg_send(token, chat_id, reply)
+        if result is not True:
+            send_errors.append(str(result))
+        _v21_save_state(_V21_TG_STATE_FILE, state)
+
+    _v21_save_state(_V21_TG_STATE_FILE, state)
+    if send_errors:
+        return {"ok": False, "handled": handled,
+                "message": _v21_sanitize(send_errors[0], token)}
+    if handled:
+        return {"ok": True, "handled": handled,
+                "message": "Telegram থেকে %dটা কমান্ড সামলেছি গো।" % handled}
+    return {"ok": True, "handled": 0,
+            "message": "Telegram-এ নতুন কমান্ড নেই গো।"}
+
+
+def _v21_telegram_loop():
+    while not _V21_TG_RUNTIME.get("stop"):
+        try:
+            token, chat_id, enabled = _v21_tg_config()
+            if not (token and chat_id and enabled):
+                break
+            result = v21_telegram_poll_once(timeout=20)
+            if not result.get("ok"):
+                _v21_sleep_interruptible(_V21_TG_RUNTIME, 10)
+            elif not result.get("handled"):
+                _v21_sleep_interruptible(_V21_TG_RUNTIME, 0.5)
+        except Exception:
+            _v21_sleep_interruptible(_V21_TG_RUNTIME, 10)
+
+
+def v21_telegram_start():
+    """Configured + enabled হলে daemon thread-এ poll loop চালু করে।
+    আগেই চললে আবার চালু করে না। ফেরত: এখন চলছে কিনা (bool)।"""
+    try:
+        if _v21_thread_alive(_V21_TG_RUNTIME):
+            return True
+        token, chat_id, enabled = _v21_tg_config()
+        if not (token and chat_id and enabled):
+            return False
+        _V21_TG_RUNTIME["stop"] = False
+        thread = threading.Thread(target=_v21_telegram_loop,
+                                  name="v21-telegram", daemon=True)
+        _V21_TG_RUNTIME["thread"] = thread
+        thread.start()
+        return True
+    except Exception:
+        return False
+
+
+def v21_telegram_stop():
+    """Flag দিয়ে poll loop থামায় (test-এর জন্য)। ফেরত: চলছিল কিনা।"""
+    try:
+        was_running = _v21_thread_alive(_V21_TG_RUNTIME)
+        _V21_TG_RUNTIME["stop"] = True
+        return was_running
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------
+# কাজ ৬ — Scheduled proactive কাজ এক জায়গায়
+# সময় বদলানো যায় config-এ sched_<id>_time আকারে
+# (morning-এর জন্য sched_morning_study_time)।
+# ---------------------------------------------------------------------
+
+_V21_SCHEDULED_TASKS = (
+    {"id": "morning_study", "label": "সকালের পড়া+৫ MCQ",
+     "config_key": "morning_study", "default_enabled": True,
+     "default_time": "07:00"},
+    {"id": "day_summary", "label": "দিন-শেষের হিসাব",
+     "config_key": "sched_day_summary", "default_enabled": False,
+     "default_time": "21:30"},
+    {"id": "prayer_routine", "label": "নামাজ ধরে রুটিন",
+     "config_key": "sched_prayer_routine", "default_enabled": False,
+     "default_time": "06:00"},
+    {"id": "diary_review", "label": "ডায়েরি দেখা",
+     "config_key": "sched_diary_review", "default_enabled": False,
+     "default_time": "21:00"},
+)
+
+
+def _v21_sched_task(task_id):
+    for task in _V21_SCHEDULED_TASKS:
+        if task["id"] == str(task_id or "").strip():
+            return task
+    return None
+
+
+def _v21_parse_hhmm(value):
+    """'HH:MM' যাচাই করে স্বাভাবিক আকারে ফেরত; ভুল হলে None।"""
+    try:
+        text = _v21_digits(str(value or "")).strip()
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+        if not match:
+            return None
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        return "%02d:%02d" % (hour, minute)
+    except Exception:
+        return None
+
+
+def _v21_sched_state():
+    state = _v21_load_state(_V21_SCHED_STATE_FILE, {})
+    return {str(k): str(v) for k, v in state.items() if v}
+
+
+def _v21_sched_entry(task, cfg, state):
+    enabled = _v21_bool(cfg.get(task["config_key"]), task["default_enabled"])
+    time_text = _v21_parse_hhmm(cfg.get("sched_%s_time" % task["id"]))
+    return {
+        "id": task["id"],
+        "label": task["label"],
+        "enabled": enabled,
+        "time": time_text or task["default_time"],
+        "last_run": state.get(task["id"]) or None,
+    }
+
+
+def v21_scheduled_list():
+    """[{id, label, enabled, time, last_run}, ...] — সব scheduled কাজ।"""
+    try:
+        cfg = _v21_cfg()
+        state = _v21_sched_state()
+        return [_v21_sched_entry(task, cfg, state)
+                for task in _V21_SCHEDULED_TASKS]
+    except Exception:
+        return []
+
+
+def v21_scheduled_toggle(task_id, enabled=None, time_str=None):
+    """কাজ চালু/বন্ধ ও/বা সময় বদল। enabled ও time_str দুটোই None হলে
+    চালু/বন্ধ উল্টে দেয়। morning_study সরাসরি config morning_study-র
+    সঙ্গে sync (একটাই key, আলাদা কপি নয়)।"""
+    try:
+        task = _v21_sched_task(task_id)
+        if task is None:
+            return {"ok": False,
+                    "message": "এই নামের scheduled কাজ নেই গো: %s"
+                               % str(task_id or "")}
+        cfg = _v21_cfg()
+        state = _v21_sched_state()
+        current = _v21_sched_entry(task, cfg, state)
+
+        new_time = None
+        if time_str is not None:
+            new_time = _v21_parse_hhmm(time_str)
+            if new_time is None:
+                return {"ok": False, "id": task["id"],
+                        "message": ("সময়টা HH:MM আকারে দাও গো (যেমন 07:00) — "
+                                    "কিছু বদলাইনি।")}
+
+        if enabled is None and time_str is None:
+            new_enabled = not current["enabled"]
+        elif enabled is None:
+            new_enabled = current["enabled"]
+        else:
+            new_enabled = _v21_bool(enabled, current["enabled"])
+
+        cfg[task["config_key"]] = new_enabled
+        if new_time is not None:
+            cfg["sched_%s_time" % task["id"]] = new_time
+        if not _v21_save_cfg(cfg):
+            return {"ok": False, "id": task["id"],
+                    "message": "Scheduled সেটিং সেভ করতে পারলাম না গো।"}
+
+        entry = _v21_sched_entry(task, _v21_cfg(), state)
+        entry["ok"] = True
+        entry["message"] = ("%s এখন %s, সময় %s গো।"
+                            % (task["label"],
+                               "চালু" if entry["enabled"] else "বন্ধ",
+                               entry["time"]))
+        return entry
+    except Exception:
+        return {"ok": False, "message": "Scheduled সেটিং বদলাতে পারলাম না গো।"}
+
+
+def _v21_now(now=None):
+    """now datetime নেয় (test-যোগ্য); না দিলে এখনকার সময়।"""
+    try:
+        if now is None:
+            return datetime.now()
+        if isinstance(now, datetime):
+            return now
+        if isinstance(now, date):
+            return datetime(now.year, now.month, now.day)
+        text = str(now).strip()
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.strptime(text, fmt)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return datetime.now()
+
+
+def v21_scheduled_due(now=None):
+    """এখন চলার মতো কাজের id-র তালিকা: enabled, নির্ধারিত সময় পেরিয়েছে,
+    আর আজ এখনো চলেনি।"""
+    try:
+        moment = _v21_now(now)
+        today = moment.date().isoformat()
+        now_minutes = moment.hour * 60 + moment.minute
+        due = []
+        for entry in v21_scheduled_list():
+            if not entry["enabled"] or entry["last_run"] == today:
+                continue
+            parsed = _v21_parse_hhmm(entry["time"])
+            if parsed is None:
+                continue
+            hour, minute = (int(part) for part in parsed.split(":"))
+            if now_minutes >= hour * 60 + minute:
+                due.append(entry["id"])
+        return due
+    except Exception:
+        return []
+
+
+def _v21_diary_review_text(moment):
+    """আজকের (moment-এর দিনের) ডায়েরি লেখা, না থাকলে সৎ ফাঁকা বার্তা।"""
+    try:
+        today = moment.date().isoformat()
+        entries = load_json(_v21_data_path(_V21_DIARY_FILE), [])
+        if not isinstance(entries, list):
+            entries = []
+        todays = [e for e in entries if isinstance(e, dict)
+                  and str(e.get("date") or "") == today
+                  and str(e.get("what") or "").strip()]
+        if not todays:
+            return ("আজকের ডায়েরিতে এখনো কিছু লেখা নেই গো, %s। "
+                    "কিছু কাজ হলে আমি লিখে রাখবো।" % _v21_address())
+        lines = ["আজকের ডায়েরি, %s:" % _v21_address()]
+        for entry in todays:
+            line = "• %s %s" % (str(entry.get("time") or "").strip(),
+                                str(entry.get("what") or "").strip())
+            result = str(entry.get("result") or "").strip()
+            if result:
+                line += " — " + result
+            lines.append(line.strip())
+        return "\n".join(lines)
+    except Exception:
+        return "ডায়েরিটা এখন দেখতে পারলাম না গো।"
+
+
+def _v21_run_scheduled_task(task_id, moment):
+    """একটা scheduled কাজ guard দিয়ে চালায়; (সফল?, বার্তা) ফেরত।"""
+    try:
+        if task_id == "morning_study":
+            fn = globals().get("v2_morning_study")
+            if not callable(fn):
+                return False, "সকালের পড়ার ব্যবস্থাটা এখন পাচ্ছি না গো।"
+            return True, str(fn(force=True) or "").strip() \
+                or "সকালের পড়া তৈরি হলো না গো।"
+        if task_id == "day_summary":
+            fn = globals().get("v2_day_summary")
+            if not callable(fn):
+                return False, "দিন-শেষের হিসাবের ব্যবস্থাটা এখন পাচ্ছি না গো।"
+            return True, str(fn() or "").strip() \
+                or "দিনের হিসাব তৈরি হলো না গো।"
+        if task_id == "prayer_routine":
+            fn = globals().get("v2_prayer_routine")
+            if not callable(fn):
+                return False, "নামাজ ধরে রুটিনের ব্যবস্থাটা এখন পাচ্ছি না গো।"
+            return True, str(fn() or "").strip() \
+                or "রুটিন তৈরি হলো না গো।"
+        if task_id == "diary_review":
+            return True, _v21_diary_review_text(moment)
+        return False, "এই scheduled কাজটা চিনি না গো।"
+    except Exception as exc:
+        return False, _v21_sanitize(
+            "Scheduled কাজটা চালাতে পারলাম না গো (%s)।" % exc)
+
+
+def v21_scheduled_run_due(now=None):
+    """Due কাজগুলো চালায় — প্রতিটা দিনে একবারই। queue_toast + diary log।
+    {ok, ran: [ids], messages: {id: বার্তা}}"""
+    lock = _v21_lock(_V21_SCHED_RUNTIME)
+    acquired = False
+    try:
+        if lock is not None:
+            acquired = lock.acquire(timeout=30)
+            if not acquired:
+                return {"ok": False, "ran": [], "messages": {}}
+        moment = _v21_now(now)
+        today = moment.date().isoformat()
+        labels = {task["id"]: task["label"] for task in _V21_SCHEDULED_TASKS}
+        ran = []
+        messages = {}
+        all_ok = True
+        for task_id in v21_scheduled_due(moment):
+            success, message = _v21_run_scheduled_task(task_id, moment)
+            all_ok = all_ok and success
+            ran.append(task_id)
+            messages[task_id] = message
+            # ব্যর্থ হলেও আজকের জন্য চলা ধরা হয় — প্রতি মিনিটে আবার
+            # চেষ্টা করে toast-এ ভাসিয়ে দেব না
+            state = _v21_sched_state()
+            state[task_id] = today
+            _v21_save_state(_V21_SCHED_STATE_FILE, state)
+            try:
+                toast = globals().get("queue_toast")
+                if callable(toast):
+                    toast(labels.get(task_id, task_id), message[:1000])
+            except Exception:
+                pass
+            try:
+                diary_add = globals().get("v2_diary_add")
+                if callable(diary_add):
+                    diary_add("Scheduled কাজ: %s" % labels.get(task_id, task_id),
+                              "চালানো হয়েছে" if success else "চালাতে পারিনি")
+                else:
+                    log_change("Scheduled কাজ চালানো হয়েছে: %s" % task_id)
+            except Exception:
+                pass
+        return {"ok": all_ok, "ran": ran, "messages": messages}
+    except Exception:
+        return {"ok": False, "ran": [], "messages": {}}
+    finally:
+        if acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
+def _v21_scheduler_loop():
+    while not _V21_SCHED_RUNTIME.get("stop"):
+        try:
+            v21_scheduled_run_due()
+        except Exception:
+            pass
+        _v21_sleep_interruptible(_V21_SCHED_RUNTIME, 60)
+
+
+def v21_scheduler_start():
+    """Daemon thread-এ প্রতি ৬০ সেকেন্ডে run_due। আগেই চললে আবার নয়।
+    ফেরত: এখন চলছে কিনা (bool)।"""
+    try:
+        if _v21_thread_alive(_V21_SCHED_RUNTIME):
+            return True
+        _V21_SCHED_RUNTIME["stop"] = False
+        thread = threading.Thread(target=_v21_scheduler_loop,
+                                  name="v21-scheduler", daemon=True)
+        _V21_SCHED_RUNTIME["thread"] = thread
+        thread.start()
+        return True
+    except Exception:
+        return False
+
+
+def v21_scheduler_stop():
+    """Flag দিয়ে scheduler থামায় (test-এর জন্য)। ফেরত: চলছিল কিনা।"""
+    try:
+        was_running = _v21_thread_alive(_V21_SCHED_RUNTIME)
+        _V21_SCHED_RUNTIME["stop"] = True
+        return was_running
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------
+# Entry point — chat ও API
+# ---------------------------------------------------------------------
+
+def _v21_telegram_status_text():
+    status = v21_telegram_status()
+    lines = [
+        "টেলিগ্রাম অবস্থা, %s:" % _v21_address(),
+        "• বসানো: %s" % ("হ্যাঁ" if status["configured"] else "না"),
+        "• চালু করা: %s" % ("হ্যাঁ" if status["enabled"] else "না"),
+        "• এখন শুনছি: %s" % ("হ্যাঁ" if status["running"] else "না"),
+        status["message"],
+    ]
+    return "\n".join(lines)
+
+
+def _v21_scheduled_list_text():
+    lines = ["নিজে থেকে করা কাজের তালিকা, %s:" % _v21_address()]
+    for entry in v21_scheduled_list():
+        lines.append(
+            "• %s — %s, সময় %s%s"
+            % (entry["label"],
+               "চালু" if entry["enabled"] else "বন্ধ",
+               entry["time"],
+               (" (শেষ চলেছে %s)" % entry["last_run"])
+               if entry["last_run"] else ""))
+    lines.append("সময় বদলাতে বা চালু/বন্ধ করতে সেটিংস থেকে বলো গো।")
+    return "\n".join(lines)
+
+
+def v21_handle_c(text, low):
+    """Chat trigger: Telegram অবস্থা / scheduled তালিকা। অন্য কিছুতে None।"""
+    try:
+        raw = str(text or "").strip()
+        lowered = str(low or raw).strip().lower()
+        if ("টেলিগ্রাম অবস্থা" in raw or "telegram অবস্থা" in lowered
+                or "telegram status" in lowered):
+            return _v21_telegram_status_text()
+        if ("scheduled কাজ দেখাও" in lowered or "সময়সূচি দেখাও" in raw
+                or "নিজে থেকে কাজের তালিকা" in raw):
+            return _v21_scheduled_list_text()
+        return None
+    except Exception:
+        return None
+
+
+def v21_api_c(action, data):
+    """API action: telegram_* / scheduled_*। অজানা action-এ None।"""
+    try:
+        name = str(action or "").strip()
+        payload = data if isinstance(data, dict) else {}
+        if name == "telegram_status":
+            return v21_telegram_status()
+        if name == "telegram_save":
+            return v21_telegram_save(
+                token=payload.get("token") if "token" in payload else None,
+                chat_id=(payload.get("chat_id")
+                         if "chat_id" in payload else None),
+                enabled=(payload.get("enabled")
+                         if "enabled" in payload else None),
+            )
+        if name == "telegram_start":
+            started = v21_telegram_start()
+            status = v21_telegram_status()
+            return {
+                "ok": started,
+                "configured": status["configured"],
+                "enabled": status["enabled"],
+                "running": status["running"],
+                "chat_id_set": status["chat_id_set"],
+                "message": (status["message"] if started else
+                            "Telegram চালু করা গেল না গো। " + status["message"]),
+            }
+        if name == "telegram_poll_once":
+            return v21_telegram_poll_once(
+                timeout=payload.get("timeout", 5))
+        if name == "scheduled_list":
+            return {"ok": True, "tasks": v21_scheduled_list()}
+        if name == "scheduled_toggle":
+            return v21_scheduled_toggle(
+                payload.get("id") or payload.get("task_id"),
+                enabled=(payload.get("enabled")
+                         if "enabled" in payload else None),
+                time_str=(payload.get("time") if "time" in payload
+                          else payload.get("time_str")),
+            )
+        if name == "scheduled_run_due":
+            return v21_scheduled_run_due(now=payload.get("now"))
+        return None
+    except Exception as exc:
+        token, _chat_id, _enabled = _v21_tg_config()
+        return {"ok": False,
+                "message": _v21_sanitize(
+                    "কাজটা করতে পারলাম না গো (%s)।" % exc, token)}
+
+
 HTML = r"""<!DOCTYPE html>
 <html lang="bn"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -17396,6 +20214,29 @@ body.guest #pane-memory,body.guest #convowrap,body.guest #rightcol{display:none!
   · Voice Guardian (পরীক্ষামূলক) <label><input type="checkbox" id="voiceguardian" onchange="api('/api/settings',{voice_guardian:this.checked})"> চালু</label></div>
   <div style="display:flex;gap:6px"><input id="ytkey" type="password" placeholder="YouTube Data API key (ফ্রি, চ্যাটে পাঠাবে না)" style="flex:1"><button onclick="api('/api/settings',{youtube_api_key:document.getElementById('ytkey').value}).then(function(){document.getElementById('ytkey').value='';alert('সেভ হয়েছে')})">সেভ</button></div>
   <div class="hint">টাইপিং গতি মাপতে <a href="/typing" target="_blank">/typing পেজ</a> খোলো।</div>
+  <hr>
+  <div class="secttl">🧠 v2.1 — আমার brain.md (নিয়মের ফাইল)</div>
+  <textarea id="braintext" rows="6" style="width:100%" placeholder="brain.md-এর নিয়ম এখানে লেখো"></textarea>
+  <div style="display:flex;gap:6px;flex-wrap:wrap"><button onclick="v21BrainLoad()">brain আনো</button><button onclick="v21BrainSave()">brain সেভ করো</button><button onclick="v21BrainHistory()">ইতিহাস দেখো</button></div>
+  <div id="brainmsg" class="statline"></div>
+  <div class="secttl" style="margin-top:10px">📚 আমার নোট খোঁজা (RAG-lite, শুধু এই ল্যাপটপে)</div>
+  <input id="ragfolders" type="text" placeholder="ফোল্ডারের পথ, কমা দিয়ে (ফাঁকা = নিজের notes/data)" style="width:100%;margin-bottom:6px">
+  <div style="display:flex;gap:6px;flex-wrap:wrap"><button onclick="v21RagFolders()">ফোল্ডার সেভ</button><button onclick="v21RagRebuild()">index আবার বানাও</button></div>
+  <div style="display:flex;gap:6px;margin-top:6px"><input id="ragq" type="text" placeholder="নোটে কী খুঁজবে?" style="flex:1"><button onclick="v21RagAsk()">খোঁজো</button></div>
+  <div id="ragmsg" class="statline" style="white-space:pre-wrap"></div>
+  <div class="secttl" style="margin-top:10px">👥 টিম বোর্ড (গবেষক/লেখক/কোডার/যাচাইকারী)</div>
+  <div style="display:flex;gap:6px"><input id="teamtitle" type="text" placeholder="বড় কাজটা লেখো" style="flex:1"><button onclick="v21TeamCreate()">টিম দিয়ে করো</button><button onclick="v21TeamBoard()">বোর্ড দেখো</button></div>
+  <div id="teamboard" class="statline" style="white-space:pre-wrap"></div>
+  <div class="secttl" style="margin-top:10px">🔁 ওয়ার্কফ্লো (গবেষণা→সারাংশ→বলা→সেভ)</div>
+  <div style="display:flex;gap:6px"><input id="wftopic" type="text" placeholder="বিষয়" style="flex:1"><input id="wfsend" type="text" placeholder="কাকে পাঠাবে (ঐচ্ছিক, অনুমতি লাগবে)" style="flex:1"><button onclick="v21Workflow()">চালাও</button></div>
+  <div id="wfmsg" class="statline" style="white-space:pre-wrap"></div>
+  <div class="secttl" style="margin-top:10px">✈️ Telegram ফোন-রিমোট</div>
+  <input id="tgtoken" type="password" placeholder="Bot token (চ্যাটে পাঠাবে না, শুধু এখানে)" style="width:100%;margin-bottom:6px">
+  <div style="display:flex;gap:6px"><input id="tgchat" type="text" placeholder="নিজের chat id" style="flex:1"><label><input type="checkbox" id="tgenabled"> চালু</label><button onclick="v21TgSave()">সেভ</button><button onclick="v21TgStatus()">অবস্থা</button></div>
+  <div id="tgmsg" class="statline"></div>
+  <div class="secttl" style="margin-top:10px">⏰ নিজে থেকে কাজ (scheduled)</div>
+  <div id="schedlist" class="statline"></div>
+  <button onclick="v21SchedLoad()">তালিকা আনো</button>
   <div style="font-size:13px;margin-top:12px">গলার টোন:
    <select id="tonepreset" onchange="saveTone()"><option>মিষ্টি</option><option>স্বাভাবিক</option><option>প্রাণবন্ত</option></select>
   </div>
@@ -18144,6 +20985,18 @@ async function testKey(){
  document.getElementById('keymsg').textContent='টেস্ট হচ্ছে… একটু অপেক্ষা করো';
  const j=await api('/api/testkey',{});
  document.getElementById('keymsg').textContent=j.message;}
+async function v21BrainLoad(){try{const r=await api('/api/v2',{action:'brain_get',data:{}});document.getElementById('braintext').value=r.text||'';document.getElementById('brainmsg').textContent=r.ok?'brain আনা হয়েছে':'brain আনা গেল না'}catch(e){document.getElementById('brainmsg').textContent='brain আনা গেল না'}}
+async function v21BrainSave(){try{const r=await api('/api/v2',{action:'brain_save',data:{text:document.getElementById('braintext').value,note:'settings'}});document.getElementById('brainmsg').textContent=r.message||(r.ok?'সেভ হয়েছে':'সেভ হয়নি')}catch(e){document.getElementById('brainmsg').textContent='সেভ হয়নি'}}
+async function v21BrainHistory(){try{const r=await api('/api/v2',{action:'brain_history',data:{}});const h=(r.history||[]).map(function(x,i){return (i+1)+'. '+(x.ts||'')+' '+(x.note||'')}).join('\n');document.getElementById('brainmsg').textContent=h||'ইতিহাস ফাঁকা'}catch(e){}}
+async function v21RagFolders(){try{const v=document.getElementById('ragfolders').value;const r=await api('/api/v2',{action:'rag_folders_set',data:{folders:v}});document.getElementById('ragmsg').textContent=r.message||JSON.stringify(r)}catch(e){}}
+async function v21RagRebuild(){document.getElementById('ragmsg').textContent='index বানাচ্ছি…';try{const r=await api('/api/v2',{action:'rag_rebuild',data:{}});document.getElementById('ragmsg').textContent=r.message||JSON.stringify(r)}catch(e){document.getElementById('ragmsg').textContent='index বানানো গেল না'}}
+async function v21RagAsk(){const q=document.getElementById('ragq').value;document.getElementById('ragmsg').textContent='খুঁজছি…';try{const r=await api('/api/v2',{action:'rag_answer',data:{query:q}});document.getElementById('ragmsg').textContent=r.answer||r.text||r.message||JSON.stringify(r)}catch(e){document.getElementById('ragmsg').textContent='খোঁজা গেল না'}}
+async function v21TeamCreate(){const t=document.getElementById('teamtitle').value;try{const r=await api('/api/v2',{action:'team_create',data:{title:t,run:true}});document.getElementById('teamboard').textContent=r.message||'টিম কাজ শুরু করেছে';setTimeout(v21TeamBoard,1500)}catch(e){}}
+async function v21TeamBoard(){try{const r=await api('/api/v2',{action:'team_board',data:{}});document.getElementById('teamboard').textContent=r.board||r.text||JSON.stringify(r)}catch(e){}}
+async function v21Workflow(){const t=document.getElementById('wftopic').value;const sd=document.getElementById('wfsend').value;document.getElementById('wfmsg').textContent='ওয়ার্কফ্লো চলছে…';try{const r=await api('/api/v2',{action:'workflow_run',data:{topic:t,send_to:sd}});document.getElementById('wfmsg').textContent=(r.message||'')+'\n'+(r.summary||'')}catch(e){document.getElementById('wfmsg').textContent='ওয়ার্কফ্লো চলল না'}}
+async function v21TgSave(){const body={telegram_enabled:document.getElementById('tgenabled').checked};const tk=document.getElementById('tgtoken').value.trim();const ch=document.getElementById('tgchat').value.trim();if(tk)body.telegram_bot_token=tk;if(ch)body.telegram_chat_id=ch;try{const r=await api('/api/settings',body);document.getElementById('tgtoken').value='';document.getElementById('tgmsg').textContent=r.message||(r.ok?'সেভ হয়েছে':'সেভ হয়নি')}catch(e){document.getElementById('tgmsg').textContent='সেভ হয়নি'}}
+async function v21TgStatus(){try{const r=await api('/api/v2',{action:'telegram_status',data:{}});document.getElementById('tgmsg').textContent=r.message||JSON.stringify(r)}catch(e){}}
+async function v21SchedLoad(){try{const r=await api('/api/v2',{action:'scheduled_list',data:{}});const box=document.getElementById('schedlist');box.textContent='';(r.tasks||r.scheduled||[]).forEach(function(t){const row=document.createElement('div');const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!t.enabled;cb.onchange=function(){api('/api/v2',{action:'scheduled_toggle',data:{id:t.id,enabled:cb.checked}})};row.appendChild(cb);row.appendChild(document.createTextNode(' '+(t.label||t.id)+' — '+(t.time||'')+(t.last_run?(' · শেষ: '+t.last_run):'')));box.appendChild(row)})}catch(e){}}
 async function micDiag200(){try{const r=await api('/api/v2',{action:'mic_diagnostic',data:{}});alert((r&&r.message)||JSON.stringify(r))}catch(e){alert('মাইক রিপোর্ট আনা গেল না')}}
 function mic(){
  try{stopSpeak()}catch(e){} /* v1.4 #113 barge-in: মাইক শুরু হলেই বলা থামবে */
@@ -18314,7 +21167,7 @@ armIdle();
  document.getElementById('voicestat').textContent=s.voice_engine?('ভালো গলা চলছে: '+s.voice_engine):(s.voice_edge?'ভালো গলা বসানো আছে — টেস্ট করে দেখো':'ভালো গলার টুল এখনো বসেনি — Sokhi আবার চালালে পেছনে বসবে; টেস্ট বোতামে আসল গলা যাচাই হবে');
  const ve=document.getElementById('voiceengine');if(ve)ve.textContent=s.voice_engine?('গলা: '+s.voice_engine):'';
  if(s.voice_rate!=null){const vr=parseFloat(s.voice_rate);if(!isNaN(vr)){window.voiceRate=vr;const vel=document.getElementById('voicerate');if(vel)vel.value=vr;const vlbl=document.getElementById('voicerateval');if(vlbl)vlbl.textContent=vr.toFixed(2)+'×'}}
- document.getElementById('callname').value=s.call_name||'';var _ms=document.getElementById('morningstudy');if(_ms)_ms.checked=!!s.morning_study;var _vg=document.getElementById('voiceguardian');if(_vg)_vg.checked=!!s.voice_guardian;
+ document.getElementById('callname').value=s.call_name||'';var _ms=document.getElementById('morningstudy');if(_ms)_ms.checked=!!s.morning_study;var _vg=document.getElementById('voiceguardian');if(_vg)_vg.checked=!!s.voice_guardian;var _tg=document.getElementById('tgenabled');if(_tg)_tg.checked=!!s.telegram_enabled;try{v21SchedLoad()}catch(e){} try{v21TeamBoard()}catch(e){}
  document.getElementById('tonepreset').value=s.tts_preset||'মিষ্টি';
  if(s.update_url)document.getElementById('updateurl').value=s.update_url;
   try{loadQR()}catch(e){}
@@ -20255,7 +23108,7 @@ class Handler(BaseHTTPRequestHandler):
                                "knowledge": len(load_json(KNOW_FILE, {})),
                                "auto_upgrade": bool(get_config().get("auto_self_upgrade", True)),
                                "voice_engine": tts_engine_status(), "voice_rate": _clamp_voice_rate(get_config().get("voice_rate", 1.0)),
-                               "tts_preset": get_config().get("tts_preset", "মিষ্টি"), "tts_voice": get_config().get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": get_config().get("browser_voice", ""), "tts_engine": get_config().get("tts_engine", "edge"), "gemini_voice": get_config().get("gemini_voice", "Aoede"), "call_name": get_config().get("call_name", ""), "update_url_set": bool(get_config().get("update_url")), "voice_edge": bool(shutil.which("edge-tts") or shutil.which("edge-tts.exe")), "key_set": bool(get_config().get("gemini_api_key")), "foundation": foundation_status(), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": get_config().get("reply_style", "স্বাভাবিক"), "quiet_start": get_config().get("quiet_start", ""), "quiet_end": get_config().get("quiet_end", ""), "reply_language": get_config().get("reply_language", "বাংলা"), "wake_word": bool(get_config().get("wake_word", False)), "echo_guard": bool(get_config().get("echo_guard", True)), "dim_start": get_config().get("dim_start", ""), "dim_end": get_config().get("dim_end", ""), "dim_level": get_config().get("dim_level", 0.6), "gemini_model": get_config().get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": get_config().get("gemini_model_mode", "auto"), "guest_mode": bool(get_config().get("guest_mode")), "orb_style": get_config().get("orb_style", "blue"), "en_practice": bool(get_config().get("en_practice")), "brain": "smart" if bool(get_config().get("gemini_api_key")) else "offline", "teacher_active": _teacher_public_state()[0], "teacher_label": _teacher_public_state()[1], "youtube_key_set": bool(get_config().get("youtube_api_key")), "morning_study": bool(get_config().get("morning_study", True)), "voice_guardian": bool(get_config().get("voice_guardian", False)), "mic_diagnostic": v2_mic_diagnostic()})
+                               "tts_preset": get_config().get("tts_preset", "মিষ্টি"), "tts_voice": get_config().get("tts_voice", "bn-BD-NabanitaNeural"), "browser_voice": get_config().get("browser_voice", ""), "tts_engine": get_config().get("tts_engine", "edge"), "gemini_voice": get_config().get("gemini_voice", "Aoede"), "call_name": get_config().get("call_name", ""), "update_url_set": bool(get_config().get("update_url")), "voice_edge": bool(shutil.which("edge-tts") or shutil.which("edge-tts.exe")), "key_set": bool(get_config().get("gemini_api_key")), "foundation": foundation_status(), "exam_active": exam_active(), "agents_active": sum(1 for j in AGENT_JOBS if j["status"] == "চলছে"), "reply_style": get_config().get("reply_style", "স্বাভাবিক"), "quiet_start": get_config().get("quiet_start", ""), "quiet_end": get_config().get("quiet_end", ""), "reply_language": get_config().get("reply_language", "বাংলা"), "wake_word": bool(get_config().get("wake_word", False)), "echo_guard": bool(get_config().get("echo_guard", True)), "dim_start": get_config().get("dim_start", ""), "dim_end": get_config().get("dim_end", ""), "dim_level": get_config().get("dim_level", 0.6), "gemini_model": get_config().get("gemini_model", "gemini-3.8-flash"), "gemini_model_mode": get_config().get("gemini_model_mode", "auto"), "guest_mode": bool(get_config().get("guest_mode")), "orb_style": get_config().get("orb_style", "blue"), "en_practice": bool(get_config().get("en_practice")), "brain": "smart" if bool(get_config().get("gemini_api_key")) else "offline", "teacher_active": _teacher_public_state()[0], "teacher_label": _teacher_public_state()[1], "youtube_key_set": bool(get_config().get("youtube_api_key")), "morning_study": bool(get_config().get("morning_study", True)), "voice_guardian": bool(get_config().get("voice_guardian", False)), "mic_diagnostic": v2_mic_diagnostic(), "telegram_configured": bool(get_config().get("telegram_bot_token") and get_config().get("telegram_chat_id")), "telegram_enabled": bool(get_config().get("telegram_enabled", False)), "rag_folders": v21_rag_folders(), "scheduled": v21_scheduled_list(), "brain_set": (DATA / "brain.md").exists()})
         if self.path == "/api/memory":
             if not self._pin_ok():
                 return self._json({"error": "pin"}, 403)
@@ -20362,11 +23215,23 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": True, "rules": _prev})
                 if _act == "rules_snapshot":
                     return self._json({"ok": True, "saved": v2_rules_snapshot(rules_text(), str(_d.get("note") or "হাতে সেভ"))})
+                if _act == "brain_rollback":
+                    _prev = v2_rules_rollback(int(_d.get("index", 0)))
+                    if _prev is None:
+                        return self._json({"ok": False, "error": "ওই ইতিহাসটা পেলাম না।"})
+                    _ok, _msg = v21_brain_save(_prev, "brain rollback")
+                    return self._json({"ok": _ok, "message": _msg, "text": _prev if _ok else ""})
                 _out = v2_api_a(_act, _d)
                 if _out is None:
                     _out = v2_api_b(_act, _d)
                 if _out is None:
                     _out = v2_api_c(_act, _d)
+                if _out is None:
+                    _out = v21_api_a(_act, _d)
+                if _out is None:
+                    _out = v21_api_b(_act, _d)
+                if _out is None:
+                    _out = v21_api_c(_act, _d)
                 if _out is None:
                     return self._json({"ok": False, "error": "অজানা v2 action"}, 404)
                 return self._json(_out)
@@ -20387,6 +23252,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body_bytes)
             return
         if self.path == "/api/settings":
+            if any(_k in data for _k in ("telegram_bot_token", "telegram_chat_id", "telegram_enabled")):
+                _res = v21_telegram_save(
+                    token=data.get("telegram_bot_token") if "telegram_bot_token" in data else None,
+                    chat_id=data.get("telegram_chat_id") if "telegram_chat_id" in data else None,
+                    enabled=data.get("telegram_enabled") if "telegram_enabled" in data else None)
+                try:
+                    if _res.get("ok") and get_config().get("telegram_enabled"):
+                        v21_telegram_start()
+                except Exception:
+                    pass
+                return self._json(_res)
             if "youtube_api_key" in data:
                 cfg = get_config(); cfg["youtube_api_key"] = str(data.get("youtube_api_key") or "").strip()[:200]; save_config(cfg)
                 return self._json({"ok": True, "youtube_key_set": bool(cfg["youtube_api_key"])})
@@ -20712,7 +23588,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 
 def main():
@@ -20777,9 +23653,23 @@ def main():
         log_change("আপগ্রেড: v1.9.4 — ফিক্স: (১) Windows app (WebView2) উইন্ডোতে mic/live voice চলত না (Web Speech API নেই) — MediaRecorder + /api/stt (Gemini) fallback, mic status + টেস্ট বোতাম; (২) পুরোনো শিক্ষক-সেশন সব বার্তাকে যাচাই-উত্তর ধরে আটকাত — প্রশ্ন/কমান্ড escape, ৩০-মিনিট idle expiry, 'পড়া চলছে' chip + থামানোর বোতাম")
         register_capability("v200-consolidated", "v2.0: ১৭ NEW (persona, voice-shape, shortcut, নিয়ম-ইতিহাস/rollback, ডায়েরি, সকালের পড়া+৫MCQ, টাইপিং গতি, দোয়া মাসুরা, সার্কুলার-যোগ্যতা, নামাজ-রুটিন, দিনের হিসাব, কমেন্ট খসড়া, SEO, বহুভাষা প্যাক, আয়-খরচ+মাসিক রিপোর্ট, ভিডিও প্যাক, ডুপ্লিকেট ধরা) + MAYA (Downloads/Desktop গুছানো অনুমতি-gate, আস্তে/জোরে বলো, brightness, গলা বেছে নেওয়া, Voice Guardian হালকা default OFF) + মাইক diagnostic")
         log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
+        register_capability("v210-agent-learnings", "v2.1: ৪ AI-agent ভিডিওর শেখা — personal নোট খোঁজা RAG-lite (local BM25 index, সূত্র দেখায়), brain.md নিয়ম-ফাইল (প্রতিটি Gemini উত্তরে + ইতিহাস/rollback), টিম বোর্ড (গবেষক/লেখক/কোডার/যাচাইকারী live status), ওয়ার্কফ্লো research→summary→speak→save (পাঠানোতে অনুমতি-gate, auto-send নেই), Telegram ফোন-রিমোট (নিজের chat-ই শুধু, ধ্বংসাত্মকে অনুমতি), scheduled proactive কাজের তালিকা এক জায়গায়")
+        log_change("আপগ্রেড: v2.1.0 — AI-agent ভিডিও থেকে শেখা: RAG-lite নোট-খোঁজা+সূত্র, brain.md, টিম বোর্ড, ওয়ার্কফ্লো chain, Telegram রিমোট, scheduled কাজ")
         register_capability("v195-rerelease", "v1.9.4-এর একই ফিক্স (app-উইন্ডো mic/STT fallback + শিক্ষক-সেশন ফাঁদ-মুক্তি) — কোডে নতুন বদল নেই, শুধু সংস্করণ-সংখ্যা")
         log_change("আপগ্রেড: v1.9.5 — 1.9.4-এর একই ফিক্স, সংখ্যা-সংঘর্ষ এড়াতে পুনঃপ্রকাশ (ল্যাপটপের দৈনিক সংস্করণ-শৃঙ্খল আগেই 1.9.4 দেখানোয় updater 1.9.4 নিত না; কোড হুবহু একই)")
     register_capability("core", "কথা, স্মৃতি, PC কমান্ড, আবহাওয়া, খবর, ওয়েব সার্চ")
+    try:
+        v21_brain_get()  # v2.1: brain.md না থাকলে template বানাও
+    except Exception:
+        pass
+    try:
+        v21_telegram_start()  # v2.1: token+chat+enabled থাকলেই চলবে
+    except Exception:
+        pass
+    try:
+        v21_scheduler_start()  # v2.1: scheduled proactive কাজ
+    except Exception:
+        pass
     daily_release_if_due()
     pin = get_pin()
     print("=" * 58)
