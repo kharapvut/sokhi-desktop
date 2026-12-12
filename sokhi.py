@@ -13154,6 +13154,377 @@ def _v193_try(text, low, mem):
     return None
 
 
+# -*- coding: utf-8 -*-
+# =============================================================================
+# Desktop Sokhi v2.3.0 — frag_understand: Bangla/Banglish কথা-বোঝা উন্নতি
+# -----------------------------------------------------------------------------
+# সমস্যা: Monir Banglish-এ ছোট নির্দেশ দিলে ("ajker khobor dao") বিদ্যমান
+# routing-এর বেশিরভাগ pattern বাংলা শব্দ খোঁজে বলে মেলে না, কথা Gemini/
+# offline fallback-এ গিয়ে হারিয়ে যায়। এই fragment সেই ফাঁকটা ভরে:
+#   v23_normalize(text) -> স্বাভাবিক করা লেখা (Banglish শব্দ -> বাংলা রূপ)
+#   v23_intent(text)    -> (intent, confidence) অথবা None (কম নিশ্চিত হলে)
+#   v23_clarify(text)   -> সহজ বাংলায় ছোট জিজ্ঞাসা, ২টা বিকল্পসহ
+# Self-contained: শুধু stdlib re/unicodedata, কোনো data/key/network ছোঁয় না,
+# import-এ কোনো side-effect নেই।
+#
+# INTEGRATION NOTE (app/sokhi.py, v2.2.1-এ যাচাই করা আসল নাম/জায়গা):
+# 1) এই fragment handle_message (line ~13157)-এর আগে বসবে (অন্য frag-দের
+#    মতোই HTML-এর আগে হলেও চলবে, শুধু handle_message ডাকার আগেই define
+#    থাকতে হবে)।
+# 2) মূল text বদলে ফেলবে না — learn_from_text, সার্চ query, মনে-রাখার
+#    বিষয়বস্তুতে আসল লেখাই লাগে। normalize শুধু intent চেনার জন্য।
+# 3) Dispatch বসবে handle_message-এর একদম শেষ দিকে, সব বিদ্যমান handler
+#    (v22/v21/v2_handle_*, rules/agents/away, n8_handle, fullforms_handle,
+#    daily_handle, pc_open inline, খবর/আবহাওয়া/সময় inline, teacher_handle,
+#    study/jobprep pack) None ফেরত দেওয়ার পর, কিন্তু
+#    `cached = knowledge_get(text)` / `smart = ask_gemini(text, mem)`-এর
+#    আগে। কারণ: বিদ্যমান handler যা পারে তা আগেই হয়ে যাবে (যেমন
+#    "খবর সাজিয়ে দাও" agents_handle-এর, "থামো" চলমান teacher session-এর);
+#    এই fallback শুধু Banglish/ভিন্ন-বানানে আটকে যাওয়া ছোট নির্দেশ ধরবে।
+#    v23_intent None দিলে আগের মতোই knowledge/Gemini পথে যাবে — আচরণ
+#    বদলাবে না।
+# 4) Intent -> বিদ্যমান handler (সব নাম কোডে যাচাই করা):
+#      news           -> get_news()
+#      weather        -> get_weather(get_config().get("city", "Dhaka"))
+#      time / date    -> f"ভাইয়া, এখন {now_str()}।"   (inline উত্তরের মতোই)
+#      youtube_open   -> pc_open("youtube খোলো")      (SITES-এ youtube আছে)
+#      song_play      -> আলাদা function নেই; handle_message-এর inline
+#                        YouTube অংশের মতো webbrowser.open(
+#                        "https://www.youtube.com/results?search_query="
+#                        + urllib.parse.quote(query)) — query না থাকলে
+#                        pc_open("youtube খোলো")। integrator চাইলে ওই
+#                        inline অংশটা function বানিয়ে দুই জায়গায় ডাকতে পারে।
+#      memory_recall  -> inline "কী কী মনে" অংশের মতো mem["facts"] তালিকা
+#                        (mem handle_message-এর ভেতরেই আছে)
+#      memory_save    -> learn_from_text(text, mem) — আসল text দিয়েই;
+#                        ওটা handle_message-এর শুরুতেই চলে এবং
+#                        "mone rekho" pattern ওতে আগেই আছে, তাই এই intent
+#                        মূলত safety-net।
+#      version        -> get_version() দিয়ে inline ভার্সন উত্তরের মতো
+#      pc_status      -> system_info()
+#      teach          -> teacher_handle(v23_normalize(text), normalized_low)
+#                        (normalized দিলে বিষয়-চেনা বাংলায় কাজ করে)
+#      agent_progress -> agents_handle("কতদূর হলো?", ...) বা সরাসরি
+#                        agents_status_text()
+#      study_progress -> study_progress_text()
+#      upgrade        -> self_upgrade() + check_core_update()
+#                        (inline "আপগ্রেড চেক" অংশের মতো)
+#      stop           -> কোনো handler নেই; ছোট স্বীকারোক্তি উত্তর দিলেই হবে
+#                        ("ঠিক আছে, থামলাম।")। PC বন্ধের নির্দেশ এখানে
+#                        আসবে না — v23_intent সেটায় None দেয়, যাতে
+#                        _pending_confirm confirmation gate-ই সিদ্ধান্ত নেয়।
+# 5) v23_clarify ব্যবহার: ask_gemini-ও ব্যর্থ হলে লম্বা offline তালিকার
+#    বদলে (বা তার আগে এক লাইনে) এই ছোট জিজ্ঞাসাটা দিলে Monir বুঝবে
+#    Sokhi ঠিক কোথায় আটকেছে। Gemini key থাকলে clarify আগে নয় —
+#    স্মার্ট মাথা আগে চেষ্টা করুক।
+# 6) নমুনা dispatch (handle_message-এর ভেতরে, knowledge_get-এর আগে):
+#        _v23 = v23_intent(text)
+#        if _v23:
+#            _intent, _conf = _v23
+#            if _intent == "news": return get_news()
+#            if _intent == "weather":
+#                return get_weather(get_config().get("city", "Dhaka"))
+#            ... (উপরের তালিকা অনুযায়ী) ...
+# =============================================================================
+
+import re as _v23_re
+import unicodedata as _v23_unicodedata
+
+# Banglish -> বাংলা: শুধু রোজকার ছোট নির্দেশে সত্যিই আসে এমন শব্দ।
+# অনুমান-ভরা বড় অভিধান নয়; অচেনা শব্দ যেমন আছে তেমনই থাকে।
+_V23_WORDS = {
+    # খবর / আবহাওয়া / সময়
+    "khobor": "খবর", "khabar": "খবর", "khabor": "খবর",
+    "abhawa": "আবহাওয়া", "abohawa": "আবহাওয়া", "abhaoa": "আবহাওয়া",
+    "weather": "আবহাওয়া",
+    "somoy": "সময়", "shomoy": "সময়", "somoiy": "সময়",
+    "tarikh": "তারিখ", "tarih": "তারিখ",
+    "ajker": "আজকের", "ajke": "আজকে", "aj": "আজ", "ekhon": "এখন",
+    "koyta": "কয়টা", "koita": "কয়টা", "koto": "কত", "kemon": "কেমন",
+    "kivabe": "কীভাবে", "ki": "কি", "keno": "কেন",
+    "sokal": "সকাল", "bikel": "বিকেল", "rat": "রাত", "din": "দিন",
+    # কাজের ক্রিয়া
+    "kholo": "খোলো", "khulo": "খোলো", "khule": "খুলে", "khola": "খোলা",
+    "bolo": "বলো", "boloto": "বলো তো", "dekhao": "দেখাও", "dekha": "দেখা",
+    "dao": "দাও", "daw": "দাও", "koro": "করো", "koroto": "করো তো",
+    "chalao": "চালাও", "bajao": "বাজাও", "shunao": "শোনাও", "shonao": "শোনাও",
+    "thamo": "থামো", "bondho": "বন্ধ", "shuru": "শুরু", "suru": "শুরু",
+    "shesh": "শেষ", "ses": "শেষ", "check": "চেক", "chek": "চেক",
+    "search": "সার্চ", "khujo": "খুঁজো", "khuje": "খুঁজে",
+    # গান / YouTube / পড়া
+    "gan": "গান", "gaan": "গান", "video": "ভিডিও", "bhidio": "ভিডিও",
+    "youtube": "youtube", "iutub": "youtube", "yutub": "youtube",
+    "pora": "পড়া", "poro": "পড়ো", "porbo": "পড়ব", "porar": "পড়ার",
+    "shekhao": "শেখাও", "shikhao": "শেখাও", "sekhao": "শেখাও",
+    "porao": "পড়াও", "shikhbo": "শিখব", "shikhte": "শিখতে",
+    "gonit": "গণিত", "ongko": "অঙ্ক", "bangla": "বাংলা",
+    "byakoron": "ব্যাকরণ", "bakkaron": "ব্যাকরণ",
+    "ingreji": "ইংরেজি", "english": "ইংরেজি", "biggan": "বিজ্ঞান",
+    "itihas": "ইতিহাস", "bhugol": "ভূগোল", "sadharon": "সাধারণ",
+    "gyan": "জ্ঞান", "porikkha": "পরীক্ষা", "mock": "মক", "test": "টেস্ট",
+    # স্মৃতি / নিজের কথা / PC
+    "mone": "মনে", "rekho": "রেখো", "rakho": "রাখো",
+    "rekhecho": "রেখেছ", "rekheso": "রেখেছ", "ache": "আছে", "ase": "আছে",
+    "tomar": "তোমার", "amar": "আমার", "amake": "আমাকে", "tumi": "তুমি",
+    "ami": "আমি", "sokhi": "সখী", "sakhi": "সখী",
+    "version": "ভার্সন", "varson": "ভার্সন", "bharson": "ভার্সন",
+    "obostha": "অবস্থা", "abostha": "অবস্থা", "system": "সিস্টেম",
+    "computer": "কম্পিউটার", "upgrade": "আপগ্রেড", "apgred": "আপগ্রেড",
+    "kotodur": "কতদূর", "ogrogoti": "অগ্রগতি", "holo": "হলো",
+    "kurigram": "কুড়িগ্রাম", "dhaka": "ঢাকা",
+    "bhalo": "ভালো", "valo": "ভালো", "acho": "আছ", "aso": "আছ",
+    "dhonnobad": "ধন্যবাদ", "salam": "সালাম",
+}
+
+# বাংলা বানান-ভিন্নতা এক রূপে আনা (pattern মেলানোর সুবিধায়)
+_V23_BN_VARIANTS = {
+    "কী": "কি", "ইউটিউব": "youtube", "ইউটিউবে": "youtube",
+    "আবহাওয়া": "আবহাওয়া", "সিস্টেমের": "সিস্টেম", "কম্পিউটারের": "কম্পিউটার",
+}
+
+_V23_PUNCT = _v23_re.compile(r"[!?？।.,;…\"'“”‘’()\[\]{}<>|/\\_=+*~`@#$%^&-]+")
+_V23_SPACE = _v23_re.compile(r"\s+")
+
+
+def v23_normalize(text):
+    """ছোট নির্দেশ স্বাভাবিক করা: অতিরিক্ত ফাঁক/বিরাম ঝাড়া, ল্যাটিন ছোট হরফ,
+    পরিচিত Banglish শব্দের বাংলা রূপ। অচেনা শব্দ ও আসল বিষয়বস্তু অক্ষত থাকে।
+    খালি/None দিলে "" ফেরত।"""
+    if not text:
+        return ""
+    s = _v23_unicodedata.normalize("NFC", str(text))
+    s = s.replace("‌", "").replace("‍", "")  # ZWNJ/ZWJ
+    s = _V23_PUNCT.sub(" ", s.lower())
+    s = _V23_SPACE.sub(" ", s).strip()
+    if not s:
+        return ""
+    out = []
+    for tok in s.split(" "):
+        core = tok.rstrip(":")
+        colon = ":" if tok.endswith(":") and core else ""
+        out.append(_V23_WORDS.get(core, _V23_BN_VARIANTS.get(core, core)) + colon)
+    return " ".join(out)
+
+
+# intent -> (শক্তিশালী বাক্যাংশ {phrase: score}, একক শব্দ {word: score})
+_V23_RULES = {
+    "news": ({"আজকের খবর": 0.95, "খবর দাও": 0.95, "খবর বলো": 0.9,
+              "খবর দেখাও": 0.9, "news": 0.85},
+             {"খবর": 0.68}),
+    "weather": ({"আবহাওয়া কেমন": 0.95, "আবহাওয়া দাও": 0.9,
+                 "আবহাওয়া বলো": 0.9, "আবহাওয়া দেখাও": 0.9},
+                {"আবহাওয়া": 0.78, "বৃষ্টি হবে": 0.7}),
+    "time": ({"সময় কত": 0.95, "কয়টা বাজে": 0.95, "এখন কয়টা": 0.9,
+              "সময় বলো": 0.9, "সময় দাও": 0.85},
+             {"সময়": 0.62}),
+    "date": ({"কত তারিখ": 0.95, "তারিখ কত": 0.95, "আজকে তারিখ": 0.9,
+              "আজকের তারিখ": 0.9, "তারিখ বলো": 0.9},
+             {"তারিখ": 0.68}),
+    "youtube_open": ({"youtube খোলো": 0.97, "youtube খুলে দাও": 0.97,
+                      "youtube চালাও": 0.9},
+                     {}),
+    "song_play": ({"গান চালাও": 0.95, "গান বাজাও": 0.95, "গান শোনাও": 0.9,
+                   "গান দাও": 0.8, "গান খোলো": 0.85},
+                  {"গান": 0.45}),
+    "memory_recall": ({"কি কি মনে রেখেছ": 0.97, "কি মনে রেখেছ": 0.95,
+                       "মনে রেখেছ কি": 0.9, "স্মৃতি দেখাও": 0.9,
+                       "কি কি মনে আছে": 0.9},
+                      {"স্মৃতি": 0.7}),
+    "memory_save": ({"মনে রেখো": 0.9, "মনে রাখো": 0.9}, {}),
+    "version": ({"ভার্সন কত": 0.95, "তোমার ভার্সন": 0.92, "ভার্সন বলো": 0.9,
+                 "ভার্সন দেখাও": 0.9},
+                {"ভার্সন": 0.72}),
+    "pc_status": ({"pc অবস্থা": 0.95, "pc র অবস্থা": 0.95, "কম্পিউটার অবস্থা": 0.92,
+                   "সিস্টেম অবস্থা": 0.92, "সিস্টেম দেখাও": 0.85,
+                   "pc কেমন আছে": 0.85},
+                  {"ram": 0.65, "cpu": 0.65}),
+    "teach": ({"শেখাও": 0.88, "পড়াও": 0.85, "শিখতে চাই": 0.88,
+               "পড়তে চাই": 0.85, "শেখা শুরু": 0.85, "পড়া শুরু": 0.8},
+              {}),
+    "agent_progress": ({"কতদূর হলো": 0.92, "এজেন্ট অবস্থা": 0.9,
+                        "কাজ কতদূর": 0.9},
+                       {"কতদূর": 0.66}),
+    "study_progress": ({"পড়ার অগ্রগতি": 0.95, "পড়া কতদূর": 0.92,
+                        "অগ্রগতি দেখাও": 0.88, "কতদূর এগিয়েছি": 0.9},
+                       {"অগ্রগতি": 0.7}),
+    "upgrade": ({"আপগ্রেড চেক": 0.97, "আপগ্রেড করো": 0.95,
+                 "নিজেকে আপগ্রেড": 0.95, "আপগ্রেড আছে": 0.88},
+                {"আপগ্রেড": 0.72}),
+    "stop": ({"থামো": 0.92, "শেষ করো": 0.8, "আজ থাক": 0.8, "stop": 0.9},
+             {}),
+}
+
+# এগুলো এলে এই fallback ধরবে না — বিদ্যমান বিশেষ handler/gate-এর কাজ
+_V23_GUARDS = (
+    "কম্পিউটার বন্ধ", "pc বন্ধ", "shutdown",      # confirmation gate
+    "খবর সাজিয়ে", "খবরের সারাংশ", "আমি যাচ্ছি",   # agents/away
+    "নতুন স্কিল", "সার্চ করো", "খুঁজে দাও",        # skill/web_search
+    "অটো আপগ্রেড",                                  # inline on/off অংশ
+)
+_V23_GREETINGS = {"কি খবর", "কি অবস্থা", "কেমন আছ", "কেমন আছো"}
+
+
+def _v23_scores(norm):
+    """সব intent-এর score, বেশি থেকে কম সাজানো [(intent, score), ...]"""
+    scores = []
+    for intent, (phrases, words) in _V23_RULES.items():
+        best = 0.0
+        for phrase, sc in phrases.items():
+            if phrase in norm:
+                best = max(best, sc)
+        for word, sc in words.items():
+            if word in norm:
+                best = max(best, sc)
+        if best:
+            scores.append((intent, round(best, 2)))
+    scores.sort(key=lambda kv: -kv[1])
+    return scores
+
+
+def v23_intent(text):
+    """সাধারণ ছোট নির্দেশের intent চেনা।
+    ফেরত (intent, confidence 0..1) অথবা None — কম নিশ্চিত, দ্ব্যর্থক
+    (দুটি intent প্রায় সমান), লম্বা বাক্য, বা বিশেষ handler-এর কাজ হলে
+    None, যাতে ভুল কাজ না হয়।"""
+    norm = v23_normalize(text)
+    if not norm or norm in _V23_GREETINGS:
+        return None
+    if any(g in norm for g in _V23_GUARDS):
+        return None
+    words = norm.split(" ")
+    # লম্বা বাক্যে খবর/সময় জাতীয় শব্দ থাকলেই নির্দেশ নয় (গল্প/প্রশ্ন হতে পারে);
+    # শেখাও/মনে রেখো-তে বিষয় লম্বা হতে পারে বলে ছাড় একটু বেশি।
+    if len(words) > 10 and "শেখাও" not in norm and "মনে রেখো" not in norm \
+            and "মনে রাখো" not in norm:
+        return None
+    # সময়+তারিখ একসঙ্গে চাইলে now_str() দুটোই দেয় — দ্ব্যর্থক নয়
+    if "সময়" in norm and "তারিখ" in norm and len(words) <= 8:
+        return ("time", 0.9)
+    # youtube-এ গান চালানো: গানটাই মূল কাজ
+    if "youtube" in norm and "গান" in norm and \
+            any(v in norm for v in ("চালাও", "বাজাও", "শোনাও")):
+        return ("song_play", 0.92)
+    scores = _v23_scores(norm)
+    if not scores:
+        return None
+    top_intent, top = scores[0]
+    if top < 0.6:
+        return None
+    if len(scores) > 1 and scores[1][1] >= 0.6 and top - scores[1][1] < 0.12:
+        return None  # দ্ব্যর্থক — clarify জিজ্ঞেস করুক, ভুল কাজ নয়
+    return (top_intent, top)
+
+
+_V23_LABELS = {
+    "news": "আজকের খবর শুনতে",
+    "weather": "আবহাওয়া জানতে",
+    "time": "এখনকার সময় জানতে",
+    "date": "আজকের তারিখ জানতে",
+    "youtube_open": "YouTube খুলতে",
+    "song_play": "গান চালাতে",
+    "memory_recall": "আমি কি কি মনে রেখেছি দেখতে",
+    "memory_save": "কিছু মনে রাখতে বলতে",
+    "version": "আমার ভার্সন জানতে",
+    "pc_status": "PC-র অবস্থা দেখতে",
+    "teach": "পড়া শেখাতে বলতে",
+    "agent_progress": "কাজ কতদূর হলো জানতে",
+    "study_progress": "পড়ার অগ্রগতি দেখতে",
+    "upgrade": "আপগ্রেড চেক করতে",
+    "stop": "থামতে বলতে",
+}
+
+
+def v23_clarify(text):
+    """অস্পষ্ট কথা বুঝতে না পারলে সহজ বাংলায় ছোট জিজ্ঞাসা, ২টা বিকল্পসহ।
+    কাছাকাছি intent পেলে সেগুলোই বিকল্প; না পেলে সবচেয়ে সাধারণ দুটো।"""
+    norm = v23_normalize(text)
+    cands = [i for i, sc in _v23_scores(norm) if sc >= 0.4]
+    # সময়/তারিখ জোড়া হিসেবে এলে একটাই বিকল্প রাখা ভালো
+    if "time" in cands and "date" in cands:
+        cands.remove("date")
+    picks = cands[:2]
+    if len(picks) < 2:
+        for fallback in ("news", "weather", "teach"):
+            if fallback not in picks:
+                picks.append(fallback)
+            if len(picks) == 2:
+                break
+    a, b = _V23_LABELS[picks[0]], _V23_LABELS[picks[1]]
+    return ("বাবু, ঠিক বুঝিনি গো — তুমি কি %s চাও, নাকি %s? "
+            "একটু সহজ করে আবার বলো।" % (a, b))
+
+
+# intent -> বিদ্যমান handler-এর নাম (integration-এ মিলিয়ে নেওয়ার জন্য)
+V23_INTENT_HANDLERS = {
+    "news": "get_news()",
+    "weather": "get_weather(get_config().get('city', 'Dhaka'))",
+    "time": "now_str()", "date": "now_str()",
+    "youtube_open": "pc_open('youtube খোলো')",
+    "song_play": "inline YouTube search (webbrowser.open) / pc_open",
+    "memory_recall": "mem['facts'] (inline)",
+    "memory_save": "learn_from_text(text, mem)",
+    "version": "get_version()",
+    "pc_status": "system_info()",
+    "teach": "teacher_handle(normalized, normalized)",
+    "agent_progress": "agents_status_text() / agents_handle(...)",
+    "study_progress": "study_progress_text()",
+    "upgrade": "self_upgrade() + check_core_update()",
+    "stop": "(ছোট স্বীকারোক্তি উত্তর; handler নেই)",
+}
+
+
+def _v23_dispatch(text, mem):
+    """v2.3: Banglish/ভিন্ন-বানানের ছোট নির্দেশ — বিদ্যমান handler-এ পাঠায়।"""
+    try:
+        got = v23_intent(text)
+    except Exception:
+        return None
+    if not got:
+        return None
+    intent, _conf = got
+    try:
+        if intent == "news":
+            return get_news()
+        if intent == "weather":
+            return get_weather(get_config().get("city", "Dhaka"))
+        if intent in ("time", "date"):
+            return "এখন %s।" % now_str()
+        if intent == "youtube_open":
+            return pc_open("youtube খোলো")
+        if intent == "song_play":
+            return pc_open("youtube খোলো")
+        if intent == "memory_recall":
+            facts = mem.get("facts") or []
+            if facts:
+                return "মনে আছে গো:\n" + "\n".join("• " + str(f) for f in facts[-12:])
+            return "এখনো তেমন কিছু মনে রাখিনি গো — বলো, মনে রেখে দিই।"
+        if intent == "memory_save":
+            return learn_from_text(text, mem)
+        if intent == "version":
+            return "আমার ভার্সন v%s গো।" % get_version().get("version", APP_VERSION)
+        if intent == "pc_status":
+            return system_info()
+        if intent == "teach":
+            _n = v23_normalize(text)
+            return teacher_handle(_n, _n.lower())
+        if intent == "agent_progress":
+            return agents_status_text()
+        if intent == "study_progress":
+            return study_progress_text()
+        if intent == "upgrade":
+            notes = self_upgrade()
+            core = check_core_update()
+            parts = ["নিজের আপগ্রেড চেক শেষ গো:"]
+            parts += ["• " + n for n in notes] if notes else ["• নতুন শেখার/মেরামতের কিছু পাইনি — সব ঠিক আছে"]
+            parts.append("• " + core)
+            return "\n".join(parts)
+        if intent == "stop":
+            return "ঠিক আছে গো, থামলাম।"
+    except Exception:
+        return None
+    return None
+
+
 def handle_message(text):
     text = (text or "").strip()
     if not text:
@@ -13450,6 +13821,11 @@ def handle_message(text):
         if exam_active() and re.match(r"^\s*(ক|খ|গ|ঘ|a|b|c|d|১|২|৩|৪|1|2|3|4)\s*[).।]?\s*$", text):
             return exam_answer(text)
 
+        # --- v2.3 Bangla/Banglish ছোট নির্দেশ (বিদ্যমান handler ব্যর্থ হলে)
+        _v23 = _v23_dispatch(text, mem)
+        if _v23:
+            return _v23
+
         # --- learned knowledge first (works even offline, instant)
         cached = knowledge_get(text)
         if cached:
@@ -13472,6 +13848,12 @@ def handle_message(text):
                     "লিমিট/চাপে এমন হয়, বা নেট একটু ধীর হলে। একটু পরে একই প্রশ্নটা আবার বলো, "
                     "ঠিক হয়ে যাবে। ততক্ষণে আমার অফলাইন কাজগুলো চলছে: অ্যাপ/সাইট খোলা, গান চালানো, "
                     "সময়, আবহাওয়া, খবর, সার্চ, মনে রাখা, নতুন স্কিল বানানো।")
+        try:
+            _clar = v23_clarify(text)
+        except Exception:
+            _clar = None
+        if _clar:
+            return _clar
         return ("ভাইয়া, এই কথাটার উত্তর আমার অফলাইন মাথায় এখনো নেই। আমি যা যা পারি: "
                 "অ্যাপ/সাইট খোলা, YouTube-এ গান চালানো, সময়-তারিখ, আবহাওয়া, আজকের খবর, "
                 "ওয়েব সার্চ ('সার্চ করো: ...'), মনে রাখা ('মনে রেখো: ...'), নতুন স্কিল বানানো "
@@ -27433,6 +27815,215 @@ setTimeout(function(){try{updMicStat194()}catch(e){}try{pollTeach194()}catch(e){
 setInterval(function(){try{pollTeach194()}catch(e){}},20000);
 </script>
 
+<!-- Desktop Sokhi v2.3.0 UI overlay fragment.
+     Insert AFTER the existing <style> block (style) and before </body> (script),
+     or append the whole fragment just before </body>. No HTML structure change,
+     no external CDN/font, works offline. Cosmetic only. -->
+<style>
+/* ===== v2.3.0 UI overlay: glass, gradient aura, calm motion ===== */
+:root{
+ --v230-radius:18px; --v230-radius-lg:24px;
+ --v230-glass:rgba(18,25,38,.62);
+ --v230-glass-soft:rgba(24,34,51,.55);
+ --v230-line:rgba(255,255,255,.09);
+ --v230-shadow:0 2px 6px rgba(0,0,0,.25),0 14px 36px rgba(0,0,0,.28);
+ --v230-ease:cubic-bezier(.22,.8,.32,1);
+}
+@supports (background:color-mix(in srgb,red 50%,blue)){
+ :root{
+  --v230-glass:color-mix(in srgb,var(--panel) 66%,transparent);
+  --v230-glass-soft:color-mix(in srgb,var(--panel2) 58%,transparent);
+  --v230-line:color-mix(in srgb,var(--accent) 22%,transparent);
+ }
+}
+::selection{background:var(--accent);color:#04101f}
+body{font-family:'Hind Siliguri','Segoe UI',system-ui,-apple-system,sans-serif}
+/* gradient aura behind everything (theme-aware via --accent/--deep) */
+body::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+ background:
+  radial-gradient(720px 460px at 18% -6%,var(--deep) 0%,transparent 62%),
+  radial-gradient(820px 520px at 88% 8%,rgba(58,166,214,.14) 0%,transparent 60%),
+  radial-gradient(900px 620px at 50% 112%,rgba(58,166,214,.10) 0%,transparent 62%),
+  linear-gradient(180deg,rgba(255,255,255,.025),transparent 34%)}
+@supports (background:color-mix(in srgb,red 50%,blue)){
+ body::before{background:
+  radial-gradient(720px 460px at 18% -6%,color-mix(in srgb,var(--accent) 26%,transparent) 0%,transparent 62%),
+  radial-gradient(820px 520px at 88% 8%,color-mix(in srgb,var(--accent) 15%,transparent) 0%,transparent 60%),
+  radial-gradient(900px 620px at 50% 112%,color-mix(in srgb,var(--deep) 55%,transparent) 0%,transparent 62%),
+  linear-gradient(180deg,rgba(255,255,255,.025),transparent 34%)}
+}
+.tagline,header,#main,#bar{position:relative;z-index:1}
+/* chat gets the room: wider right column, calmer left rail */
+#layout{grid-template-columns:262px minmax(0,1fr) minmax(430px,540px);gap:18px;max-width:1680px;padding:10px 20px 14px}
+@media(max-width:1320px){#layout{grid-template-columns:236px minmax(0,1fr) minmax(380px,470px);gap:14px}}
+/* glass panels */
+.card,.agentcard,#modal .panel,#pinbox{
+ background:var(--v230-glass);border:1px solid var(--v230-line);
+ border-radius:var(--v230-radius);box-shadow:var(--v230-shadow);
+ -webkit-backdrop-filter:blur(14px) saturate(1.25);backdrop-filter:blur(14px) saturate(1.25)}
+.card{padding:18px;transition:transform .25s var(--v230-ease),border-color .25s}
+.card:hover{transform:translateY(-1px);border-color:var(--accent)}
+.card h3{letter-spacing:.12em}
+#centercol h1{background:linear-gradient(92deg,var(--txt) 20%,var(--accent));
+ -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:var(--txt)}
+/* tabs as one glass pill */
+.tabs{background:var(--v230-glass-soft);border:1px solid var(--v230-line);border-radius:999px;
+ padding:5px;gap:4px;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+.tabs button{border-color:transparent;background:transparent;transition:all .2s var(--v230-ease)}
+.tabs button:hover{color:var(--txt);transform:translateY(-1px)}
+.tabs button.on{box-shadow:0 4px 14px rgba(0,0,0,.35)}
+/* orb: breathing glow; talking = stronger pulse + expanding wave rings */
+#orb{isolation:isolate}
+#orb canvas{position:relative;z-index:1;filter:drop-shadow(0 10px 26px rgba(0,0,0,.45))}
+#orb::before,#orb::after{content:"";position:absolute;border-radius:50%;pointer-events:none;z-index:0}
+#orb::before{inset:6% -4%;background:radial-gradient(circle at 50% 46%,rgba(58,166,214,.34) 0%,rgba(58,166,214,.10) 46%,transparent 68%);
+ filter:blur(6px);animation:v230breathe 4.6s ease-in-out infinite}
+@supports (background:color-mix(in srgb,red 50%,blue)){
+ #orb::before{background:radial-gradient(circle at 50% 46%,color-mix(in srgb,var(--accent) 38%,transparent) 0%,color-mix(in srgb,var(--accent) 12%,transparent) 46%,transparent 68%)}}
+#orb::after{inset:14% 4%;border:1.5px solid rgba(255,255,255,.10);opacity:.55;
+ animation:v230breathe 4.6s ease-in-out infinite reverse}
+#orb.talking{filter:none}
+#orb.talking::before{animation-duration:1.15s}
+#orb.talking::after{border-color:var(--accent);animation:v230wave 1.5s ease-out infinite}
+@keyframes v230breathe{0%,100%{transform:scale(.96);opacity:.65}50%{transform:scale(1.05);opacity:1}}
+@keyframes v230wave{0%{transform:scale(.82);opacity:.75}100%{transform:scale(1.22);opacity:0}}
+/* chat stream */
+#chat{gap:12px;padding:6px 8px 14px 4px;scroll-behavior:smooth}
+.msg{max-width:90%;padding:12px 16px;line-height:1.65;box-shadow:0 6px 18px rgba(0,0,0,.20)}
+.msg.v230-in{animation:v230msgin .38s var(--v230-ease) both}
+@keyframes v230msgin{from{opacity:0;transform:translateY(9px) scale(.985)}to{opacity:1;transform:none}}
+.sokhi{background:var(--v230-glass-soft);border:1px solid var(--v230-line);
+ border-radius:var(--v230-radius) var(--v230-radius) var(--v230-radius) 6px;
+ -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+.me{background:linear-gradient(135deg,var(--accent2),var(--deep));border:1px solid var(--v230-line);
+ border-radius:var(--v230-radius) var(--v230-radius) 6px var(--v230-radius)}
+@supports (background:color-mix(in srgb,red 50%,blue)){
+ .me{background:linear-gradient(135deg,color-mix(in srgb,var(--accent) 62%,var(--accent2)),var(--accent2))}}
+.avatar{box-shadow:0 0 0 2px var(--v230-line),0 4px 12px rgba(0,0,0,.35)}
+.ts{opacity:.65}
+.msg-actions{opacity:0;transition:opacity .2s}
+.msg:hover .msg-actions,.msg:focus-within .msg-actions{opacity:1}
+@media(hover:none){.msg-actions{opacity:.75}}
+.msg-body code{border-radius:6px;padding:1px 6px}
+.mdcode{border-radius:14px;border-color:var(--v230-line)}
+/* typing dots: three soft bouncing orbs (spans already exist) */
+.msg.thinking .thinkdots{display:inline-flex;gap:5px;margin-left:7px;vertical-align:middle}
+.thinkdots span{width:7px;height:7px;border-radius:50%;background:var(--accent);
+ color:transparent;font-size:0;line-height:0;animation:v230dot 1.15s ease-in-out infinite}
+.thinkdots span:nth-child(2){animation-delay:.16s}
+.thinkdots span:nth-child(3){animation-delay:.32s}
+@keyframes v230dot{0%,60%,100%{transform:translateY(0);opacity:.35}30%{transform:translateY(-5px);opacity:1}}
+/* chips & buttons: lift on hover, settle on press, visible focus */
+.chip,.quick button,.nodes button{transition:transform .18s var(--v230-ease),border-color .18s,background .18s,color .18s}
+.chip{background:var(--v230-glass-soft);border:1px solid var(--v230-line);padding:7px 14px}
+.chip:hover,.quick button:hover,.nodes button:hover{transform:translateY(-1.5px);
+ border-color:var(--accent);color:var(--txt);background:var(--panel2)}
+button:active{transform:scale(.97)}
+button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible{
+ outline:2px solid var(--accent);outline-offset:2px}
+/* composer: one big rounded glass bar */
+#bar{max-width:940px;width:calc(100% - 28px);margin:0 auto 14px;padding:12px 14px;
+ background:var(--v230-glass);border:1px solid var(--v230-line);border-radius:var(--v230-radius-lg);
+ box-shadow:var(--v230-shadow);gap:10px;
+ -webkit-backdrop-filter:blur(16px) saturate(1.3);backdrop-filter:blur(16px) saturate(1.3);
+ transition:border-color .25s,box-shadow .25s}
+#bar:focus-within{border-color:var(--accent);
+ box-shadow:var(--v230-shadow),0 0 0 3px rgba(58,166,214,.22),0 0 34px rgba(58,166,214,.18)}
+#bar textarea#text{min-height:52px;padding:14px 17px;font-size:16px;line-height:1.5;
+ border-radius:17px;border:1px solid var(--v230-line);background:rgba(0,0,0,.24)}
+#bar textarea#text:focus{outline:none;border-color:var(--accent)}
+#bar textarea#text::placeholder{color:var(--muted)}
+#bar>button{min-width:52px;min-height:52px;padding:12px 16px;border-radius:16px;
+ transition:transform .18s var(--v230-ease),border-color .18s,background .18s,filter .18s}
+#bar>button:hover{transform:translateY(-1.5px);border-color:var(--accent);filter:brightness(1.12)}
+/* send button (4th button in #bar: mic, live, stop, send) */
+#bar>button:nth-of-type(4){background:linear-gradient(135deg,var(--accent),var(--accent2));
+ color:#04101f;font-weight:700;border-color:transparent}
+#livebtn.on{box-shadow:0 0 0 3px rgba(201,79,109,.28),0 0 22px rgba(201,79,109,.35)}
+#suggest{gap:8px;padding:2px 2px 4px}
+/* thin, quiet scrollbars */
+*{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.22) transparent}
+*::-webkit-scrollbar{width:6px;height:6px}
+*::-webkit-scrollbar-track{background:transparent}
+*::-webkit-scrollbar-thumb{background:rgba(255,255,255,.20);border-radius:999px}
+*::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.34)}
+/* small screens: orb compact on top, chat owns the middle, cards below */
+@media(max-width:1080px){
+ #layout{grid-template-columns:1fr;grid-template-areas:"center" "right" "left";
+  grid-template-rows:auto minmax(0,1fr) minmax(0,24vh);gap:12px;padding:8px 12px 10px}
+ #centercol{grid-area:center;max-height:none;overflow:visible}
+ #rightcol{grid-area:right;min-height:0}
+ #leftcol{grid-area:left;max-height:none}
+ #orb{width:196px;height:210px;margin-top:2px}
+ #orb canvas{width:196px;height:210px}
+ #centercol h1{font-size:17px}
+ .nodes{margin:8px 0 2px}
+ .quick{margin-top:8px;justify-content:center}
+ .msg{max-width:94%}
+ #bar{width:calc(100% - 16px);margin-bottom:10px;padding:10px}
+ #bar>button{min-width:48px;min-height:48px;padding:10px 13px}
+}
+@media(max-width:560px){
+ .tagline{display:none}
+ #orb{width:156px;height:167px}
+ #orb canvas{width:156px;height:167px}
+ .quick{display:none}
+ #bar textarea#text{font-size:16px} /* prevents iOS-style zoom on focus */
+}
+/* respect reduced-motion: no breathing, waves, slides or lifts */
+@media(prefers-reduced-motion:reduce){
+ *,*::before,*::after{animation-duration:.001s!important;animation-iteration-count:1!important;
+  transition-duration:.001s!important}
+ #chat{scroll-behavior:auto}
+ .card:hover,.chip:hover,.quick button:hover,.nodes button:hover,
+ .tabs button:hover,#bar>button:hover{transform:none}
+}
+</style>
+<script>
+/* v2.3.0 cosmetic JS only: animate newly added messages.
+   Guarded everywhere; never touches existing functions or state. */
+(function(){
+ "use strict";
+ try{
+  if(window.__v230UiOverlay)return;
+  window.__v230UiOverlay=true;
+  var reduced=false;
+  try{reduced=window.matchMedia("(prefers-reduced-motion: reduce)").matches}catch(e){}
+  function watch(){
+   try{
+    var chat=document.getElementById("chat");
+    if(!chat||typeof MutationObserver==="undefined")return;
+    if(chat.dataset&&chat.dataset.v230Watched)return;
+    if(chat.dataset)chat.dataset.v230Watched="1";
+    var mo=new MutationObserver(function(muts){
+     try{
+      for(var i=0;i<muts.length;i++){
+       var added=muts[i].addedNodes||[];
+       for(var j=0;j<added.length;j++){
+        var n=added[j];
+        if(n&&n.nodeType===1&&n.classList&&n.classList.contains("msg")){
+         if(!reduced)n.classList.add("v230-in");
+         /* delivered tick beside the time on my own messages, once */
+         try{
+          if(n.classList.contains("me")&&!(n.dataset&&n.dataset.v230Tick)){
+           var ts=n.querySelector?n.querySelector(".msg-meta .ts"):null;
+           if(ts){ts.textContent=ts.textContent+"  ✓";if(n.dataset)n.dataset.v230Tick="1"}
+          }
+         }catch(e2){}
+        }
+       }
+      }
+     }catch(e3){}
+    });
+    mo.observe(chat,{childList:true});
+   }catch(e4){}
+  }
+  if(document.readyState==="loading"){
+   document.addEventListener("DOMContentLoaded",watch,{once:true});
+  }else{watch()}
+ }catch(e5){}
+})();
+</script>
 </body></html>"""
 
 
@@ -28050,7 +28641,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.0"
 
 
 def main():
@@ -28115,6 +28706,8 @@ def main():
         log_change("আপগ্রেড: v1.9.4 — ফিক্স: (১) Windows app (WebView2) উইন্ডোতে mic/live voice চলত না (Web Speech API নেই) — MediaRecorder + /api/stt (Gemini) fallback, mic status + টেস্ট বোতাম; (২) পুরোনো শিক্ষক-সেশন সব বার্তাকে যাচাই-উত্তর ধরে আটকাত — প্রশ্ন/কমান্ড escape, ৩০-মিনিট idle expiry, 'পড়া চলছে' chip + থামানোর বোতাম")
         register_capability("v200-consolidated", "v2.0: ১৭ NEW (persona, voice-shape, shortcut, নিয়ম-ইতিহাস/rollback, ডায়েরি, সকালের পড়া+৫MCQ, টাইপিং গতি, দোয়া মাসুরা, সার্কুলার-যোগ্যতা, নামাজ-রুটিন, দিনের হিসাব, কমেন্ট খসড়া, SEO, বহুভাষা প্যাক, আয়-খরচ+মাসিক রিপোর্ট, ভিডিও প্যাক, ডুপ্লিকেট ধরা) + MAYA (Downloads/Desktop গুছানো অনুমতি-gate, আস্তে/জোরে বলো, brightness, গলা বেছে নেওয়া, Voice Guardian হালকা default OFF) + মাইক diagnostic")
         log_change("আপগ্রেড: v2.0.0 — সব জমে থাকা আপডেট এক বড় বিল্ডে (17 NEW + MAYA + mic diagnostic)")
+        register_capability("v230-ui-messaging", "v2.3: সুন্দর interface (glass, gradient আভা, জীবন্ত orb, মসৃণ message animation, বড় composer, মোবাইল-ঠিক) + Bangla/Banglish কথা-বোঝা (ছোট নির্দেশ চেনা, অস্পষ্ট হলে সহজে জিজ্ঞেস) — সব ফ্রি, টাকা ছাড়া design")
+        log_change("আপগ্রেড: v2.3.0 — UI/messaging overhaul: glass+gradient, orb breathing/wave, message animation, Banglish নির্দেশ বোঝা, clarify জিজ্ঞাসা")
         register_capability("v221-exe-fix", "v2.2.1: জরুরি ফিক্স — Sokhi.exe-কে Python ভেবে py_compile/pip/edge_tts/plugin-test চালানো বন্ধ; syntax যাচাই in-process compile(), plugin self-test exe-safe, আসল python থাকলেই subprocess")
         log_change("আপগ্রেড: v2.2.1 — exe-safe ফিক্স: আপগ্রেড চেক আর ঝুলবে না (py_compile timeout বাগ)")
         register_capability("v220-notes-audit", "v2.2: নোটের সব আইডিয়া — n8n bridge (local webhook, অনুমতি-gate, টেমপ্লেট), জরুরি ডাক (toast+গলা+Telegram, quiet hours), রিপো লাইব্রেরি পেজ, নিরাপদ ব্রাউজার খসড়া, স্মৃতির স্তর, ডায়াগ্রাম, নিরাপত্তা যাচাই, ডেভেলপার টিম ক্যাটালগ, context manager, গবেষণা মোড, লেকচার রেকর্ডার, ছবি বানানো (model বসালে), mini presence, Voice Guardian enrollment UI, সহজ আপগ্রেড (default GitHub ঠিকানা), perf (gzip, polling কম, দ্রুত voice fallback)")
