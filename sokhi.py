@@ -252,8 +252,57 @@ def load_json(path, default):
         return default
 
 
-def save_json(path, obj):
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+def save_json(path, obj, compact=False):
+    if compact:
+        text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    else:
+        text = json.dumps(obj, ensure_ascii=False, indent=2)
+    path.write_text(text, encoding="utf-8")
+    _json_cache_put(path, obj)
+
+
+# v2.10 perf: mtime cache for the big/frequent JSON stores. The cached
+# object itself is returned (callers mutate then save, as before);
+# an external edit is picked up via (mtime_ns, size) change.
+_JSON_CACHE = {}
+_JSON_CACHE_LOCK = threading.RLock()
+
+
+def _json_cache_put(path, obj):
+    try:
+        st = path.stat()
+        with _JSON_CACHE_LOCK:
+            _JSON_CACHE[str(path)] = (st.st_mtime_ns, st.st_size, obj)
+    except Exception:
+        pass
+
+
+def load_json_cached(path, default):
+    try:
+        st = path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return default
+    with _JSON_CACHE_LOCK:
+        hit = _JSON_CACHE.get(str(path))
+        if hit is not None and hit[0] == key[0] and hit[1] == key[1]:
+            return hit[2]
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+    with _JSON_CACHE_LOCK:
+        _JSON_CACHE[str(path)] = (key[0], key[1], obj)
+    return obj
+
+
+def _ver_tuple(v):
+    """Numeric version tuple: 2.10.0 > 2.9.0 (string compare lied)."""
+    try:
+        return tuple(int(x) for x in str(v).strip().lstrip("vV").split(".")
+                     if x.strip().isdigit()) or (0,)
+    except Exception:
+        return (0,)
 
 
 _CONFIG_CACHE = {"mtime": None, "cfg": None}
@@ -465,7 +514,9 @@ def validate_gemini_voice(v):
 
 
 def get_memory():
-    mem = load_json(MEMORY_FILE, {})
+    mem = load_json_cached(MEMORY_FILE, {})
+    if not isinstance(mem, dict):
+        mem = {}
     mem.setdefault("user_name", "বাবু")
     mem.setdefault("facts", [])
     mem.setdefault("likes", [])
@@ -534,8 +585,20 @@ def _fact_weight_forget(fact_text):
 
 
 def get_version():
-    ver = load_json(VERSION_FILE, {})
-    ver.setdefault("version", "0.1.0")
+    # v2.10: core version (APP_VERSION) and the daily-release label are
+    # SEPARATE. The daily chain used to bump "version" past the GitHub
+    # manifest, so check_core_update() said "no new version" forever
+    # while the laptop stayed on old code (Monir stuck on v2.6).
+    ver = load_json_cached(VERSION_FILE, {})
+    if not isinstance(ver, dict):
+        ver = {}
+    stored = str(ver.get("version") or "0.1.0")
+    app_v = str(globals().get("APP_VERSION") or stored)
+    daily = str(ver.get("daily_version") or "")
+    if not daily and _ver_tuple(stored) > _ver_tuple(app_v):
+        daily = stored  # old daily chain value, preserved as label only
+    ver["daily_version"] = daily or app_v
+    ver["version"] = app_v
     ver.setdefault("last_daily_release", str(date.today()))
     ver.setdefault("releases", [])
     return ver
@@ -569,11 +632,26 @@ def get_prompt():
     return out
 
 
+_PIN_CACHE = {"mtime_ns": None, "pin": ""}
+
+
 def get_pin():
-    if PIN_FILE.exists():
-        return PIN_FILE.read_text(encoding="utf-8").strip()
+    try:
+        mt = PIN_FILE.stat().st_mtime_ns
+        if _PIN_CACHE["mtime_ns"] == mt and _PIN_CACHE["pin"]:
+            return _PIN_CACHE["pin"]
+        pin = PIN_FILE.read_text(encoding="utf-8").strip()
+        if pin:
+            _PIN_CACHE.update(mtime_ns=mt, pin=pin)
+            return pin
+    except Exception:
+        pass
     pin = str(secrets.randbelow(900000) + 100000)
     PIN_FILE.write_text(pin, encoding="utf-8")
+    try:
+        _PIN_CACHE.update(mtime_ns=PIN_FILE.stat().st_mtime_ns, pin=pin)
+    except Exception:
+        pass
     return pin
 
 
@@ -587,15 +665,19 @@ def log_change(text):
 
 
 def bump_version(kind="patch"):
+    # v2.10: bumps ONLY the daily label; core "version" stays APP_VERSION
+    # so the daily chain can never block a core upgrade again.
     ver = get_version()
-    major, minor, patch = (int(x) for x in ver["version"].split("."))
+    base = ver.get("daily_version") or ver["version"]
+    parts = list(_ver_tuple(base)) + [0, 0, 0]
+    major, minor, patch = parts[0], parts[1], parts[2]
     if kind == "minor":
         minor, patch = minor + 1, 0
     else:
         patch += 1
-    ver["version"] = f"{major}.{minor}.{patch}"
+    ver["daily_version"] = f"{major}.{minor}.{patch}"
     save_json(VERSION_FILE, ver)
-    return ver["version"]
+    return ver["daily_version"]
 
 
 def register_capability(name, desc):
@@ -760,47 +842,92 @@ def _v22_ver_tuple(v):
 
 
 def check_core_update():
-    """v2.2: GitHub manifest থেকে স্ব-আপডেট। ঠিকানা ফাঁকা থাকলে default
-    ঠিকানা নিজে থেকে বসে (get_config)। ব্যর্থ হলে সহজ বাংলায় কারণ।"""
+    """GitHub manifest থেকে core আপডেট। v2.10 fix: তুলনা শুধু চলমান
+    APP_VERSION-এর সঙ্গে — data/version.json-এর daily label যত বড়ই
+    হোক, core upgrade আটকাবে না (এটাই Monir-কে v2.6-এ আটকে রেখেছিল)।
+    এক লাফে সর্বশেষ version-এ ওঠে, মাঝের ধাপ লাগে না। manifest ও
+    ফাইল cache-bust করে আনা হয়, size + APP_VERSION marker যাচাই হয়,
+    ব্যর্থ হলে পুরোনো ফাইল অক্ষত থাকে। launcher/build bat-ও manifest
+    থেকে হালনাগাদ হয় (থাকলে)।"""
     url = (get_config().get("update_url") or "").strip() or \
         "https://raw.githubusercontent.com/kharapvut/sokhi-desktop/main/manifest.json"
-    current = APP_VERSION
+    current = str(APP_VERSION)
+    # Already downloaded but not restarted? Say so instead of looping.
     try:
-        _dv = str(get_version().get("version", ""))
-        if _v22_ver_tuple(_dv) > _v22_ver_tuple(current):
-            current = _dv
+        _disk = (BASE / "sokhi.py").read_text(encoding="utf-8", errors="ignore")
+        _m = re.search(r'APP_VERSION\s*=\s*"([0-9.]+)"', _disk)
+        if _m and _ver_tuple(_m.group(1)) > _ver_tuple(current):
+            return (f"নতুন v{_m.group(1)} আগেই নামানো আছে গো — শুধু restart বাকি। "
+                    "আমাকে পুরোপুরি বন্ধ করে (tray আইকন থেকে Quit) আবার চালালেই "
+                    "নতুন ভার্সন চলবে। তারপর build-sokhi-exe.bat একবার চালিয়ে নিও।")
     except Exception:
         pass
+    _cb = ("&" if "?" in url else "?") + "cb=" + str(int(time.time()))
     try:
-        manifest = json.loads(http_get(url, 15))
+        manifest = json.loads(http_get(url + _cb, 20))
     except Exception:
         return ("GitHub-এ পৌঁছাতে পারলাম না গো — ইন্টারনেটটা চালু আছে কিনা দেখো, "
-                f"তারপর আবার \"আপগ্রেড চেক করো\" বলো। এখন চলছে v{current}।")
+                f"তারপর আবার \"আপগ্রেড চেক করো\" বলো। এখন চলছে v{current}। "
+                "App না খুললে ফোল্ডারের Sokhi-Update-One-Click.bat double-click করলেও হবে।")
     try:
         remote_v = str(manifest.get("version", ""))
         file_url = str(manifest.get("url", ""))
         if not remote_v or not file_url:
             return "GitHub-এর আপডেট তথ্যটা অসম্পূর্ণ পেলাম গো — পরে আবার চেষ্টা করো।"
-        if _v22_ver_tuple(remote_v) <= _v22_ver_tuple(current):
+        if _ver_tuple(remote_v) <= _ver_tuple(current):
             return f"নতুন ভার্সন নেই গো — এখনই সবচেয়ে নতুন v{current} চলছে।"
-        code = http_get(file_url, 30)
-        if "Sokhi Desktop" not in code and "SOKHI DESKTOP" not in code and "APP_VERSION" not in code:
+        _sep = "&" if "?" in file_url else "?"
+        code = http_get(file_url + _sep + "cb=" + str(int(time.time())), 60)
+        _want_size = manifest.get("size")
+        if _want_size and len(code.encode("utf-8")) != int(_want_size):
+            return ("আপডেট ফাইলটা পুরো নামেনি (size মেলেনি) — বাতিল করলাম গো, "
+                    f"পুরোনো v{current}-ই চলছে। আবার চেষ্টা করো।")
+        _m2 = re.search(r'APP_VERSION\s*=\s*"([0-9.]+)"', code)
+        if not _m2 or _m2.group(1) != remote_v:
             return "আপডেট ফাইলটা Sokhi-র বলে মনে হয়নি — নিরাপত্তার জন্য বাতিল করলাম গো।"
-        new_file = DRAFTS / "sokhi_new.py"
-        new_file.write_text(code, encoding="utf-8")
-        _ok, _err = _syntax_ok(code, new_file)  # v2.2.1: in-process, exe-safe
+        _ok, _err = _syntax_ok(code, "sokhi_new.py")
         if not _ok:
             return "নতুন ফাইলটা টেস্টে পাস করেনি — বাতিল করলাম গো, পুরোনোটাই চলছে।"
+        # Optional companions: launcher + build bat (verified before swap)
+        _extra = []
+        for _key, _name, _marker in (
+                ("launcher_url", "sokhi_app.py", "Sokhi App Launcher"),
+                ("build_url", "build-sokhi-exe.bat", "Sokhi")):
+            _u = str(manifest.get(_key) or "")
+            if not _u:
+                continue
+            try:
+                _sep2 = "&" if "?" in _u else "?"
+                _txt = http_get(_u + _sep2 + "cb=" + str(int(time.time())), 30)
+                if len(_txt) > 500 and _marker in _txt:
+                    if _name.endswith(".py") and not _syntax_ok(_txt, _name)[0]:
+                        continue
+                    _extra.append((_name, _txt))
+            except Exception:
+                pass
         code_bak = BACKUPS / "code"
         code_bak.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(BASE / "sokhi.py", code_bak / f"sokhi-{current}.py")
-        shutil.copy2(new_file, BASE / "sokhi.py")
+        _stamp = time.strftime("%Y%m%d-%H%M%S")
+        for _name in ["sokhi.py"] + [n for n, _t in _extra]:
+            _src = BASE / _name
+            if _src.exists():
+                shutil.copy2(_src, code_bak / f"{_name}.before-{_stamp}")
+        _tmp = BASE / "sokhi.py.new"
+        _tmp.write_text(code, encoding="utf-8")
+        os.replace(_tmp, BASE / "sokhi.py")
+        for _name, _txt in _extra:
+            _t2 = BASE / (_name + ".new")
+            _t2.write_text(_txt, encoding="utf-8")
+            os.replace(_t2, BASE / _name)
         (DATA / "restart-needed.txt").write_text(
-            f"v{remote_v} বসানো হয়েছে — Sokhi বন্ধ করে আবার চালালেই নতুন ভার্সন চলবে।",
+            f"v{remote_v} বসানো হয়েছে — Sokhi বন্ধ করে আবার চালালেই নতুন ভার্সন চলবে। "
+            "Launcher বদলেছে বলে build-sokhi-exe.bat একবার চালিয়ে নিও।",
             encoding="utf-8")
-        log_change(f"কোর স্ব-আপডেট: v{remote_v} ডাউনলোড, টেস্ট পাস, বসানো হলো (পুরোনোটা backup-এ)")
-        return (f"নিজেকে আপডেট করে নিলাম গো: নতুন v{remote_v} বসানো হয়েছে। "
-                "আমাকে পুরোপুরি বন্ধ করে (tray আইকনসহ) আবার চালালেই নতুন ভার্সন চলবে।")
+        log_change(f"কোর স্ব-আপডেট: v{current} থেকে সরাসরি v{remote_v} বসানো হলো (পুরোনোটা backup-এ)")
+        return (f"নিজেকে আপডেট করে নিলাম গো: v{current} থেকে সরাসরি নতুন v{remote_v} "
+                "বসানো হয়েছে। আমাকে পুরোপুরি বন্ধ করে (tray আইকন থেকে Quit) আবার "
+                "চালালেই নতুন ভার্সন চলবে। Launcher-ও বদলেছে, তাই ফোল্ডারের "
+                "build-sokhi-exe.bat একবার double-click করে নিও, তারপর Desktop আইকন।")
     except Exception as e:
         return f"আপডেট বসাতে সমস্যা হলো গো ({type(e).__name__}) — পুরোনো v{current}-ই চলছে, পরে আবার চেষ্টা করো।"
 
@@ -809,7 +936,9 @@ def check_core_update():
 # ------------------------------------------------------------ web helpers
 
 def http_get(url, timeout=10):
-    req = urllib.request.Request(url, headers={"User-Agent": "SokhiDesktop/0.1"})
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "SokhiDesktop/0.1",
+        "Cache-Control": "no-cache", "Pragma": "no-cache"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="ignore")
 
@@ -821,10 +950,10 @@ def http_get_bytes(url, timeout=20):
         return r.read()
 
 
-def get_weather(city):
+def get_weather(city, timeout=10):
     try:
         url = "https://wttr.in/" + urllib.parse.quote(city) + "?format=j1"
-        data = json.loads(http_get(url, 10))
+        data = json.loads(http_get(url, timeout))
         cur = data["current_condition"][0]
         return (f"ভাইয়া, {city}-তে এখন {cur['weatherDesc'][0]['value']}, "
                 f"তাপমাত্রা {cur['temp_C']}°C (অনুভব হচ্ছে {cur['FeelsLikeC']}°C), "
@@ -833,7 +962,7 @@ def get_weather(city):
         return "ভাইয়া, আবহাওয়ার তথ্য এখন আনতে পারলাম না — ইন্টারনেটটা একটু দেখবে?"
 
 
-def get_news(limit=5):
+def get_news(limit=5, timeout=10):
     feeds = [
         ("BBC Bangla", "https://feeds.bbci.co.uk/bengali/rss.xml"),
         ("Prothom Alo", "https://www.prothomalo.com/feed"),
@@ -841,7 +970,7 @@ def get_news(limit=5):
     items = []
     for name, url in feeds:
         try:
-            root = ET.fromstring(http_get(url, 10))
+            root = ET.fromstring(http_get(url, timeout))
             for it in root.iter("item"):
                 t = it.findtext("title")
                 if t:
@@ -9840,12 +9969,12 @@ def daily_release_if_due():
                f"মনে থাকা তথ্য {len(mem['facts'])}টা, স্কিল {len(caps)}টা, "
                f"শেখা উত্তর {len(load_json(KNOW_FILE, {}))}টা। "
                + ("স্ব-আপগ্রেড: " + "; ".join(upgrade_notes) if upgrade_notes else ""))
-    snap = BACKUPS / f"{today}-v{ver['version']}"
+    snap = BACKUPS / f"{today}-v{ver.get('daily_version') or ver['version']}"
     snap.mkdir(parents=True, exist_ok=True)
     for src in (MEMORY_FILE, VERSION_FILE, CAPS_FILE, PROMPT_FILE):
         if src.exists():
             shutil.copy2(src, snap / src.name)
-    if PLUGINS.exists():
+    if PLUGINS.exists() and any(PLUGINS.glob("plugin_*.py")):
         shutil.copytree(PLUGINS, snap / "plugins", dirs_exist_ok=True)
     new_v = bump_version("patch")
     ver = get_version()
@@ -9864,7 +9993,7 @@ def daily_release_if_due():
         _rain_done = (_rain_flag.exists() and
                       _rain_flag.read_text(encoding="utf-8").strip() == _today_s)
         if not _rain_done:
-            _wx = get_weather(get_config().get("city", "Dhaka") or "Dhaka")
+            _wx = get_weather(get_config().get("city", "Dhaka") or "Dhaka", timeout=4)
             _wxl = (_wx or "").lower()
             if any(_w in _wxl for _w in ("বৃষ্টি", "rain", "shower", "thunder")):
                 queue_toast("আবহাওয়া সতর্কতা 🌧",
@@ -9977,8 +10106,10 @@ def _new_convo_id():
 
 
 def convos_load():
-    """Load the conversations store; always returns a sane dict."""
-    data = load_json(CONVERSATIONS_FILE, None)
+    """Load the conversations store; always returns a sane dict.
+    v2.10: mtime-cached — the whole file is no longer re-parsed on
+    every list/get/board/chat call."""
+    data = load_json_cached(CONVERSATIONS_FILE, None)
     if not isinstance(data, dict):
         return {"active": None, "items": []}
     items = data.get("items")
@@ -9992,7 +10123,7 @@ def convos_load():
 
 def convos_save(data):
     try:
-        save_json(CONVERSATIONS_FILE, data)
+        save_json(CONVERSATIONS_FILE, data, compact=True)
     except Exception:
         pass
     return data
@@ -10007,7 +10138,7 @@ def _convo_find(data, cid):
 
 def pins_load():
     """Load the pins store; always returns a sane list."""
-    items = load_json(PINS_FILE, [])
+    items = load_json_cached(PINS_FILE, [])
     return items if isinstance(items, list) else []
 
 
@@ -26454,11 +26585,9 @@ def _v28_watchdog_cmd(exe, script, pid, port):
     if _v28_is_python_exe(exe):
         return [exe, str(script), "--v28-watchdog",
                 str(pid), str(port)]
-    code = ("import runpy,sys;"
-            "sys.argv=['sokhi.py','--v28-watchdog',sys.argv[2],sys.argv[3]];"
-            "runpy.run_path(sys.argv[1],run_name='__main__')")
-    # mux: sys.argv = ['-c', script, pid, port]
-    return [exe, "-c", code, str(script), str(pid), str(port)]
+    # v2.10: frozen exe -> launcher's own tiny watchdog mode. The old
+    # mux path compiled all of sokhi.py in a second Sokhi.exe at boot.
+    return [exe, "--sokhi-watchdog", str(pid), str(port)]
 
 
 def _v28_restart_cmd(exe, script):
@@ -27235,7 +27364,7 @@ def _v29_log(text):
 
 
 def _v29_version():
-    return str(_v29_g("APP_VERSION") or "2.9.0")
+    return str(_v29_g("APP_VERSION") or "2.10.0")
 
 
 def _v29_bool_value(value):
@@ -30566,12 +30695,32 @@ function $(id){return document.getElementById(id)}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 function pin(){return localStorage.getItem('sokhi_pin')||''}
 function toast(msg){var t=$('toast');t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(function(){t.style.display='none'},4200)}
+var _apiInflight={};
 async function api(path,body){
- var r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json','X-PIN':pin()},body:body?JSON.stringify(body):undefined});
- if(r.status===403){showPin('PIN মেলেনি গো — ল্যাপটপের স্ক্রিনের PIN-টা আবার দাও।');throw new Error('pin')}
- var data=await r.json().catch(function(){return{}});
- if(!r.ok&&!data.error)data.error='সার্ভার সাড়া দিলো না ('+r.status+')';
- return data;
+ /* v2.10: identical GETs in flight share one request; every call has
+    a timeout so a hung server cannot freeze the page forever. */
+ var key=body?null:path;
+ if(key&&_apiInflight[key])return _apiInflight[key];
+ var run=(async function(){
+  var ctrl=(window.AbortController)?new AbortController():null;
+  var ms=(path==='/api/chat'||path==='/api/stt')?90000:
+         (path==='/api/tts_test'?70000:25000);
+  var timer=ctrl?setTimeout(function(){ctrl.abort()},ms):null;
+  try{
+   var r=await fetch(path,{method:body?'POST':'GET',
+    headers:{'Content-Type':'application/json','X-PIN':pin()},
+    body:body?JSON.stringify(body):undefined,
+    signal:ctrl?ctrl.signal:undefined});
+   if(r.status===403){showPin('PIN মেলেনি গো — ল্যাপটপের স্ক্রিনের PIN-টা আবার দাও।');throw new Error('pin')}
+   var data=await r.json().catch(function(){return{}});
+   if(!r.ok&&!data.error)data.error='সার্ভার সাড়া দিলো না ('+r.status+')';
+   return data;
+  }finally{if(timer)clearTimeout(timer)}
+ })();
+ if(key){_apiInflight[key]=run;
+  run.then(function(){delete _apiInflight[key]},
+           function(){delete _apiInflight[key]})}
+ return run;
 }
 function v25(action,data){return api('/api/v25',{action:action,data:data||{}})}
 function showPin(err){$('pinGate').style.display='flex';if(err)$('pinErr').textContent=err}
@@ -30649,9 +30798,13 @@ async function openConvo(id){
 async function newChat(){var r=await api('/api/convos',{action:'create'});
  if(r.ok){await loadConvos();S.active=r.id;renderConvos();showView('chat');renderMessages([]);$('input').focus()}}
 function avaHtml(){return S.identity.photo?'<img src="'+S.identity.photo+'" alt="">':esc((S.identity.name||'S').charAt(0))}
-function addMsg(role,text){
+function msgRow(role,text){
  var row=document.createElement('div');row.className='msgrow '+(role==='user'?'me':'her');
  row.innerHTML=(role==='user'?'':'<div class="ava">'+avaHtml()+'</div>')+'<div class="bubble">'+esc(text)+'</div>';
+ return row;
+}
+function addMsg(role,text){
+ var row=msgRow(role,text);
  $('messages').appendChild(row);scrollMsgs();return row;
 }
 var _allMsgs=[];
@@ -30667,18 +30820,26 @@ function renderMessages(msgs){
   btn.onclick=function(){renderOlderMsgs(start)};
   $('messages').appendChild(btn);
  }
- _allMsgs.slice(start).forEach(function(m){addMsg(m.r==='user'?'user':'model',m.t||'')});
+ /* v2.10: one fragment, one scroll — no forced layout per row */
+ var frag=document.createDocumentFragment();
+ _allMsgs.slice(start).forEach(function(m){
+  frag.appendChild(msgRow(m.r==='user'?'user':'model',m.t||''))});
+ $('messages').appendChild(frag);scrollMsgs();
 }
 function renderOlderMsgs(upto){
+ /* v2.10: older history in 60-message chunks, not all at once */
  var box=$('messages');var oldH=box.scrollHeight;
- var frag=document.createDocumentFragment();
+ var from=Math.max(0,upto-60);
  var holder=document.createElement('div');
- _allMsgs.slice(0,upto).forEach(function(m){
-  var row=document.createElement('div');
-  row.className='msgrow '+(m.r==='user'?'me':'her');
-  row.innerHTML=(m.r==='user'?'':'<div class="ava">'+avaHtml()+'</div>')
-   +'<div class="bubble">'+esc(m.t||'')+'</div>';
-  holder.appendChild(row);});
+ if(from>0){
+  var btn=document.createElement('button');
+  btn.textContent='আগের '+from+'টা কথা দেখো';
+  btn.style.cssText='display:block;margin:0 auto 16px';
+  btn.onclick=function(){renderOlderMsgs(from)};
+  holder.appendChild(btn);
+ }
+ _allMsgs.slice(from,upto).forEach(function(m){
+  holder.appendChild(msgRow(m.r==='user'?'user':'model',m.t||''));});
  box.replaceChild(holder,box.firstChild);
  box.scrollTop=box.scrollHeight-oldH;
 }
@@ -30762,7 +30923,9 @@ async function loadFeed(){
   ((r.diary||[]).map(function(e){return '<div class="listitem"><div class="grow"><b>'+esc(e.what||'')+'</b>'+(e.result?'<br><span class="muted">'+esc(e.result)+'</span>':'')+'</div><small class="muted">'+esc(e.date||'')+'</small></div>'}).join('')||'<p class="muted">ডায়েরি এখনো খালি।</p>')+'</div>';
  w.innerHTML=html;
  try{var p=await api('/api/panels');
-  $('feedPanels').innerHTML='<p style="white-space:pre-wrap">'+esc(p.weather_text||'আবহাওয়া পেলাম না')+'</p><hr style="border:none;border-top:1px solid var(--line)"><p style="white-space:pre-wrap">'+esc(p.news_text||'খবর পেলাম না')+'</p>';
+  var showPanels=function(q){var el=$('feedPanels');if(el)el.innerHTML='<p style="white-space:pre-wrap">'+esc(q.weather_text||'আবহাওয়া পেলাম না')+'</p><hr style="border:none;border-top:1px solid var(--line)"><p style="white-space:pre-wrap">'+esc(q.news_text||'খবর পেলাম না')+'</p>'};
+  showPanels(p);
+  if(p.warming)setTimeout(function(){api('/api/panels').then(showPanels).catch(function(){})},4500);
  }catch(e){var fp=$('feedPanels');if(fp)fp.textContent='আবহাওয়া/খবর আনতে পারলাম না — নেট দেখো।'}
 }
 async function addWin(){var v=$('winInput').value.trim();if(!v)return;
@@ -31261,9 +31424,11 @@ async function loadIdentity(){
   return '<option value="'+v[0]+'" '+(st.tts_voice===v[0]?'selected':'')+'>'+v[1]+'</option>'}).join('')+'</select></div>'+
  '<div class="row" style="margin-top:10px"><button class="primary" onclick="testVoice()">▶ গলা শুনে দেখো</button></div></div>';
  var cv=$('idCanvas');
- if(cv){var t0=Date.now();(function anim(){if(S.view!=='identity'||!$('idCanvas'))return;
-  drawGirl(cv.getContext('2d'),cv.width,cv.height,Date.now(),speaking?0.5+Math.abs(Math.sin(Date.now()/140))*0.4:0);
-  requestAnimationFrame(anim)})()}
+ if(cv){var _tok=(window._idAnimToken=(window._idAnimToken||0)+1);
+  (function anim(){if(_tok!==window._idAnimToken)return;
+   if(S.view!=='identity'||!$('idCanvas'))return;
+   if(!document.hidden)drawGirl(cv.getContext('2d'),cv.width,cv.height,Date.now(),speaking?0.5+Math.abs(Math.sin(Date.now()/140))*0.4:0);
+   requestAnimationFrame(anim)})()}
 }
 function previewMouth(){S.identity.mouth_y=parseInt($('mouthY').value);S.identity.mouth_size=parseInt($('mouthSize').value);positionMouth()}
 async function saveIdentity(){
@@ -31472,6 +31637,10 @@ async function loadTeam(){
  try{
   var r=await v26('team_status');var jobs=(r.jobs||[]).filter(function(j){return j.kind!=='group'});
   var box=$('teamList');if(!box)return;
+  var _th=JSON.stringify(jobs)+'|'+(r.active||0);
+  if(box._hash===_th){clearTimeout(_teamTimer);
+   _teamTimer=setTimeout(function(){if(!document.hidden)loadTeam()},r.active?4000:20000);return}
+  box._hash=_th;
   box.innerHTML=jobs.length?jobs.slice(0,8).map(function(j){
    var live=(j.status==='running'||j.status==='queued');
    return '<div class="act"><b>'+esc(j.icon+' '+j.role_name)+'</b> <span class="kind">'+esc(teamStatusBn(j.status))+'</span><br>'
@@ -31680,13 +31849,14 @@ applyPanels();
 /* ---------- v2.7 ডান panel: Activities / Approvals / Identity tab ---------- */
 var _rightTab=localStorage.getItem('sokhi_rtab')||'activities';
 var _schedOpen=localStorage.getItem('sokhi_sched_open')==='1';
-function showRightTab(name){
+function showRightTab(name,skipFetch){
  _rightTab=name;
  try{localStorage.setItem('sokhi_rtab',name)}catch(e){}
  document.querySelectorAll('.rtab').forEach(function(b){
   b.classList.toggle('on',b.dataset.rtab===name)});
  document.querySelectorAll('.rtabpage').forEach(function(p){
   p.style.display=(p.id==='rtab-'+name)?'block':'none'});
+ if(skipFetch)return;
  if(name==='activities'){loadActivities(false);loadTasks();loadTeam()}
  if(name==='approvals')loadApprovals();
 }
@@ -31763,7 +31933,7 @@ loadTeam=async function(){
   _teamTimer=setTimeout(loadTeam,15000);return;}
  return _origLoadTeam();
 };
-applySchedOpen();showRightTab(_rightTab);
+applySchedOpen();showRightTab(_rightTab,true); /* v2.10: no parse-time fetch; init loadRight does it once */
 
 /* ---------- v2.7 composer attachment (+ বোতাম) ---------- */
 var ATTACH=[];
@@ -31862,7 +32032,10 @@ function startTopAvatar(){
  },3400);
 }
 var _origRenderIdentity=renderIdentity;
-renderIdentity=function(){_origRenderIdentity();drawTopAvatar()};
+var _avatarHash='';
+renderIdentity=function(){_origRenderIdentity();
+ var h=(S.identity&&S.identity.photo?'p':'')+'|'+((S.identity&&S.identity.name)||'');
+ if(h!==_avatarHash){_avatarHash=h;drawTopAvatar()}};
 startTopAvatar();
 
 /* =====================================================================
@@ -32412,9 +32585,12 @@ function v28DrawHud(ctx,w,h,t,state,amp){
  ctx.restore();
 }
 
+var _drawLast=0;
 function drawLoopV28(){
  if(!call.on&&S.view!=='identity')return;
  var t=Date.now();
+ if(document.hidden||t-_drawLast<33){call.raf=requestAnimationFrame(drawLoopV28);return}
+ _drawLast=t;
  var state=v28State();
  var target=0;
  if(speaking){
@@ -32658,7 +32834,11 @@ function v28EnsureSettingsButton(){
   var obs=new MutationObserver(function(){v28EnsureSettingsButton()});
   obs.observe(wrap,{childList:true,subtree:true});
  }
- setInterval(v28EnsureSettingsButton,1000); /* fallback */
+ var _v28Timer=setInterval(function(){
+  if(document.hidden)return;
+  v28EnsureSettingsButton();
+  if($('v28DiagBtn'))clearInterval(_v28Timer);
+ },1000); /* fallback; stops once placed, observer handles re-render */
  v28EnsureSettingsButton();
 })();
 
@@ -33707,7 +33887,7 @@ function v29AdvancedHtml(){
 
 function v29AboutHtml(){
  var st=(typeof S!=='undefined'&&S.status)||{};
- var ver=V29.version||st.version||'2.9.0';
+ var ver=V29.version||st.version||'2.10.0';
  var lines=V29.changelog||[];
  var inner='<div class="card setgroup" id="set-about">'
   +v29Wrap('সংস্করণ version about সম্পর্কে',
@@ -35513,12 +35693,15 @@ function v29bRefreshStale(){
  if(due('scripts'))v29bVideoScriptsList(true);
 }
 function v29bEnsure(){
- if(V29B.ensuring)return;
+ if(V29B.ensuring||document.hidden)return;
  V29B.ensuring=true;
  try{
   v29bInjectStyle();
   var wrap=$('settingsWrap');
-  if(wrap&&!$('v29bSection')){
+  var _vs0=$('view-settings');
+  var _settingsOpen=!_vs0||(_vs0.classList&&_vs0.classList.contains('on'));
+  /* v2.10: heavy section DOM is built only when Settings is open */
+  if(wrap&&_settingsOpen&&!$('v29bSection')){
    var sec=document.createElement('div');
    sec.id='v29bSection';
    sec.innerHTML=v29bSectionHtml();
@@ -35554,7 +35737,12 @@ document.addEventListener('keydown',v29bOnKey);
   var obs=new MutationObserver(function(){v29bEnsure()});
   obs.observe(wrap,{childList:true,subtree:true});
  }
- setInterval(v29bEnsure,1000); /* fallback (v28-এর ধরন) */
+ setInterval(function(){
+  if(document.hidden)return;
+  var vs=$('view-settings');
+  var open=!vs||(vs.classList&&vs.classList.contains('on'));
+  if(open||!$('v29bQuick'))v29bEnsure();
+ },3000); /* fallback; idle/hidden cost removed */
  v29bEnsure();
  /* নামাজ/রুটিন যাচাই: পেজ খোলার একটু পরে, তারপর প্রতি মিনিটে;
     toast শুধু সার্ভার notify/toast/remind/due বললেই (v29bPoll) */
@@ -35562,6 +35750,16 @@ document.addEventListener('keydown',v29bOnKey);
  setInterval(v29bPoll,60000);
 })();
 })();
+
+/* v2.10: returning to the tab refreshes once; hidden timers idle */
+var _visLast=0;
+document.addEventListener('visibilitychange',function(){
+ if(document.hidden)return;
+ var now=Date.now();
+ if(now-_visLast<30000)return;
+ _visLast=now;
+ try{refreshStatus().catch(function(){});loadRight()}catch(e){}
+});
 
 /* ---------- init ---------- */
 function bootStep(t){var b=$('bootStep');if(b)b.textContent=t}
@@ -36769,22 +36967,69 @@ def v26_handle(text, low):
 import gzip as _gzip_mod
 _HTML_BYTES = HTML.encode("utf-8")
 _HTML_GZIP = _gzip_mod.compress(_HTML_BYTES, 6)
-_panels_cache = {"ts": 0, "weather": "", "news": ""}
+import hashlib as _hashlib_mod
+_HTML_ETAG_VALUE = '"' + _hashlib_mod.md5(_HTML_BYTES).hexdigest() + '"'
+
+
+def _html_etag():
+    return _HTML_ETAG_VALUE
+_panels_cache = {"ts": 0, "weather": "", "news": "", "next_try": 0}
+_panels_lock = threading.Lock()
+_panels_refreshing = [False]
+
+
+def _panels_refresh():
+    """Parallel weather+news, 4s each, negative-cache on failure."""
+    results = {}
+
+    def _one(key, fn):
+        try:
+            results[key] = fn() or ""
+        except Exception:
+            results[key] = ""
+
+    city = get_config().get("city", "Dhaka")
+    threads = [
+        threading.Thread(target=_one, args=(
+            "weather", lambda: get_weather(city, timeout=4)), daemon=True),
+        threading.Thread(target=_one, args=(
+            "news", lambda: get_news(5, timeout=4)), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    ok = bool(results.get("weather")) or bool(results.get("news"))
+    with _panels_lock:
+        if results.get("weather"):
+            _panels_cache["weather"] = results["weather"]
+        if results.get("news"):
+            _panels_cache["news"] = results["news"]
+        now = time.time()
+        if ok:
+            _panels_cache["ts"] = now
+            _panels_cache["next_try"] = now + 600
+        else:
+            _panels_cache["next_try"] = now + 120  # negative cache
+        _panels_refreshing[0] = False
 
 
 def panels_data():
-    if time.time() - _panels_cache["ts"] > 600 or not _panels_cache["weather"]:
-        try:
-            _panels_cache["weather"] = get_weather(get_config().get("city", "Dhaka"))
-        except Exception:
-            pass
-        try:
-            _panels_cache["news"] = get_news(5)
-        except Exception:
-            pass
-        _panels_cache["ts"] = time.time()
-    _pd = {"weather_text": apply_call_name(_panels_cache["weather"]),
-           "news_text": apply_call_name(_panels_cache["news"])}
+    """Stale-while-revalidate: never blocks on the network. First call
+    returns a warming placeholder and refreshes in the background."""
+    now = time.time()
+    with _panels_lock:
+        stale = now >= _panels_cache["next_try"]
+        weather, news = _panels_cache["weather"], _panels_cache["news"]
+        start_refresh = stale and not _panels_refreshing[0]
+        if start_refresh:
+            _panels_refreshing[0] = True
+    if start_refresh:
+        threading.Thread(target=_panels_refresh, daemon=True,
+                         name="sokhi-panels").start()
+    _pd = {"weather_text": apply_call_name(weather) if weather else "আবহাওয়া আনছি…",
+           "news_text": apply_call_name(news) if news else "খবর আনছি…",
+           "warming": not (weather and news)}
     try:
         _pd.update(fullforms_panels())
     except Exception:
@@ -36795,12 +37040,27 @@ def panels_data():
 # --------------------------------------------------------------- server
 
 _daily_release_lock = threading.Lock()
+_BOOT_TS = time.time()
+_daily_kicked_for = [""]
 
 
-def _kick_daily_release():
-    """daily_release_if_due()-কে background thread-এ চালায় (v1.1 latency
-    fix) — দিনের প্রথম chat/status অনুরোধে self-upgrade-এর ভারী কাজ যেন
-    উত্তরে দেরি না করে। lock থাকায় একসঙ্গে একটিই রান হয়।"""
+def _kick_daily_release(force=False):
+    """v2.10: flag-checked + idle-gated. No thread spawn on every
+    status/chat call; nothing heavy in the first 60s after boot
+    (the deferred boot thread forces it once, later)."""
+    today = str(date.today())
+    if _daily_kicked_for[0] == today:
+        return
+    try:
+        if get_version().get("last_daily_release") == today:
+            _daily_kicked_for[0] = today
+            return
+    except Exception:
+        pass
+    if not force and time.time() - _BOOT_TS < 60:
+        return
+    _daily_kicked_for[0] = today
+
     def _run():
         if _daily_release_lock.acquire(blocking=False):
             try:
@@ -36809,20 +37069,44 @@ def _kick_daily_release():
                 pass
             finally:
                 _daily_release_lock.release()
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=_run, daemon=True,
+                     name="sokhi-daily-release").start()
+
+
+class _SokhiHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    allow_reuse_address = True
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
     def log_message(self, *a):
         pass
 
-    def _json(self, obj, code=200):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    def _send_bytes(self, body, ctype, code=200, extra=None):
+        gz = (len(body) > 8192
+              and "gzip" in (self.headers.get("Accept-Encoding") or ""))
+        if gz:
+            body = _gzip_mod.compress(body, 6)
         self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", ctype)
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+        self._send_bytes(body, "application/json; charset=utf-8", code)
 
     def _pin_ok(self):
         # requests from the laptop itself also use the PIN: one simple rule
@@ -36880,13 +37164,23 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path in ("/", "/index.html"):
-            # v2.6 perf: gzip একবারই বানানো, প্রতিবার নয়
+            # v2.10: ETag/304 — repeat opens skip the 314KB page body.
+            _etag = _html_etag()
+            if (self.headers.get("If-None-Match") or "").strip() == _etag:
+                self.send_response(304)
+                self.send_header("ETag", _etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             _gz_ok = "gzip" in (self.headers.get("Accept-Encoding") or "")
             body = _HTML_GZIP if _gz_ok else _HTML_BYTES
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             if _gz_ok:
                 self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("ETag", _etag)
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -36900,7 +37194,8 @@ class Handler(BaseHTTPRequestHandler):
             _heavy = v27_status_heavy()
             _cfg = get_config()
             _teacher = _teacher_public_state()
-            return self._json({"ok": True, "version": ver["version"],
+            return self._json({"ok": True, "version": APP_VERSION,
+                               "daily_version": ver.get("daily_version", ""),
                                "status_warming": _heavy.get("warming", False),
                                "skills": _heavy.get("skills", 0),
                                "interactions": mem["interaction_count"],
@@ -36980,10 +37275,25 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(wins_api(None))
         self._json({"error": "not found"}, 404)
 
+    _BODY_CAPS = {"/api/chat": 24 * 1024 * 1024,
+                  "/api/stt": 12 * 1024 * 1024,
+                  "/api/v29b": 12 * 1024 * 1024,
+                  "/api/backup": 32 * 1024 * 1024,
+                  "/api/whatsapp/webhook": 1024 * 1024}
+    _BODY_CAP_DEFAULT = 2 * 1024 * 1024
+
+    def _body_cap(self):
+        return self._BODY_CAPS.get(
+            urllib.parse.urlparse(self.path).path,
+            self._BODY_CAP_DEFAULT)
+
     def do_POST(self):
         if urllib.parse.urlparse(self.path).path == "/api/whatsapp/webhook":
             try:
                 _n = int(self.headers.get("Content-Length", 0))
+                if _n < 0 or _n > self._body_cap():
+                    self.close_connection = True
+                    return self._json({"ok": False, "error": "body too large"}, 413)
                 _raw = self.rfile.read(_n) if _n > 0 else b""
             except Exception:
                 _raw = b""
@@ -37002,7 +37312,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "pin"}, 403)
         try:
             n = int(self.headers.get("Content-Length", 0))
+        except Exception:
+            n = -1
+        if n < 0 or n > self._body_cap():
+            if 0 < n <= 8 * 1024 * 1024:
+                try:
+                    self.rfile.read(n)  # drain so the client sees the 413
+                except Exception:
+                    pass
+            self.close_connection = True
+            return self._json({"ok": False,
+                               "error": "অনুরোধটা বেশি বড় গো — ছোট করে পাঠাও।"}, 413)
+        try:
             data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            if not isinstance(data, dict):
+                data = {}
         except Exception:
             data = {}
         if self.path == "/api/tts_test":
@@ -37449,7 +37773,7 @@ def local_ip():
         return "127.0.0.1"
 
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.10.0"
 
 
 def main():
@@ -37457,7 +37781,10 @@ def main():
         return
     get_prompt()
     ver = get_version()
-    if ver["version"] < APP_VERSION:
+    _stored_v = load_json(VERSION_FILE, {})
+    _stored_core = str((_stored_v or {}).get("version") or "0")
+    if _ver_tuple(_stored_core) != _ver_tuple(APP_VERSION) or \
+            not (_stored_v or {}).get("daily_version"):
         # v0.2 upgrade: keep ALL of Bhaiya's data (memory, PIN, plugins) —
         # only the version number moves up.
         ver["version"] = APP_VERSION
@@ -37519,6 +37846,8 @@ def main():
         register_capability("v270-whatsapp-panels", "v2.7: Channels-এ WhatsApp add (official Business Cloud API: token/phone-number-id Settings ক্ষেত্র, Meta যাচাই, webhook verify+signature, আসা বার্তা inbox/ডায়েরি/task-এ, উত্তর খসড়া Approvals gate-এ, click-to-chat/WhatsApp Web; personal unofficial automation নেই — ban ঝুঁকি স্পষ্ট, বসানো না হলে সৎ অবস্থা) + বাম section/Main chat কলাম/ডান tray hide-show toggle (বোতাম + Alt+1/2/3, অবস্থা persist, ছোট window-তে overlay)")
         log_change("আপগ্রেড: v2.7.0 — WhatsApp channel (official পথ, খসড়া-অনুমতি) + প্যানেল hide/show")
         register_capability("v280-voice-avatar-scout", "v2.8: লাইভ কল ভয়েস ফিক্স (AudioContext resume, adaptive VAD + noise floor, লাইভ level meter, push-to-talk, কল খুললেই গলায় সালাম, ধাপে ধাপে বাংলা diagnostic, Settings-এ পূর্ণ ভয়েস যাচাই ৫ ধাপ) + কথা-বলা avatar (শুনলে সবুজ আভা/শুনছি ইশারা, বললে ঠোঁট নড়ে, ভাবলে হলুদ, HUD ring) + Scout ওয়েব খোঁজা+স্কোর ১-১০ (DuckDuckGo ফ্রি, gov.bd বোনাস) ও খসড়া Approvals gate-এ + ব্রাউজার পেজ পড়া (private IP ব্লক, ফরম দেখা, পাঠানো নয়) + অটো-রিস্টার্ট watchdog (exe mux পথে, tray Quit-এ ফিরবে না, ঘণ্টায় সর্বোচ্চ ৩ বার, ডায়েরি লগ)")
+        register_capability("v2100-performance", "v2.10: performance-only — single-instance launcher, onedir exe, boot stagger, panels stale-while-revalidate, conversations/memory/pin/version cache, gzip+ETag/304, body cap, page lazy/dedupe/fragment render; upgrade fix: daily label আলাদা, core তুলনা শুধু APP_VERSION, এক লাফে সর্বশেষ")
+        log_change("আপগ্রেড: v2.10.0 — not responding কমানো (launcher single-instance + onedir, boot stagger, cache, gzip/ETag, lazy page) + আপগ্রেড আটকে যাওয়া ঠিক (daily version আর core আপগ্রেড আটকাবে না)")
         register_capability("v290-advanced-settings", "v2.9: অ্যাডভান্স সেটিংস (Muse-ধাঁচে ৯ বিভাগ: সাধারণ/মডেল/ভয়েস/নোটিফিকেশন/গোপনীয়তা/চ্যানেল/শর্টকাট/অ্যাডভান্স/সম্পর্কে, সেটিংস খোঁজা, সাথে সাথে সেভ+ভুলে আগের মানে ফেরত, থিম হালকা/গাঢ়/সিস্টেম, temperature/উত্তরের দৈর্ঘ্য/স্মৃতি toggle সত্যি কার্যকর, PIN বদল, ডেটা রপ্তানি/আমদানি/মোছা snapshot-সহ, লগ/diagnostic key ছাড়া, cache/index, autostart)")
         log_change("আপগ্রেড: v2.8.0 — ভয়েস ফিক্স + কথা-বলা avatar + Scout খোঁজা/স্কোর + ব্রাউজার পড়া + অটো-রিস্টার্ট")
         register_capability("v260-team", "v2.6: সাব-এজেন্ট টিম — মূল Sokhi coordinator, ৭ সাব-এজেন্ট (গবেষক/লেখক/কোড-পরিকল্পক/যাচাইকারী/পড়া-শিক্ষক/ভিডিও-সহকারী/সার্কুলার-খোঁজকারী) সত্যি parallel (সর্বোচ্চ ৩, বাকি queue, quota-তে স্পষ্ট বার্তা), প্রত্যেকের skill playbook (data/skills, Library থেকে edit) + নিজের নোট (data/agents), ডান প্যানেলে live Tasks/ফল/বাতিল, startup দ্রুত (server আগে, ভারী কাজ background-এ, gzip cache, parallel init)")
@@ -37536,29 +37865,27 @@ def main():
         register_capability("v195-rerelease", "v1.9.4-এর একই ফিক্স (app-উইন্ডো mic/STT fallback + শিক্ষক-সেশন ফাঁদ-মুক্তি) — কোডে নতুন বদল নেই, শুধু সংস্করণ-সংখ্যা")
         log_change("আপগ্রেড: v1.9.5 — 1.9.4-এর একই ফিক্স, সংখ্যা-সংঘর্ষ এড়াতে পুনঃপ্রকাশ (ল্যাপটপের দৈনিক সংস্করণ-শৃঙ্খল আগেই 1.9.4 দেখানোয় updater 1.9.4 নিত না; কোড হুবহু একই)")
     register_capability("core", "কথা, স্মৃতি, PC কমান্ড, আবহাওয়া, খবর, ওয়েব সার্চ")
-    try:
-        v25_migrate()  # v2.5: spaces/ideas/goals/identity (user data অক্ষত)
-    except Exception:
-        pass
-    try:
-        v21_brain_get()  # v2.1: brain.md না থাকলে template বানাও
-    except Exception:
-        pass
+    # v2.10: migrations run in the deferred thread, after serve starts,
+    # so the window/socket never waits on them (data untouched).
     # v2.6 startup: ভারী কাজ server ওঠার পরে background-এ —
     # আগে daily_release (weather network পর্যন্ত) socket আটকে রাখতো,
     # তাই জানালা খুলতে দেরি হতো।
     def _deferred_boot():
-        time.sleep(2)
-        for _fn in (v26_migrate, v27_status_heavy, v21_telegram_start,
-                    v21_scheduler_start, v28_watchdog_start):
+        # v2.10 boot stagger: nothing heavy piles up at t+2s any more.
+        _plan = [(3, v25_migrate), (4, v21_brain_get),
+                 (5, v26_migrate), (8, v27_status_heavy),
+                 (15, v21_telegram_start), (30, v21_scheduler_start),
+                 (45, v28_watchdog_start),
+                 (90, lambda: _kick_daily_release(force=True))]
+        _t0 = time.time()
+        for _at, _fn in _plan:
+            _wait = _at - (time.time() - _t0)
+            if _wait > 0:
+                time.sleep(_wait)
             try:
                 _fn()
             except Exception:
                 pass
-        try:
-            _kick_daily_release()
-        except Exception:
-            pass
     threading.Thread(target=_deferred_boot, daemon=True,
                      name="sokhi-deferred-boot").start()
     pin = get_pin()
@@ -37574,7 +37901,7 @@ def main():
         webbrowser.open(f"http://localhost:{PORT}")
     except Exception:
         pass
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    _SokhiHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":
